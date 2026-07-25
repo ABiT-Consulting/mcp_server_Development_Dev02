@@ -1,0 +1,20 @@
+{
+  "name": "mcp-laptop-server",
+  "version": "1.0.0",
+  "description": "Scoped MCP server for this laptop workspace.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "start:http": "node src/server.js --http --public",
+    "check": "node scripts/smoke-test.js",
+    "check:http": "node scripts/smoke-test-http.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.4.3"
+  }
+}

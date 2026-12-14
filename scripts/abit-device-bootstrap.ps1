@@ -1,0 +1,95 @@
+<#
+ABiT device enrollment helper. Default: validate only. -Install is explicit activation.
+Upstream: https://github.com/Ylianst/MeshCentral/blob/master/agents/meshinstall-linux.sh
+Windows installer: https://github.com/Ylianst/MeshAgent/blob/master/meshservice/ServiceMain.c
+Export through the signed-in Mesh console:
+  /console/meshagents?id=<architecture-id>       (raw native binary)
+  /console/meshsettings?id=<device-group-id>     (private enrollment settings)
+No login cookies, enrollment identifiers or downloaded script text are passed to a shell.
+Obtain both SHA-384 values from the approved package record through a trusted channel.
+#>
+[CmdletBinding(SupportsShouldProcess=$true, ConfirmImpact='Medium')]
+param(
+  [Parameter(Mandatory=$true)][string]$AgentPath,
+  [Parameter(Mandatory=$true)][string]$SettingsPath,
+  [Parameter(Mandatory=$true)][ValidatePattern('^[A-Fa-f0-9]{96}$')][string]$ExpectedSHA384,
+  [Parameter(Mandatory=$true)][ValidatePattern('^[A-Fa-f0-9]{96}$')][string]$ExpectedSettingsSHA384,
+  [Parameter(Mandatory=$true)][Uri]$PublicUrl,
+  [switch]$Install
+)
+$ErrorActionPreference='Stop'
+if ($env:OS -ne 'Windows_NT') { throw 'Use the Linux bootstrap helper on Linux.' }
+if ($PublicUrl.Scheme -ne 'https' -or $PublicUrl.UserInfo -or $PublicUrl.Query -or $PublicUrl.Fragment -or $PublicUrl.AbsolutePath -ne '/') {
+  throw 'PublicUrl must be the approved bare HTTPS origin.'
+}
+function Get-VerifiedFile([string]$Value,[string]$ExpectedHash) {
+  $item=Get-Item -LiteralPath $Value
+  if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Package inputs must be regular local files.' }
+  if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA384).Hash -ne $ExpectedHash) { throw 'The package hash does not match the approved record.' }
+  return $item.FullName
+}
+$agent=Get-VerifiedFile $AgentPath $ExpectedSHA384
+$settingsFile=Get-VerifiedFile $SettingsPath $ExpectedSettingsSHA384
+if ([IO.Path]::GetExtension($agent) -ne '.exe') { throw 'Choose the correct Windows native agent executable.' }
+$binary=[IO.File]::OpenRead($agent)
+try { if ($binary.ReadByte() -ne 0x4d -or $binary.ReadByte() -ne 0x5a) { throw 'The package is not a Windows executable.' } } finally { $binary.Dispose() }
+$settings=@{}
+foreach ($line in [IO.File]::ReadAllLines($settingsFile)) {
+  $i=$line.IndexOf('=')
+  if ($i -le 0) { continue }
+  $key=$line.Substring(0,$i).Trim()
+  if ($settings.ContainsKey($key)) { throw 'Duplicate enrollment settings are not accepted.' }
+  $settings[$key]=$line.Substring($i+1).Trim()
+}
+if ($settings['MeshID'] -notmatch '^0x[0-9A-Fa-f]{96}$' -or $settings['ServerID'] -notmatch '^[0-9A-Fa-f]{96}$') {
+  throw 'The enrollment settings are missing valid Mesh group or server identity fields.'
+}
+$server=$null
+if (-not [Uri]::TryCreate($settings['MeshServer'],[UriKind]::Absolute,[ref]$server)) { throw 'The agent connection URL is invalid.' }
+if ($server.Scheme -ne 'wss' -or $server.Host -ne $PublicUrl.Host -or $server.Port -ne $PublicUrl.Port -or
+    $server.AbsolutePath -ne '/console/agent.ashx' -or $server.Query -or $server.Fragment -or $server.UserInfo) {
+  throw 'The enrollment URL does not match the approved public native agent route.'
+}
+if ($settings.ContainsKey('meshServiceName') -and $settings['meshServiceName'] -notmatch '^[A-Za-z0-9 _-]{1,80}$') { throw 'Unsupported custom service name.' }
+$node=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$nodeText=(& $node -p 'process.versions.node').Trim()
+$nodeVersion=[version]$nodeText
+if ($LASTEXITCODE -ne 0 -or $nodeVersion.Major -lt 22 -or ($nodeVersion.Major -eq 22 -and $nodeVersion.Minor -lt 13)) { throw 'Install official Node22.13+ (tested Node24 family) before enabling ABiT device tools.' }
+$customName=$settings['meshServiceName']
+function Find-MeshService {
+  Get-CimInstance Win32_Service | Where-Object {
+    $_.Name -match '^(?i:mesh ?agent)$' -or $_.PathName -match '(?i)(meshagent|meshservice)[^\\]*\.exe' -or ($customName -and $_.Name -eq $customName)
+  }
+}
+if (@(Find-MeshService).Count -gt 0) { throw 'An existing Mesh agent service was found. Use a reviewed migration or upgrade; this helper will not replace it.' }
+if (-not $Install) {
+  [pscustomobject]@{ Status='Validated'; Host=$env:COMPUTERNAME; Architecture=$env:PROCESSOR_ARCHITECTURE; NodeVersion=$nodeText; Activation='Not performed'; Next='Review target permissions, then use -Install explicitly.' }
+  return
+}
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Installing the native service requires an authorized elevated administrator session.' }
+if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Install the verified Mesh native device service')) { return }
+$stage=Join-Path $env:ProgramData 'ABiT-Remote-Bootstrap'
+if (Test-Path -LiteralPath $stage) { throw 'The private staging path already exists. Review its previous outcome before another installation.' }
+New-Item -ItemType Directory -Path $stage | Out-Null
+$acl=New-Object Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true,$false)
+$acl.SetOwner($identity.User)
+foreach ($sid in @($identity.User.Value,'S-1-5-18','S-1-5-32-544') | Select-Object -Unique) {
+  $securityId=New-Object Security.Principal.SecurityIdentifier($sid)
+  $rule=New-Object Security.AccessControl.FileSystemAccessRule($securityId,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+  $acl.AddAccessRule($rule)
+}
+Set-Acl -LiteralPath $stage -AclObject $acl
+$stagedAgent=Join-Path $stage 'meshagent.exe'
+$stagedSettings=Join-Path $stage 'meshagent.msh'
+Copy-Item -LiteralPath $agent -Destination $stagedAgent
+Copy-Item -LiteralPath $settingsFile -Destination $stagedSettings
+$null=Get-VerifiedFile $stagedAgent $ExpectedSHA384
+$null=Get-VerifiedFile $stagedSettings $ExpectedSettingsSHA384
+$process=Start-Process -FilePath $stagedAgent -WorkingDirectory $stage -ArgumentList @('-fullinstall','--copy-msh=1') -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stage 'install.stdout.log') -RedirectStandardError (Join-Path $stage 'install.stderr.log')
+if ($process.ExitCode -ne 0) { throw 'The native installer failed. Inspect the private installation logs; do not retry an uncertain installation automatically.' }
+$installed=@(Find-MeshService)
+if ($installed.Count -ne 1 -or $installed[0].State -ne 'Running') { throw 'The installer returned, but a single running service was not confirmed. Inspect the service before retrying.' }
+[pscustomobject]@{ Status='Installed'; Host=$env:COMPUTERNAME; ServiceRunning=$true; Identity=$installed[0].StartName; OnlineVerification='Pending in the authorized dashboard'; NodeServicePathVerification='Pending'; PrivateLogs=$stage }

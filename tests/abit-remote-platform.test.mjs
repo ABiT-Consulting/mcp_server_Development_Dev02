@@ -1,0 +1,141 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {gzipSync} from 'node:zlib';
+import {mkdtempSync,rmSync} from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
+import {createConsoleProxy} from '../src/abit-console-proxy.mjs';
+import {WebSocket,WebSocketServer} from 'ws';
+
+async function reservePort(){
+  const server=http.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;
+}
+async function fixture(options={}){
+  const port=await reservePort(),publicUrl='http://127.0.0.1:'+port;
+  const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-platform-'));
+  const principals={
+    alice:{userId:'user/console/alice',displayName:'Alice',email:'alice@example.test',meshCookie:'private-alice-cookie'},
+    bob:{userId:'user/console/bob',displayName:'Bob',email:'bob@example.test',meshCookie:'private-bob-cookie'}
+  };
+  const observedIps=[];
+  const auth={
+    install(){},
+    authenticateDashboard:req=>{observedIps.push(req.ip);return principals[req.headers['x-test-account']]||null;},
+    authenticateBearer:req=>principals[String(req.headers.authorization||'').replace('Bearer ','')]||null,
+    dashboardCsrf:()=> 'fixture-csrf',
+    requireDashboardCsrf(req){if(req.headers['x-csrf-token']!=='fixture-csrf'||req.headers.origin!==publicUrl)throw Object.assign(new Error('Bad CSRF'),{code:'CSRF_INVALID',status:403});},
+    close(){}
+  };
+  const meshFactory=ctx=>({
+    async connect(){return {_id:ctx.userId};},
+    async listDevices(){return ctx.userId.endsWith('/alice')?[{_id:'node/console/one',name:'Test device',meshid:'mesh/console/qa',osdesc:'Windows 2022',conn:1,agent:{id:4}}]:[];},
+    async listGroups(){return [{_id:'mesh/console/qa',name:'QA',mtype:2,privateField:'should-not-export'}];},
+    async listFiles(){return {path:'C:\\fixture',dir:[{n:'example.txt',t:3,s:4}]};},
+    async readFile(){return Buffer.from('hello');},
+    close(){}
+  });
+  const platform=createRemotePlatform({...options,publicUrl,runtimeDirectory:runtime,auth,meshFactory,pollIntervalMs:10});
+  await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
+  return {platform,publicUrl,runtime,principals,observedIps,async close(){await platform.close();rmSync(runtime,{recursive:true,force:true});}};
+}
+async function rpc(f,who,name,args={}){
+  const response=await fetch(f.publicUrl+'/mcp',{method:'POST',headers:{Authorization:'Bearer '+who,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+  const body=await response.json();return {response,body,result:body.result?.content?.[0]?.text?JSON.parse(body.result.content[0].text):null};
+}
+test('HTTP MCP requires an account, advertises discovery, and executes tools with that account',async()=>{
+  const f=await fixture();try{
+    const unauthorized=await fetch(f.publicUrl+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    assert.equal(unauthorized.status,401);assert.match(unauthorized.headers.get('www-authenticate'),/oauth-protected-resource\/mcp/);
+    const identity=await rpc(f,'alice','who_am_i');assert.equal(identity.response.status,200);assert.equal(identity.result.userId,f.principals.alice.userId);assert.equal(identity.result.meshCookie,undefined);
+    const devices=await rpc(f,'alice','list_devices');assert.equal(devices.result.length,1);
+    const other=await rpc(f,'bob','list_devices');assert.deepEqual(other.result,[]);
+    const groups=await rpc(f,'alice','list_device_groups');assert.equal(groups.result[0].privateField,undefined);
+  }finally{await f.close();}
+});
+test('MCP device actions deny another account and dashboard mutations require CSRF',async()=>{
+  const f=await fixture();try{
+    const denied=await rpc(f,'bob','read_text_file',{device_id:'node/console/one',path:'C:\\fixture\\example.txt'});assert.equal(denied.body.result.isError,true);assert.equal(denied.result.error.code,'DEVICE_DENIED');
+    const read=await rpc(f,'alice','read_text_file',{device_id:'node/console/one',path:'C:\\fixture\\example.txt'});assert.equal(read.result.content,'hello');assert.equal(read.result.bytes,5);
+    const noCsrf=await fetch(f.publicUrl+'/api/jobs',{method:'POST',headers:{'x-test-account':'alice','Content-Type':'application/json'},body:'{}'});assert.equal(noCsrf.status,403);
+    const foreign=await fetch(f.publicUrl+'/api/me',{headers:{'x-test-account':'alice',Origin:'https://evil.example'}});assert.equal(foreign.status,403);
+    const me=await fetch(f.publicUrl+'/api/me',{headers:{'x-test-account':'alice'}}).then(r=>r.json());assert.equal(me.csrf,'fixture-csrf');assert.equal(me.meshCookie,undefined);
+  }finally{await f.close();}
+});
+test('job output is owner scoped and rechecks current device permission',async()=>{
+  const f=await fixture();try{
+    const created=f.platform.jobs.create({ownerId:f.principals.alice.userId,deviceId:'node/console/one',requestId:'ownership-1',kind:'shell',parameters:{command:'fixture'}});
+    f.platform.jobs.transition(f.principals.alice.userId,created.job.jobId,'running');
+    f.platform.jobs.transition(f.principals.alice.userId,created.job.jobId,'completed',{output:'private result',exitCode:0});
+    const own=await rpc(f,'alice','get_job',{job_id:created.job.jobId});assert.equal(own.result.result.output,'private result');
+    const other=await rpc(f,'bob','get_job',{job_id:created.job.jobId});assert.equal(other.body.result.isError,true);assert.equal(other.result.error.code,'NOT_FOUND');
+    const unauthorizedJob=f.platform.jobs.create({ownerId:f.principals.alice.userId,deviceId:'node/console/revoked',requestId:'revoked-1',kind:'shell',parameters:{command:'fixture'}});
+    const revoked=await rpc(f,'alice','get_job',{job_id:unauthorizedJob.job.jobId});assert.equal(revoked.result.error.code,'DEVICE_DENIED');
+  }finally{await f.close();}
+});
+test('single runtime prevents a second process instance from mutating active job state',async()=>{
+  const f=await fixture();try{
+    assert.throws(()=>createRemotePlatform({runtimeDirectory:f.runtime,publicUrl:f.publicUrl}),/owns this private runtime/);
+  }finally{await f.close();}
+});
+
+test('console proxy injects only the signed-in user cookie for HTTP and WebSocket and refuses cross-origin upgrades',async()=>{
+  let seenHttp,seenWs;
+  const upstream=http.createServer((req,res)=>{seenHttp=req.headers;res.setHeader('Set-Cookie','private-upstream=hidden');res.setHeader('Content-Type','application/json');res.end('{"ok":true}');});
+  const upstreamWs=new WebSocketServer({server:upstream});
+  upstreamWs.on('connection',(socket,req)=>{seenWs=req.headers;socket.on('message',data=>socket.send(data));});
+  await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
+  const proxyPort=await reservePort(),publicUrl='http://127.0.0.1:'+proxyPort;
+  const proxy=createConsoleProxy({publicUrl,meshBaseUrl:'http://127.0.0.1:'+upstream.address().port+'/console/',authenticate:req=>req.headers['x-test-account']==='alice'?{meshCookie:'alice-native-session'}:null});
+  const server=http.createServer((req,res)=>proxy.middleware(req,res,()=>{res.statusCode=404;res.end();}));
+  server.on('upgrade',async(req,socket,head)=>{if(!await proxy.upgrade(req,socket,head))socket.destroy();});
+  await new Promise(resolve=>server.listen(proxyPort,'127.0.0.1',resolve));
+  try{
+    const response=await fetch(publicUrl+'/console/test',{headers:{'x-test-account':'alice',Cookie:'browser-credential=wrong',Authorization:'Bearer wrong'}});
+    assert.equal(response.status,200);assert.equal(response.headers.get('set-cookie'),null);
+    assert.equal(seenHttp.cookie,'alice-native-session');assert.equal(seenHttp.authorization,undefined);assert.equal(seenHttp['x-meshauth'],undefined);
+    const socket=new WebSocket(publicUrl.replace('http','ws')+'/console/control.ashx',{headers:{'x-test-account':'alice',Origin:publicUrl,Cookie:'wrong'}});
+    await new Promise((resolve,reject)=>{socket.once('open',resolve);socket.once('error',reject);});
+    const echoed=new Promise(resolve=>socket.once('message',data=>resolve(String(data))));
+    socket.send('hello');assert.equal(await echoed,'hello');assert.equal(seenWs.cookie,'alice-native-session');
+    socket.terminate();
+    const refused=new WebSocket(publicUrl.replace('http','ws')+'/console/control.ashx',{headers:{'x-test-account':'alice',Origin:'https://evil.example'}});
+    const status=await new Promise((resolve,reject)=>{refused.once('unexpected-response',(_req,res)=>{resolve(res.statusCode);res.resume();refused.terminate();});refused.on('error',()=>{});refused.once('open',()=>reject(new Error('Unexpected cross-origin connection')));});
+    assert.equal(status,403);
+  }finally{
+    proxy.close();for(const client of upstreamWs.clients)client.terminate();upstreamWs.close();
+    server.closeAllConnections();upstream.closeAllConnections();
+    await Promise.all([new Promise(resolve=>server.close(resolve)),new Promise(resolve=>upstream.close(resolve))]);
+  }
+});
+test('console transport refuses plaintext remote hosts',()=>{
+  assert.throws(()=>createConsoleProxy({publicUrl:'https://mcp.example.test',meshBaseUrl:'http://remote.example.test/console/',authenticate:()=>null}),/verified TLS/);
+});
+
+test('API and MCP authenticate before body parsing and reject compressed authenticated bodies',async()=>{
+  const f=await fixture();try{
+    for(const endpoint of ['/api/jobs','/mcp']){
+      const denied=await fetch(f.publicUrl+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:'{invalid'});
+      assert.equal(denied.status,401,endpoint+' must reject identity before parsing');
+    }
+    const headers={'Content-Type':'application/json','Content-Encoding':'gzip',Authorization:'Bearer alice',Accept:'application/json, text/event-stream'};
+    const rejected=await fetch(f.publicUrl+'/mcp',{method:'POST',headers,body:gzipSync('{}')});
+    assert.equal(rejected.status,415);
+    const api=await fetch(f.publicUrl+'/api/jobs',{method:'POST',headers:{...headers,'x-test-account':'alice','x-csrf-token':'fixture-csrf',Origin:f.publicUrl},body:gzipSync('{}')});
+    assert.equal(api.status,415);
+  }finally{await f.close();}
+});
+test('forwarded client IP is ignored by default and bounded to explicit loopback proxy trust',async()=>{
+  const plain=await fixture();try{
+    await fetch(plain.publicUrl+'/api/me',{headers:{'x-test-account':'alice','X-Forwarded-For':'203.0.113.7'}});
+    assert.equal(plain.observedIps.at(-1),'127.0.0.1');
+  }finally{await plain.close();}
+  const proxy=await fixture({trustLoopbackProxy:true});try{
+    await fetch(proxy.publicUrl+'/api/me',{headers:{'x-test-account':'alice','X-Forwarded-For':'203.0.113.7, 198.51.100.9'}});
+    assert.equal(proxy.observedIps.at(-1),'198.51.100.9','untrusted earlier forwarding hop cannot select the rate-limit key');
+    await fetch(proxy.publicUrl+'/api/me',{headers:{'x-test-account':'alice','X-Forwarded-For':'198.51.100.10'}});
+    assert.equal(proxy.observedIps.at(-1),'198.51.100.10','distinct proxy-attested clients keep independent IP keys');
+  }finally{await proxy.close();}
+});

@@ -1,0 +1,430 @@
+import express from 'express';
+import { DatabaseSync } from 'node:sqlite';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+
+const SCOPE = 'mcp:tools';
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+const sha = value => createHash('sha256').update(value).digest('hex');
+const random = () => randomBytes(32).toString('base64url');
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const same = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+const header = (req, name) => req.headers?.[name.toLowerCase()];
+const seconds = (value, fallback, maximum) => {
+  const n = value ?? fallback;
+  if (!Number.isInteger(n) || n < 1 || n > maximum) throw new Error('Invalid auth lifetime configuration');
+  return n;
+};
+function cookie(req, name) {
+  const h = header(req, 'cookie');
+  if (typeof h !== 'string') return null;
+  const values = h.split(';').map(x => x.trim()).filter(x => x.startsWith(name + '=')).map(x => x.slice(name.length + 1));
+  return values.length === 1 && /^[A-Za-z0-9_-]{43}$/.test(values[0]) ? values[0] : null;
+}
+function privateKey(path, dbPath) {
+  if (!existsSync(dirname(path)) || !existsSync(dirname(dbPath))) throw new Error('Create the private auth storage directories before starting auth');
+  if (existsSync(path)) {
+    if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) throw new Error('Auth key must be a regular private file');
+    if (process.platform !== 'win32' && (statSync(path).mode & 0o077)) throw new Error('Auth key file permissions must be 0600');
+    const data = readFileSync(path);
+    if (data.length !== 32) throw new Error('Auth key must contain exactly 32 bytes');
+    return data;
+  }
+  if (existsSync(dbPath) && statSync(dbPath).size > 0) throw new Error('Existing auth database requires its original key file');
+  const data = randomBytes(32), fd = openSync(path, 'wx', 0o600);
+  try { writeFileSync(fd, data); } finally { closeSync(fd); }
+  return data;
+}
+
+/**
+ * Durable auth for the private ABiT remote candidate. No local passwords.
+ * Provision Windows private-directory ACLs in the installer; POSIX files use 0600.
+ * Production redirects are an exact HTTPS allowlist, empty/denied by default.
+ */
+export function createRemoteAuth({
+  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa,
+  allowedRedirectUris = [], now = () => Date.now(),
+  sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
+} = {}) {
+  if (!dbPath || !keyFile || !publicUrl || !meshBaseUrl) throw new Error('Auth storage, public URL and Mesh URL are required');
+  const issuer = new URL(publicUrl);
+  if (issuer.username || issuer.password || issuer.search || issuer.hash || issuer.pathname !== '/') throw new Error('publicUrl must be an origin without credentials, path, query or fragment');
+  const development = LOOPBACK.has(issuer.hostname);
+  if (issuer.protocol !== 'https:' && !(development && issuer.protocol === 'http:')) throw new Error('Public auth requires HTTPS');
+  if (issuer.protocol === 'http:' && issuer.hostname === '[::1]') throw new Error('Use localhost or 127.0.0.1 for HTTP SDK development');
+  const origin = issuer.origin, resource = origin + '/mcp';
+  const mesh = new URL(meshBaseUrl);
+  if (mesh.username || mesh.password || mesh.search || mesh.hash || (mesh.protocol !== 'https:' && !(mesh.protocol === 'http:' && LOOPBACK.has(mesh.hostname)))) throw new Error('Mesh URL must use HTTPS or development loopback HTTP');
+  if (!Array.isArray(allowedRedirectUris)) throw new Error('allowedRedirectUris must be an array');
+  const configuredRedirects = new Set(allowedRedirectUris.map(value => {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.href !== value) throw new Error('Configured redirects must be exact canonical HTTPS URLs');
+    return value;
+  }));
+  const ttl = {
+    session: seconds(sessionTtlSeconds, 8 * 3600, 7 * 86400),
+    access: seconds(accessTtlSeconds, 600, 3600),
+    refresh: seconds(refreshTtlSeconds, 7 * 86400, 30 * 86400),
+    code: seconds(codeTtlSeconds, 120, 600),
+    request: seconds(requestTtlSeconds, 600, 1800)
+  };
+  const secure = issuer.protocol === 'https:';
+  const sessionCookie = secure ? '__Host-abit_remote_session' : 'abit_remote_session';
+  const loginCookie = secure ? '__Host-abit_remote_login' : 'abit_remote_login';
+  const keyPath = resolve(keyFile), databasePath = resolve(dbPath);
+  if (existsSync(databasePath) && (!lstatSync(databasePath).isFile() || lstatSync(databasePath).isSymbolicLink())) throw new Error('Auth database must be a regular file');
+  const key = privateKey(keyPath, databasePath);
+  const db = new DatabaseSync(databasePath);
+  if (process.platform !== 'win32') chmodSync(databasePath, 0o600);
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  db.exec([
+    'CREATE TABLE IF NOT EXISTS auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS auth_clients (client_id TEXT PRIMARY KEY, metadata TEXT NOT NULL, secret_enc TEXT);',
+    'CREATE TABLE IF NOT EXISTS auth_sessions (sid TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL, email TEXT NOT NULL, cookie_enc TEXT NOT NULL, expires_at INTEGER NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS auth_login_forms (form_hash TEXT PRIMARY KEY, csrf_hash TEXT NOT NULL, return_to TEXT NOT NULL, previous_sid TEXT, expires_at INTEGER NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS auth_login_rate (rate_key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS auth_requests (request_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, params TEXT NOT NULL, sid TEXT, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);',
+    'CREATE TABLE IF NOT EXISTS auth_grants (gid TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL, email TEXT NOT NULL, cookie_enc TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);',
+    'CREATE TABLE IF NOT EXISTS auth_codes (code_hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES auth_grants(gid), client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);',
+    'CREATE TABLE IF NOT EXISTS auth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, grant_id TEXT NOT NULL REFERENCES auth_grants(gid), client_id TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);',
+    'CREATE INDEX IF NOT EXISTS auth_tokens_grant ON auth_tokens(grant_id);'
+  ].join('\n'));
+  const savedResource = db.prepare('SELECT value FROM auth_meta WHERE key=?').get('resource')?.value;
+  if (savedResource && savedResource !== resource) { db.close(); key.fill(0); throw new Error('Auth database belongs to a different public resource'); }
+  db.prepare('INSERT OR IGNORE INTO auth_meta(key,value) VALUES (?,?)').run('resource', resource);
+  let closed = false, installed = false, meshLogin = loginMesh;
+  const time = () => Math.floor(now() / 1000);
+  const mac = value => createHmac('sha256', key).update(value).digest('base64url');
+
+  function encrypt(value, aad) {
+    const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(aad));
+    const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64');
+  }
+  function decrypt(value, aad) {
+    const data = Buffer.from(value, 'base64');
+    if (data.length < 29) throw new Error('Invalid encrypted auth record');
+    const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+    decipher.setAAD(Buffer.from(aad)); decipher.setAuthTag(data.subarray(12, 28));
+    return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
+  }
+  function transaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try { const value = fn(); db.exec('COMMIT'); return value; }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  function setCookie(res, name, value, lifetime) {
+    res.append('Set-Cookie', name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + lifetime + (secure ? '; Secure' : ''));
+  }
+  function cleanup() {
+    const cutoff = time();
+    db.prepare('DELETE FROM auth_login_forms WHERE expires_at <= ?').run(cutoff);
+    db.prepare('DELETE FROM auth_requests WHERE expires_at <= ?').run(cutoff);
+    db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(cutoff);
+    db.prepare('DELETE FROM auth_login_rate WHERE window_start < ?').run(cutoff - 86400);
+  }
+  function withinRate(req, group, maximum) {
+    const rateKey = mac('rate:' + group + ':' + (req.ip || req.socket?.remoteAddress || 'unknown'));
+    const t = time(), record = db.prepare('SELECT * FROM auth_login_rate WHERE rate_key=?').get(rateKey);
+    if (!record || record.window_start <= t - 900) {
+      db.prepare('INSERT OR REPLACE INTO auth_login_rate(rate_key,window_start,count) VALUES (?,?,1)').run(rateKey, t);
+      return true;
+    }
+    db.prepare('UPDATE auth_login_rate SET count=count+1 WHERE rate_key=?').run(rateKey);
+    return record.count < maximum;
+  }
+  function normalizeReturn(value) {
+    if (value === undefined || value === '') return '/';
+    if (typeof value !== 'string' || value.length > 2048 || !value.startsWith('/') || value.startsWith('//') || /[\\\r\n]/.test(value)) throw new InvalidRequestError('Return path must stay on this site');
+    const url = new URL(value, issuer);
+    if (url.origin !== origin || url.hash) throw new InvalidRequestError('Return path must stay on this site');
+    return url.pathname + url.search;
+  }
+  function scopeOf(scopes) {
+    const list = scopes?.length ? scopes : [SCOPE];
+    if (list.length !== 1 || list[0] !== SCOPE) throw new InvalidScopeError('Only mcp:tools is supported');
+    return SCOPE;
+  }
+  function checkResource(value) {
+    if (!value || value.href !== resource) throw new InvalidTargetError('The exact MCP resource is required');
+    return resource;
+  }
+  function redirectAllowed(value) {
+    if (typeof value !== 'string' || value.length > 2048) return false;
+    let url; try { url = new URL(value); } catch { return false; }
+    if (url.username || url.password || url.hash || url.href !== value) return false;
+    if (configuredRedirects.has(value)) return true;
+    return development && LOOPBACK.has(url.hostname) && (url.protocol === 'http:' || url.protocol === 'https:');
+  }
+  function sessionRecord(req) {
+    const raw = cookie(req, sessionCookie);
+    if (!raw) return null;
+    const row = db.prepare('SELECT * FROM auth_sessions WHERE token_hash=?').get(sha(raw));
+    return row && row.expires_at > time() ? row : null;
+  }
+  function principal(row, kind, scope) {
+    return {
+      userId: row.user_id, displayName: row.display_name, email: row.email,
+      meshCookie: decrypt(row.cookie_enc, kind + ':' + (row.sid || row.gid) + ':' + row.user_id),
+      scope, sessionId: row.sid || row.gid
+    };
+  }
+  function authenticateDashboard(req) {
+    const row = sessionRecord(req);
+    return row ? principal(row, 'session', 'dashboard') : null;
+  }
+  function dashboardCsrf(req) {
+    const raw = cookie(req, sessionCookie);
+    return raw && sessionRecord(req) ? mac('dashboard-csrf:' + raw) : null;
+  }
+  function sameOrigin(req) {
+    return header(req, 'origin') === origin && !['cross-site', 'none'].includes(header(req, 'sec-fetch-site'));
+  }
+  function requireDashboardCsrf(req) {
+    const expected = dashboardCsrf(req), supplied = header(req, 'x-csrf-token') || req.body?.csrf;
+    if (!expected || !sameOrigin(req) || !same(expected, supplied)) {
+      const error = new Error('Invalid dashboard CSRF token or origin');
+      error.status = 403; error.code = 'CSRF_INVALID'; throw error;
+    }
+    return true;
+  }
+  function page(title, content) {
+    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + ' — ABiT Remote</title><style>body{font:16px system-ui;max-width:620px;margin:4rem auto;padding:0 1.2rem;color:#142238;background:#f5f7fb}main{background:white;border:1px solid #dbe2ed;border-radius:14px;padding:1.7rem}label{display:block;margin:1rem 0 .3rem}input{box-sizing:border-box;width:100%;padding:.7rem;border:1px solid #9aa8bb;border-radius:6px}button{margin:.8rem .5rem 0 0;padding:.7rem 1rem;border:0;border-radius:6px;background:#174ba0;color:white}a{color:#174ba0}.error{color:#a32020}.detail{overflow-wrap:anywhere;color:#4b5870}small{display:block;margin:.8rem 0}</style></head><body><main><h1>' + escapeHtml(title) + '</h1>' + content + '</main></body></html>';
+  }
+  function showLogin(req, res, returnTo, message = '', status = 200) {
+    cleanup();
+    const form = random(), csrf = random(), old = sessionRecord(req);
+    db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha(form), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
+    setCookie(res, loginCookie, form, ttl.request);
+    res.status(status).type('html').send(page('Sign in to ABiT Remote', '<p>Use your account on the configured ABiT device service.</p>' + (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
+      '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>'));
+  }
+  function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p>')); }
+  function readGrant(gid) {
+    const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
+    if (!grant || grant.revoked || grant.expires_at <= time() || grant.resource !== resource || grant.scope !== SCOPE) throw new InvalidGrantError('Grant is unavailable');
+    return grant;
+  }
+  function issueTokens(grant) {
+    const t = time(), access = 'ar_at_' + random(), refresh = 'ar_rt_' + random();
+    const accessExpiry = Math.min(t + ttl.access, grant.expires_at);
+    const add = db.prepare('INSERT INTO auth_tokens(token_hash,kind,grant_id,client_id,scope,resource,expires_at) VALUES (?,?,?,?,?,?,?)');
+    add.run(sha(access), 'access', grant.gid, grant.client_id, grant.scope, resource, accessExpiry);
+    add.run(sha(refresh), 'refresh', grant.gid, grant.client_id, grant.scope, resource, Math.min(t + ttl.refresh, grant.expires_at));
+    return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: accessExpiry - t, scope: grant.scope };
+  }
+  const clientsStore = {
+    getClient(clientId) {
+      const row = db.prepare('SELECT * FROM auth_clients WHERE client_id=?').get(clientId);
+      if (!row) return undefined;
+      const client = JSON.parse(row.metadata);
+      if (row.secret_enc) client.client_secret = decrypt(row.secret_enc, 'client:' + clientId);
+      return client;
+    },
+    registerClient(input) {
+      if (!Array.isArray(input.redirect_uris) || !input.redirect_uris.length || input.redirect_uris.length > 8 || !input.redirect_uris.every(redirectAllowed)) throw new InvalidClientMetadataError('Redirect URI is not allowed');
+      if (input.token_endpoint_auth_method && !['none', 'client_secret_post'].includes(input.token_endpoint_auth_method)) throw new InvalidClientMetadataError('Unsupported client authentication method');
+      if (input.grant_types?.some(x => !['authorization_code', 'refresh_token'].includes(x)) || input.response_types?.some(x => x !== 'code')) throw new InvalidClientMetadataError('Unsupported OAuth flow');
+      if (input.scope && input.scope !== SCOPE) throw new InvalidClientMetadataError('Unsupported scope');
+      if (input.client_name && (input.client_name.length > 120 || /[\u0000-\u001f]/.test(input.client_name))) throw new InvalidClientMetadataError('Invalid client name');
+      const client = {
+        client_id: input.client_id || randomUUID(), client_id_issued_at: input.client_id_issued_at || time(),
+        client_name: input.client_name || 'MCP client', redirect_uris: [...input.redirect_uris],
+        token_endpoint_auth_method: input.token_endpoint_auth_method || 'client_secret_post',
+        grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope: SCOPE
+      };
+      if (input.client_secret) { client.client_secret = input.client_secret; client.client_secret_expires_at = input.client_secret_expires_at; }
+      const stored = { ...client }; delete stored.client_secret;
+      db.prepare('INSERT INTO auth_clients(client_id,metadata,secret_enc) VALUES (?,?,?)').run(client.client_id, JSON.stringify(stored), client.client_secret ? encrypt(client.client_secret, 'client:' + client.client_id) : null);
+      return client;
+    }
+  };
+  const provider = {
+    clientsStore,
+    async authorize(client, params, res) {
+      checkResource(params.resource); scopeOf(params.scopes);
+      if (!client.redirect_uris.includes(params.redirectUri) || !redirectAllowed(params.redirectUri)) throw new InvalidRequestError('An exact registered redirect URI is required');
+      if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge) || (params.state && params.state.length > 2048)) throw new InvalidRequestError('Invalid authorization parameters');
+      cleanup();
+      const request = random(), session = sessionRecord(res.req);
+      db.prepare('INSERT INTO auth_requests(request_hash,client_id,params,sid,expires_at) VALUES (?,?,?,?,?)').run(sha(request), client.client_id, JSON.stringify({ redirectUri: params.redirectUri, challenge: params.codeChallenge, state: params.state || '', scope: SCOPE, resource }), session?.sid || null, time() + ttl.request);
+      const next = '/consent?request=' + request;
+      res.redirect(303, session ? next : '/login?returnTo=' + encodeURIComponent(next));
+    },
+    async challengeForAuthorizationCode(client, code) {
+      const row = db.prepare('SELECT * FROM auth_codes WHERE code_hash=?').get(sha(code));
+      if (!row || row.client_id !== client.client_id || row.used || row.expires_at <= time()) throw new InvalidGrantError('Authorization code is unavailable');
+      readGrant(row.grant_id);
+      return row.challenge;
+    },
+    async exchangeAuthorizationCode(client, code, _verifier, redirectUri, target) {
+      checkResource(target);
+      return transaction(() => {
+        const row = db.prepare('SELECT * FROM auth_codes WHERE code_hash=?').get(sha(code));
+        if (!row || row.client_id !== client.client_id || row.used || row.expires_at <= time() || !redirectUri || redirectUri !== row.redirect_uri) throw new InvalidGrantError('Authorization code is unavailable');
+        const grant = readGrant(row.grant_id);
+        db.prepare('UPDATE auth_codes SET used=1 WHERE code_hash=?').run(row.code_hash);
+        return issueTokens(grant);
+      });
+    },
+    async exchangeRefreshToken(client, token, scopes, target) {
+      checkResource(target); scopeOf(scopes);
+      const outcome = transaction(() => {
+        const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=? AND kind=?').get(sha(token), 'refresh');
+        if (!row || row.client_id !== client.client_id || row.expires_at <= time() || row.resource !== resource) throw new InvalidGrantError('Refresh token is unavailable');
+        if (row.consumed) {
+          db.prepare('UPDATE auth_grants SET revoked=1 WHERE gid=?').run(row.grant_id);
+          return { replay: true };
+        }
+        const grant = readGrant(row.grant_id);
+        db.prepare('UPDATE auth_tokens SET consumed=1 WHERE token_hash=?').run(row.token_hash);
+        return { tokens: issueTokens(grant) };
+      });
+      if (outcome.replay) throw new InvalidGrantError('Refresh token reuse detected; sign in again');
+      return outcome.tokens;
+    },
+    async verifyAccessToken(token) {
+      const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=? AND kind=?').get(sha(token), 'access');
+      if (!row || row.expires_at <= time() || row.resource !== resource || row.scope !== SCOPE) throw new InvalidTokenError('Access token is unavailable');
+      let grant;
+      try { grant = readGrant(row.grant_id); } catch { throw new InvalidTokenError('Access token is unavailable'); }
+      if (grant.client_id !== row.client_id) throw new InvalidTokenError('Access token is unavailable');
+      return { token, clientId: row.client_id, scopes: [SCOPE], expiresAt: row.expires_at, resource: new URL(resource), extra: { grantId: grant.gid } };
+    },
+    async revokeToken(client, request) {
+      const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=?').get(sha(request.token));
+      if (row?.client_id === client.client_id) db.prepare('UPDATE auth_grants SET revoked=1 WHERE gid=?').run(row.grant_id);
+    }
+  };
+  async function authenticateBearer(req) {
+    const h = header(req, 'authorization'), raw = req.rawHeaders;
+    if (raw && raw.filter((x, i) => i % 2 === 0 && x.toLowerCase() === 'authorization').length > 1) return null;
+    if (typeof h !== 'string' || !/^Bearer ar_at_[A-Za-z0-9_-]{43}$/i.test(h)) return null;
+    try {
+      const verified = await provider.verifyAccessToken(h.slice(7));
+      return principal(readGrant(verified.extra.grantId), 'grant', SCOPE);
+    } catch (error) {
+      if (error instanceof InvalidTokenError || error instanceof InvalidGrantError) return null;
+      throw error;
+    }
+  }
+  function install(app) {
+    if (installed || closed) throw new Error('Auth can be installed once on an open instance');
+    installed = true;
+    const forms = express.Router();
+    forms.use(['/login', '/consent', '/logout'], (req, res, next) => {
+      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
+      next();
+    }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
+    forms.get('/login', (req, res) => {
+      if (!withinRate(req, 'form', 80)) return safeError(res, 429, 'Please wait before trying again.');
+      try { showLogin(req, res, normalizeReturn(req.query.returnTo)); }
+      catch (error) { if (error instanceof InvalidRequestError) safeError(res, 400, error.message); else throw error; }
+    });
+    forms.post('/login', async (req, res) => {
+      const raw = cookie(req, loginCookie);
+      const form = raw ? db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?').get(sha(raw)) : null;
+      if (!sameOrigin(req) || !form || form.expires_at <= time() || typeof req.body?.csrf !== 'string' || !same(form.csrf_hash, sha(req.body.csrf))) return safeError(res, 403, 'Sign-in form expired or came from another origin. Open Sign in again.');
+      const consumed = db.prepare('DELETE FROM auth_login_forms WHERE form_hash=?').run(form.form_hash);
+      if (consumed.changes !== 1) return safeError(res, 403, 'Sign-in form was already used.');
+      setCookie(res, loginCookie, '', 0);
+      if (!withinRate(req, 'login', 15)) return safeError(res, 429, 'Too many sign-in attempts. Please wait.');
+      const { username, password, token } = req.body;
+      if (typeof username !== 'string' || !username.trim() || username.length > 256 || typeof password !== 'string' || !password || password.length > 4096 || (token !== undefined && (typeof token !== 'string' || token.length > 512))) return showLogin(req, res, form.return_to, 'Enter a valid username, password and optional verification code.', 400);
+      let result;
+      try {
+        meshLogin ||= (await import('./abit-mesh-client.mjs')).loginMesh;
+        result = await meshLogin({ baseUrl: meshBaseUrl, username: username.trim(), password, ...(token ? { token } : {}), tlsCa });
+      } catch (error) {
+        const mfa = error?.code === 'MFA_REQUIRED' || error?.code === 'MFA_INVALID';
+        return showLogin(req, res, form.return_to, mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
+      } finally {
+        delete req.body.password; delete req.body.token;
+      }
+      if (!result || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 || typeof result.identity?._id !== 'string' || !result.identity._id.startsWith('user/') || result.identity._id.length > 512) return showLogin(req, res, form.return_to, 'The device service did not confirm a valid account.', 502);
+      const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
+      const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
+      transaction(() => {
+        db.prepare('INSERT INTO auth_sessions(sid,token_hash,user_id,display_name,email,cookie_enc,expires_at) VALUES (?,?,?,?,?,?,?)').run(sid, sha(sessionToken), userId, name, email, encrypt(result.cookie, 'session:' + sid + ':' + userId), time() + ttl.session);
+        if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
+        const next = new URL(form.return_to, issuer);
+        const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
+        if (pending) db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND (sid IS NULL OR sid=?) AND used=0 AND expires_at>?').run(sid, sha(pending), form.previous_sid, time());
+      });
+      setCookie(res, sessionCookie, sessionToken, ttl.session);
+      res.redirect(303, form.return_to);
+    });
+    forms.get('/consent', (req, res) => {
+      const session = sessionRecord(req);
+      const request = typeof req.query.request === 'string' ? req.query.request : '';
+      if (!/^[A-Za-z0-9_-]{43}$/.test(request)) return safeError(res, 400, 'Invalid authorization request.');
+      if (!session) return res.redirect(303, '/login?returnTo=' + encodeURIComponent('/consent?request=' + request));
+      const row = db.prepare('SELECT * FROM auth_requests WHERE request_hash=?').get(sha(request));
+      if (!row || row.used || row.expires_at <= time()) return safeError(res, 400, 'Authorization request expired. Start the connection again.');
+      if (row.sid && row.sid !== session.sid) return safeError(res, 403, 'This authorization request belongs to another session.');
+      if (!row.sid) {
+        const bound = db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND sid IS NULL').run(session.sid, row.request_hash);
+        if (bound.changes !== 1) return safeError(res, 403, 'Authorization request is already bound.');
+      }
+      const client = clientsStore.getClient(row.client_id);
+      if (!client) return safeError(res, 400, 'Client is unavailable.');
+      const params = JSON.parse(row.params), csrf = dashboardCsrf(req);
+      res.type('html').send(page('Connect an AI client', '<p>Signed in as <strong>' + escapeHtml(session.display_name) + '</strong></p><p>' + escapeHtml(session.email) +
+        '</p><p>Client: <strong>' + escapeHtml(client.client_name) + '</strong></p><p>Access: tools on devices permitted to this account.</p><p class="detail">Resource: ' + escapeHtml(resource) +
+        '<br>Return address: ' + escapeHtml(params.redirectUri) + '</p><form method="post" action="/consent"><input type="hidden" name="request" value="' + request +
+        '"><input type="hidden" name="csrf" value="' + csrf + '"><button name="decision" value="allow">Allow connection</button><button name="decision" value="deny">Deny</button></form><p><a href="/login?returnTo=' +
+        encodeURIComponent('/consent?request=' + request) + '">Use a different account</a></p>'));
+    });
+    forms.post('/consent', (req, res) => {
+      try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid consent form or origin.'); }
+      const session = sessionRecord(req), request = req.body.request;
+      if (typeof request !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(request)) return safeError(res, 400, 'Invalid authorization request.');
+      const row = db.prepare('SELECT * FROM auth_requests WHERE request_hash=?').get(sha(request));
+      if (!row || row.used || row.expires_at <= time() || row.sid !== session.sid) return safeError(res, 403, 'Authorization request is unavailable for this session.');
+      const params = JSON.parse(row.params), target = new URL(params.redirectUri);
+      if (params.state) target.searchParams.set('state', params.state);
+      if (!['allow', 'deny'].includes(req.body.decision)) return safeError(res, 400, 'Choose Allow or Deny.');
+      const code = 'ar_code_' + random();
+      const accepted = transaction(() => {
+        const claim = db.prepare('UPDATE auth_requests SET used=1 WHERE request_hash=? AND used=0 AND sid=? AND expires_at>?').run(row.request_hash, session.sid, time());
+        if (claim.changes !== 1) return false;
+        if (req.body.decision === 'deny') return true;
+        const gid = randomUUID();
+        const meshCookie = decrypt(session.cookie_enc, 'session:' + session.sid + ':' + session.user_id);
+        db.prepare('INSERT INTO auth_grants(gid,client_id,user_id,display_name,email,cookie_enc,scope,resource,expires_at) VALUES (?,?,?,?,?,?,?,?,?)').run(gid, row.client_id, session.user_id, session.display_name, session.email, encrypt(meshCookie, 'grant:' + gid + ':' + session.user_id), SCOPE, resource, time() + ttl.refresh);
+        db.prepare('INSERT INTO auth_codes(code_hash,grant_id,client_id,redirect_uri,challenge,expires_at) VALUES (?,?,?,?,?,?)').run(sha(code), gid, row.client_id, params.redirectUri, params.challenge, time() + ttl.code);
+        return true;
+      });
+      if (!accepted) return safeError(res, 403, 'Authorization request was already used.');
+      if (req.body.decision === 'deny') target.searchParams.set('error', 'access_denied');
+      else target.searchParams.set('code', code);
+      res.redirect(303, target.href);
+    });
+    forms.post('/logout', (req, res) => {
+      try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid sign-out form or origin.'); }
+      const session = sessionRecord(req);
+      if (session) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid);
+      setCookie(res, sessionCookie, '', 0);
+      res.redirect(303, '/login');
+    });
+    app.use(forms);
+    app.use(mcpAuthRouter({
+      provider, issuerUrl: issuer, resourceServerUrl: new URL(resource),
+      scopesSupported: [SCOPE], resourceName: 'ABiT Remote Platform',
+      clientRegistrationOptions: { clientSecretExpirySeconds: 30 * 86400 }
+    }));
+  }
+  cleanup();
+  return {
+    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
+    close() { if (!closed) { closed = true; db.close(); key.fill(0); } }
+  };
+}

@@ -1,0 +1,245 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { WebSocketServer } from 'ws';
+import { MeshClient, MeshClientError, loginMesh } from '../src/abit-mesh-client.mjs';
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const nodeId = user => 'node//' + user + '-device';
+
+async function fakeMesh(t, options = {}) {
+  const counts = { commands: 0, logins: 0, controls: 0, received: [], maxActive: 0, active: 0 };
+  const sockets = new Set(), tunnels = new Map(), files = new Map([['/sample.txt', Buffer.from('remote file')]]), pending = new Map();
+  function send(ws, message) { if (ws.readyState === 1) ws.send(JSON.stringify(message)); }
+  function pair(id) {
+    const relay = tunnels.get(id), request = pending.get(id);
+    if (!relay || !request || relay.paired) return;
+    relay.paired = true;
+    send(request.ws, { action: 'msg', responseid: request.message.responseid, result: 'OK' });
+    relay.ws.send('c');
+  }
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (req.url === '/mesh/landing') { res.end('<html>signed in</html>'); return; }
+    if (req.url !== '/mesh/login') { res.writeHead(404).end(); return; }
+    counts.logins++;
+    const form = new URLSearchParams(body), user = form.get('username');
+    if (user === 'mfa' && form.get('token') !== '123456') {
+      res.setHeader('Set-Cookie', ['xid=challenge; HttpOnly', 'xid.sig=signed; HttpOnly']);
+      res.end("<script>var loginMode = '4';</script>"); return;
+    }
+    const accepted = form.get('password') === 'correct-password' && ['alice', 'bob', 'mfa', 'redirect', 'external', 'badcookie'].includes(user);
+    if (!accepted) { res.end("<script>var loginMode = '1';</script>"); return; }
+    res.setHeader('Set-Cookie', ['xid=' + (user === 'badcookie' ? 'forged' : user) + '; HttpOnly', 'xid.sig=signed; HttpOnly']);
+    if (user === 'external') { res.writeHead(302, { Location: 'http://example.invalid/steal' }).end(); return; }
+    if (user === 'redirect') { res.writeHead(302, { Location: '/mesh/landing' }).end(); return; }
+    res.end('<html>signed in</html>');
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, ws => {
+      sockets.add(ws);
+      ws.on('close', () => sockets.delete(ws));
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/mesh/meshrelay.ashx') {
+        const id = url.searchParams.get('id');
+        const relay = { ws, id, chunks: [] };
+        tunnels.set(id, relay);
+        pair(id);
+        ws.on('message', (raw, isBinary) => {
+          if (raw.toString() === '5' && !relay.protocol) { relay.protocol = true; return; }
+          if (isBinary) {
+            let chunk = Buffer.from(raw);
+            if (chunk[0] === 0) chunk = chunk.subarray(1);
+            relay.chunks.push(chunk);
+            if (options.disconnectUpload) { ws.close(); return; }
+            send(ws, { action: 'uploadack', reqid: relay.reqid });
+            return;
+          }
+          const message = JSON.parse(raw.toString());
+          if (message.action === 'ls') {
+            send(ws, { path: message.path, dir: [{ n: 'sample.txt', t: 3, s: 11 }], reqid: message.reqid });
+          } else if (message.action === 'download' && message.sub === 'start') {
+            relay.download = { path: message.path, id: message.id };
+            send(ws, { action: 'download', sub: files.has(message.path) ? 'start' : 'cancel', id: message.id });
+          } else if (message.action === 'download' && message.sub === 'startack') {
+            const bytes = files.get(relay.download.path);
+            const header = Buffer.from([1, 0, 0, 1]);
+            ws.send(Buffer.concat([header, bytes]));
+          } else if (message.action === 'upload') {
+            relay.reqid = message.reqid;
+            relay.path = message.path + '/' + message.name;
+            relay.chunks = [];
+            send(ws, { action: 'uploadstart', reqid: message.reqid });
+          } else if (message.action === 'uploaddone') {
+            files.set(relay.path, Buffer.concat(relay.chunks));
+            send(ws, { action: 'uploaddone', reqid: message.reqid });
+          }
+        });
+        return;
+      }
+      counts.controls++;
+      const user = /(?:^|;\s*)xid=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
+      if (!['alice', 'bob', 'mfa', 'redirect', 'external'].includes(user)) {
+        send(ws, { action: 'close', cause: 'noauth', msg: 'noauth' }); ws.close(); return;
+      }
+      send(ws, { action: 'serverinfo', serverinfo: {} });
+      send(ws, { action: 'userinfo', userinfo: { _id: 'user//' + user, name: 'Verified ' + user } });
+      ws.on('message', raw => {
+        const message = JSON.parse(raw.toString());
+        if (message.action === 'nodes') {
+          send(ws, { action: 'nodes', responseid: randomUUID(), nodes: { 'mesh//other': [{ _id: nodeId('other') }] } });
+          send(ws, { action: 'nodes', responseid: message.responseid, nodes: {
+            ['mesh//' + user]: [{ _id: nodeId(user), name: user + ' computer', osdesc: 'Test OS', conn: 1, agent: { id: 1 } }]
+          } });
+        } else if (message.action === 'meshes') {
+          send(ws, { action: 'meshes', tag: message.tag, meshes: [{ _id: 'mesh//' + user, name: user + ' group', mtype: 2 }] });
+        } else if (message.action === 'authcookie') {
+          send(ws, { action: 'authcookie', cookie: 'relay-auth', rcookie: 'agent-relay-auth' });
+        } else if (message.action === 'msg' && message.type === 'tunnel') {
+          const id = new URL(message.value.replace(/^\*/, 'http://mesh.invalid')).searchParams.get('id');
+          if (options.denyFiles) { send(ws, { action: 'msg', responseid: message.responseid, result: 'Access denied' }); return; }
+          pending.set(id, { ws, message });
+          pair(id);
+        } else if (message.action === 'runcommands') {
+          counts.commands++; counts.received.push(message); counts.active++;
+          counts.maxActive = Math.max(counts.maxActive, counts.active);
+          if (options.onCommand) { options.onCommand({ ws, message, send, counts, user }); return; }
+          send(ws, { action: 'runcommands', responseid: message.responseid, result: 'OK' });
+          send(ws, { action: 'msg', type: 'runcommands', responseid: 'unrelated', result: 'wrong output' });
+          setTimeout(() => {
+            counts.active--;
+            send(ws, { action: 'msg', type: 'runcommands', responseid: message.responseid, result: message.cmds });
+          }, 20);
+        }
+      });
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + '/mesh/';
+  t.after(async () => {
+    for (const socket of sockets) socket.terminate();
+    await new Promise(resolve => wss.close(resolve));
+    await new Promise(resolve => server.close(resolve));
+  });
+  const client = (user = 'alice', extra = {}) => {
+    const instance = new MeshClient({ baseUrl, cookie: 'xid=' + user + '; xid.sig=signed', timeoutMs: 1500, ...extra });
+    t.after(() => instance.close());
+    return instance;
+  };
+  return { baseUrl, client, counts, files };
+}
+
+test('only HTTPS or explicit loopback HTTP bases are accepted', () => {
+  for (const baseUrl of ['http://example.com/', 'file:///server', 'https://user:pass@example.com/', 'https://example.com/?auth=x']) {
+    assert.throws(() => new MeshClient({ baseUrl, cookie: 'xid=a' }), error => error.code === 'INVALID_ARGUMENT');
+  }
+  assert.throws(() => new MeshClient({ baseUrl: 'https://example.com/', cookie: 'xid=a\r\nInjected: x' }), error => error.code === 'AUTH_FAILED');
+});
+test('connect verifies identity and device lists use actual per-user session', async t => {
+  const mesh = await fakeMesh(t);
+  const alice = mesh.client(), bob = mesh.client('bob');
+  const [a, b] = await Promise.all([alice.connect(), bob.connect()]);
+  assert.equal(a._id, 'user//alice'); assert.equal(b._id, 'user//bob');
+  a._id = 'user//forged';
+  assert.equal(alice.identity._id, 'user//alice');
+  const [ad, bd, groups] = await Promise.all([alice.listDevices(), bob.listDevices(), alice.listGroups()]);
+  assert.equal(ad[0]._id, nodeId('alice')); assert.equal(ad[0].meshid, 'mesh//alice');
+  assert.equal(bd[0]._id, nodeId('bob')); assert.equal(groups[0]._id, 'mesh//alice');
+});
+test('login requires WS identity, not 200 or issued cookies', async t => {
+  const { baseUrl } = await fakeMesh(t);
+  const result = await loginMesh({ baseUrl, username: 'alice', password: 'correct-password' });
+  assert.equal(result.identity._id, 'user//alice');
+  assert.match(result.cookie, /xid\.sig=signed/);
+  for (const [username, password] of [['alice', 'wrong'], ['badcookie', 'correct-password']]) {
+    await assert.rejects(loginMesh({ baseUrl, username, password }), error => error.code === 'AUTH_FAILED' && !error.message.includes(password));
+  }
+});
+test('MFA challenges are explicit and token completion is verified', async t => {
+  const { baseUrl } = await fakeMesh(t);
+  await assert.rejects(loginMesh({ baseUrl, username: 'mfa', password: 'correct-password' }), error => error.code === 'MFA_REQUIRED');
+  await assert.rejects(loginMesh({ baseUrl, username: 'mfa', password: 'correct-password', token: '000000' }), error => error.code === 'MFA_INVALID');
+  const result = await loginMesh({ baseUrl, username: 'mfa', password: 'correct-password', token: '123456' });
+  assert.equal(result.identity._id, 'user//mfa');
+});
+test('login follows same-origin redirects and rejects external destinations', async t => {
+  const { baseUrl } = await fakeMesh(t);
+  assert.equal((await loginMesh({ baseUrl, username: 'redirect', password: 'correct-password' })).identity._id, 'user//redirect');
+  await assert.rejects(loginMesh({ baseUrl, username: 'external', password: 'correct-password' }), error => error.code === 'AUTH_FAILED' && !error.message.includes('correct-password'));
+});
+test('commands correlate completion, ignore dispatch ACK and serialize each device across clients', async t => {
+  const mesh = await fakeMesh(t);
+  const a = mesh.client(), b = mesh.client();
+  const result = await Promise.all([
+    a.runCommand({ deviceId: nodeId('alice'), command: 'first' }),
+    b.runCommand({ deviceId: nodeId('alice'), command: 'second', shell: 'powershell' })
+  ]);
+  assert.deepEqual(result, [{ output: 'first', completion: 'received' }, { output: 'second', completion: 'received' }]);
+  assert.equal(mesh.counts.maxActive, 1);
+  assert.notEqual(mesh.counts.received[0].responseid, mesh.counts.received[1].responseid);
+  assert.equal(mesh.counts.received[1].type, 2);
+});
+test('denied commands reject with a redacted error and never retry', async t => {
+  const mesh = await fakeMesh(t, { onCommand({ ws, message, send }) {
+    send(ws, { action: 'runcommands', responseid: message.responseid, result: 'Access denied: ' + message.cmds });
+  } });
+  const client = mesh.client();
+  await assert.rejects(client.runCommand({ deviceId: nodeId('alice'), command: 'private-command' }), error => {
+    assert(error instanceof MeshClientError);
+    assert.equal(error.code, 'ACCESS_DENIED');
+    assert(!error.message.includes('private-command'));
+    return true;
+  });
+  assert.equal(mesh.counts.commands, 1);
+});
+test('timeout is unknown outcome and closes queued commands without resending', async t => {
+  const mesh = await fakeMesh(t, { onCommand() {} });
+  const client = mesh.client();
+  const first = client.runCommand({ deviceId: nodeId('alice'), command: 'slow', timeoutMs: 40 });
+  const queued = client.runCommand({ deviceId: nodeId('alice'), command: 'queued', timeoutMs: 40 });
+  const results = await Promise.allSettled([first, queued]);
+  assert.equal(results[0].reason.code, 'OUTCOME_UNKNOWN');
+  assert.equal(results[0].reason.outcome, 'unknown');
+  assert.equal(results[1].reason.code, 'DISCONNECTED');
+  await pause(50);
+  assert.equal(mesh.counts.commands, 1);
+});
+test('disconnect after dispatch is unknown outcome without an automatic reconnect', async t => {
+  const mesh = await fakeMesh(t, { onCommand({ ws }) { ws.close(); } });
+  await assert.rejects(mesh.client().runCommand({ deviceId: nodeId('alice'), command: 'change' }), error => error.code === 'OUTCOME_UNKNOWN');
+  assert.equal(mesh.counts.commands, 1); assert.equal(mesh.counts.controls, 1);
+});
+test('completed output is byte-bounded with no unbounded error text', async t => {
+  const mesh = await fakeMesh(t, { onCommand({ ws, message, send }) {
+    send(ws, { action: 'msg', type: 'runcommands', responseid: message.responseid, result: 'private'.repeat(30) });
+  } });
+  await assert.rejects(mesh.client('alice', { maxOutputBytes: 32 }).runCommand({ deviceId: nodeId('alice'), command: 'large' }), error => error.code === 'OUTPUT_LIMIT' && error.outcome === 'received' && !error.message.includes('private'));
+});
+test('p5 file listing, download and acknowledged upload preserve byte content', async t => {
+  const mesh = await fakeMesh(t), client = mesh.client();
+  assert.equal((await client.listFiles({ deviceId: nodeId('alice'), path: '/' })).dir[0].n, 'sample.txt');
+  assert.equal((await client.readFile({ deviceId: nodeId('alice'), path: '/sample.txt' })).toString(), 'remote file');
+  const payload = Buffer.concat([Buffer.from('{'), Buffer.alloc(65563, 7), Buffer.from([0, 1, 2])]);
+  const written = await client.writeFile({ deviceId: nodeId('alice'), path: { directory: '/tmp', name: 'target.bin' }, data: payload });
+  assert.equal(written.bytesWritten, payload.length);
+  assert.deepEqual(mesh.files.get('/tmp/target.bin'), payload);
+  await client.writeFile({ deviceId: nodeId('alice'), path: { directory: '/tmp', name: 'empty' }, data: Buffer.alloc(0) });
+  assert.equal(mesh.files.get('/tmp/empty').length, 0);
+});
+test('file read limits and permission denials do not become successful empty results', async t => {
+  const mesh = await fakeMesh(t), client = mesh.client();
+  await assert.rejects(client.readFile({ deviceId: nodeId('alice'), path: '/sample.txt', maxBytes: 3 }), error => error.code === 'OUTPUT_LIMIT');
+  await assert.rejects(client.readFile({ deviceId: nodeId('alice'), path: '/missing' }), error => error.code === 'REMOTE_REJECTED');
+  await assert.rejects(client.writeFile({ deviceId: nodeId('alice'), path: '/ambiguous', data: 'x' }), error => error.code === 'INVALID_ARGUMENT');
+  const denied = await fakeMesh(t, { denyFiles: true });
+  await assert.rejects(denied.client().listFiles({ deviceId: nodeId('alice'), path: '/' }), error => error.code === 'ACCESS_DENIED');
+});
+test('a disconnected upload is unknown outcome and is never resent', async t => {
+  const mesh = await fakeMesh(t, { disconnectUpload: true });
+  await assert.rejects(mesh.client().writeFile({ deviceId: nodeId('alice'), path: { directory: '/tmp', name: 'partial' }, data: 'abc' }), error => error.code === 'OUTCOME_UNKNOWN');
+});

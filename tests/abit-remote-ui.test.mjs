@@ -1,0 +1,272 @@
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile, access } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { chromium } from 'playwright';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const me = { userId: 'user/test/operator', displayName: 'QA Operator', email: 'operator@example.invalid', csrf: 'fixture-csrf-not-a-real-token', version: '0.1.0-candidate', monthlyToolCallLimit: null };
+const at = '2026-12-14T09:40:00.000Z';
+const devices = [
+  { deviceId: 'node/test/windows-qa', name: 'WINDOWS-QA-01', groupId: 'mesh/test/qa', os: 'Windows Server 2022', online: true, lastSeen: at, agent: { id: 4, version: 1 }, capabilities: { commands: true, files: true, nativeDesktop: 'Check session availability in remote console', browser: 'Requires ABiT browser helper on selected device' } },
+  { deviceId: 'node/test/linux-qa', name: 'LINUX-QA-01', groupId: 'mesh/test/qa', os: 'Ubuntu 24.04 LTS', online: true, lastSeen: at, agent: { id: 6, version: 1 }, capabilities: { commands: true, files: true, nativeDesktop: 'Check session availability in remote console', browser: 'Requires ABiT browser helper on selected device' } },
+  { deviceId: 'node/test/archive', name: 'ARCHIVE-QA', groupId: 'mesh/test/qa', os: 'Windows 11', online: false, lastSeen: '2026-12-13T10:15:00.000Z', agent: null, capabilities: { commands: false, files: false, nativeDesktop: 'Check session availability in remote console', browser: 'Requires ABiT browser helper on selected device' } }
+];
+const clone = value => JSON.parse(JSON.stringify(value));
+const fixtureJob = (overrides = {}) => ({ jobId: 'job-fixture-1', deviceId: devices[0].deviceId, requestId: 'fixture-request-1', kind: 'command', label: 'Fixture connectivity check', state: 'running', createdAt: at, startedAt: at, finishedAt: null, updatedAt: at, expiresAt: '2026-12-14T09:41:00.000Z', terminal: false, reconciliationRequired: false, ...overrides });
+let browser, server, base;
+before(async () => {
+  const [html, js] = await Promise.all([
+    readFile(path.join(root, 'src/abit-remote-ui.html')),
+    readFile(path.join(root, 'src/abit-remote-ui.js'))
+  ]);
+  server = createServer((req, res) => {
+    if (req.url === '/' || req.url === '/assets/app.js') {
+      res.setHeader('Content-Type', req.url === '/' ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(req.url === '/' ? html : js);
+    } else {
+      // This server never executes operations. Every API used below is intercepted by Playwright.
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Fixture route missing' }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  base = 'http://127.0.0.1:' + server.address().port;
+  browser = await chromium.launch({ headless: true });
+});
+after(async () => {
+  await browser?.close();
+  if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});
+async function scenario(t, options = {}) {
+  const context = await browser.newContext({ viewport: options.viewport || { width: 1440, height: 960 }, colorScheme: 'light' });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const fixture = {
+    devices: clone(options.devices ?? devices), jobs: clone(options.jobs ?? []), audit: clone(options.audit ?? []),
+    me: clone(me), overrides: new Map(), requests: [], errors: []
+  };
+  page.on('pageerror', error => fixture.errors.push(error.message));
+  await context.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== base) return route.abort();
+    if (!url.pathname.startsWith('/api/')) return route.continue();
+    const entry = { method: request.method(), path: url.pathname, headers: request.headers(), body: request.postData() ? request.postDataJSON() : null };
+    fixture.requests.push(entry);
+    const override = fixture.overrides.get(entry.method + ' ' + entry.path);
+    let result;
+    if (override) result = await override(entry, fixture);
+    else if (entry.path === '/api/me') result = { body: fixture.me };
+    else if (entry.path === '/api/devices') result = { body: fixture.devices };
+    else if (entry.path === '/api/jobs') result = { body: fixture.jobs };
+    else if (entry.path === '/api/audit') result = { body: fixture.audit };
+    else if (entry.method === 'GET' && entry.path.startsWith('/api/jobs/')) {
+      const id = decodeURIComponent(entry.path.slice('/api/jobs/'.length));
+      const job = fixture.jobs.find(item => item.jobId === id);
+      result = job ? { body: job } : { status: 404, body: { error: { message: 'Fixture job not found' } } };
+    } else result = { status: 404, body: { error: 'Unexpected fixture API request' } };
+    await route.fulfill({ status: result.status || 200, contentType: result.contentType || 'application/json', body: result.raw ?? JSON.stringify(result.body) });
+  });
+  if (options.clock) await page.clock.install({ time: new Date(at) });
+  await page.goto(base);
+  await page.waitForFunction(() => document.getElementById('accountName').textContent === 'QA Operator');
+  await page.waitForFunction(() => document.getElementById('metricTotal').textContent !== '—');
+  return { page, context, fixture };
+}
+async function waitText(page, id, value) {
+  await page.waitForFunction(({ id, value }) => document.getElementById(id).textContent.includes(value), { id, value });
+}
+async function assertFits(page) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, 'Page must not overflow horizontally');
+}
+test('desktop inventory, truthful counts, filters and local theme render without external requests', async t => {
+  const { page, fixture } = await scenario(t);
+  assert.equal(await page.locator('#metricTotal').textContent(), '3');
+  assert.equal(await page.locator('#metricOnline').textContent(), '2');
+  assert.equal(await page.locator('#metricOffline').textContent(), '1');
+  assert.equal(await page.locator('#accountEmail').textContent(), me.email);
+  assert.match(await page.locator('#limitLabel').textContent(), /No monthly call cap/);
+  assert.equal(await page.locator('#deviceRows tr').count(), 3);
+  assert.equal(await page.locator('#deviceRows tr').nth(2).locator('button').isDisabled(), true);
+  assert.equal(await page.locator('#addDeviceButton').getAttribute('href'), '/console/');
+  assert.equal(fixture.requests.filter(item => ['/api/jobs', '/api/audit'].includes(item.path)).length, 0);
+  await page.locator('#deviceFilter').selectOption('online');
+  assert.equal(await page.locator('#deviceRows tr').count(), 2);
+  await page.locator('#deviceFilter').selectOption('all');
+  await page.locator('#cardLayout').click();
+  await page.locator('#deviceCards').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#deviceCards article').count(), 3);
+  assert.equal(await page.locator('#deviceCards').getByText('Browser', { exact: true }).count(), 0);
+  await assertFits(page);
+  const proof = path.join(root, '.runtime', 'abit-dashboard-proof.png');
+  await access(path.dirname(proof));
+  await page.screenshot({ path: proof, fullPage: true });
+  t.diagnostic('Synthetic fixture screenshot: ' + proof);
+  await page.locator('#themeButton').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  assert.deepEqual(fixture.errors, []);
+});
+test('mobile empty states are honest and all navigation stays within the viewport', async t => {
+  const { page, fixture } = await scenario(t, { viewport: { width: 375, height: 812 }, devices: [] });
+  assert.equal(await page.locator('#metricTotal').textContent(), '0');
+  await waitText(page, 'devicesEmpty', 'No devices yet');
+  assert.equal(await page.locator('#emptyAddDevice').isVisible(), true);
+  await assertFits(page);
+  await page.locator('.nav [data-view="jobs"]').click();
+  await waitText(page, 'jobsEmpty', 'No jobs yet');
+  await page.locator('#jobsEmpty').waitFor({ state: 'visible' });
+  await assertFits(page);
+  await page.locator('.nav [data-view="audit"]').click();
+  await page.locator('#auditEmpty').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#auditCount').textContent(), '0');
+  await page.setViewportSize({ width: 320, height: 700 });
+  await assertFits(page);
+  assert.equal(await page.evaluate(() => {
+    const brand = document.querySelector('.brand').getBoundingClientRect();
+    const account = document.querySelector('.account').getBoundingClientRect();
+    return brand.bottom <= account.top || brand.right <= account.left;
+  }), true, 'Account identity must not overlap the brand on small screens');
+  assert.deepEqual(fixture.errors, []);
+});
+test('external labels are text and JSON failures remain visible while preserving loaded inventory', async t => {
+  const dangerous = '<img src=x onerror="window.fixtureUnsafe=true">';
+  const { page, fixture } = await scenario(t, { devices: [{ ...devices[0], name: dangerous }] });
+  assert.equal(await page.locator('#deviceRows [data-field="name"]').textContent(), dangerous);
+  assert.equal(await page.locator('#deviceRows img').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixtureUnsafe), undefined);
+  fixture.overrides.set('GET /api/devices', () => ({ status: 502, body: { error: { message: 'Inventory provider unavailable.' } } }));
+  await page.locator('#refreshButton').click();
+  await waitText(page, 'noticeText', 'Inventory provider unavailable.');
+  assert.equal(await page.locator('#metricTotal').textContent(), '1');
+  assert.match(await page.locator('#noticeText').textContent(), /last loaded information/);
+  fixture.overrides.set('GET /api/devices', () => ({ contentType: 'application/json', raw: '{incomplete' }));
+  await page.locator('#refreshButton').click();
+  await waitText(page, 'noticeText', 'incomplete response');
+  assert.deepEqual(fixture.errors, []);
+});
+
+test('command dialog retains keyboard focus and submits the selected device with CSRF and a request ID', async t => {
+  const { page, fixture } = await scenario(t);
+  fixture.overrides.set('POST /api/jobs', entry => {
+    const job = fixtureJob({ deviceId: entry.body.device_id, requestId: entry.body.request_id, label: entry.body.label, state: 'completed', terminal: true, finishedAt: at, result: { status: 'completed', code: 'COMPLETED', exitCode: 0, output: '<fixture output>\nUI check only', outputTruncated: true, replayed: false } });
+    fixture.jobs.push(job);
+    return { status: 201, body: job };
+  });
+  const trigger = page.locator('#deviceRows tr').first().locator('[data-action="command"]');
+  await trigger.click();
+  await page.locator('#commandDialog').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#commandDeviceId').textContent(), devices[0].deviceId);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'commandInput');
+  for (let n = 0; n < 8; n++) {
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.closest('dialog')?.id), 'commandDialog');
+  }
+  await page.keyboard.press('Escape');
+  await page.locator('#commandDialog').waitFor({ state: 'hidden' });
+  assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
+  await trigger.click();
+  await page.locator('#commandLabel').fill('Connectivity UI fixture');
+  await page.locator('#commandInput').fill('echo UI fixture only');
+  await page.locator('#runCommandButton').click();
+  await page.locator('#jobDialog').waitFor({ state: 'visible' });
+  await waitText(page, 'jobOutput', '<fixture output>');
+  const post = fixture.requests.find(entry => entry.method === 'POST' && entry.path === '/api/jobs');
+  assert.ok(post);
+  assert.equal(post.body.device_id, devices[0].deviceId);
+  assert.equal(post.body.command, 'echo UI fixture only');
+  assert.equal(post.body.timeout_ms, 60000);
+  assert.equal(post.body.shell, 'auto');
+  assert.match(post.body.request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.equal(post.headers['x-csrf-token'], me.csrf);
+  assert.equal(post.headers.origin, base);
+  assert.match(await page.locator('#jobExitCode').textContent(), /Exit code: 0 · COMPLETED/);
+  assert.match(await page.locator('#jobOutput').textContent(), /recorded output was truncated/);
+  assert.notEqual(await page.locator('#jobCreated').textContent(), 'Not reported');
+  assert.equal(await page.locator('#cancelJobButton').isVisible(), false);
+  assert.equal(await page.locator('#reconcileJobButton').isVisible(), false);
+  assert.equal(fixture.requests.filter(entry => entry.method === 'POST' && entry.path === '/api/jobs').length, 1);
+  assert.deepEqual(fixture.errors, []);
+});
+test('uncertain submission is never retried and reopening preserves its device until existing-job reconciliation', async t => {
+  const { page, fixture } = await scenario(t);
+  fixture.overrides.set('POST /api/jobs', () => ({ status: 503, body: { error: { message: 'Acceptance could not be confirmed.' } } }));
+  await page.locator('#deviceRows tr').first().locator('[data-action="command"]').click();
+  await page.locator('#commandInput').fill('echo ambiguous fixture');
+  await page.locator('#runCommandButton').click();
+  await waitText(page, 'commandError', 'may already exist');
+  assert.equal(await page.locator('#runCommandButton').isDisabled(), true);
+  assert.equal(await page.locator('#commandInput').isDisabled(), true);
+  await page.locator('#commandDialog [data-close]').first().click();
+  await page.locator('#deviceRows tr').nth(1).locator('[data-action="command"]').click();
+  assert.equal(await page.locator('#commandDeviceId').textContent(), devices[0].deviceId);
+  await page.locator('#checkJobsButton').click();
+  await waitText(page, 'commandError', 'Acceptance remains unconfirmed');
+  const post = fixture.requests.find(entry => entry.method === 'POST' && entry.path === '/api/jobs');
+  fixture.jobs.push(fixtureJob({ requestId: post.body.request_id, state: 'outcome_unknown', reconciliationRequired: true }));
+  await page.locator('#checkJobsButton').click();
+  await page.locator('#jobDialog').waitFor({ state: 'visible' });
+  await page.locator('#reconcileJobButton').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#cancelJobButton').isVisible(), false);
+  fixture.overrides.set('POST /api/jobs/job-fixture-1/reconcile', () => {
+    Object.assign(fixture.jobs[0], { state: 'completed', terminal: true, reconciliationRequired: false, finishedAt: at, result: { code: 'COMPLETED', exitCode: 0, output: 'Existing fixture result verified.', replayed: true } });
+    return { body: fixture.jobs[0] };
+  });
+  await page.locator('#reconcileJobButton').click();
+  await waitText(page, 'jobOutput', 'Existing fixture result verified.');
+  assert.match(await page.locator('#jobSubtitle').textContent(), /Previously recorded/);
+  assert.equal(await page.locator('#reconcileJobButton').isVisible(), false);
+  assert.equal(fixture.requests.filter(entry => entry.method === 'POST' && entry.path === '/api/jobs').length, 1);
+  const reconcile = fixture.requests.find(entry => entry.path.endsWith('/reconcile'));
+  assert.equal(reconcile.headers['x-csrf-token'], me.csrf);
+  assert.deepEqual(reconcile.body, {});
+  assert.deepEqual(fixture.errors, []);
+});
+test('cancellation is explicit and a mobile job result remains usable', async t => {
+  const { page, fixture } = await scenario(t, { viewport: { width: 375, height: 812 }, jobs: [fixtureJob()] });
+  await page.locator('.nav [data-view="jobs"]').click();
+  await page.locator('#jobRows [data-action="job"]').first().click();
+  await page.locator('#cancelJobButton').waitFor({ state: 'visible' });
+  fixture.overrides.set('POST /api/jobs/job-fixture-1/cancel', () => {
+    fixture.jobs[0].state = 'cancel_requested';
+    return { body: fixture.jobs[0] };
+  });
+  assert.equal(fixture.requests.some(entry => entry.method === 'POST'), false);
+  await page.locator('#cancelJobButton').click();
+  await waitText(page, 'jobStatus', 'Cancellation requested');
+  assert.equal(await page.locator('#cancelJobButton').isVisible(), false);
+  await assertFits(page);
+  assert.equal(await page.locator('#jobDialog').evaluate(node => node.getBoundingClientRect().width <= window.innerWidth), true);
+  assert.equal(fixture.requests.filter(entry => entry.path.endsWith('/cancel')).length, 1);
+  assert.deepEqual(fixture.errors, []);
+});
+test('only the active view is polled and audit uses whitelisted display fields', async t => {
+  const { page, fixture } = await scenario(t, { clock: true, audit: [{ seq: 9, at, event: 'job.completed', deviceId: devices[0].deviceId, jobId: 'job-fixture-1', detail: { label: 'Fixture verification', state: 'completed', meshCookie: 'DO-NOT-RENDER-THIS-FIXTURE' } }] });
+  await page.locator('.nav [data-view="audit"]').click();
+  await waitText(page, 'auditCount', '1');
+  const deviceCount = fixture.requests.filter(entry => entry.path === '/api/devices').length;
+  const auditCount = fixture.requests.filter(entry => entry.path === '/api/audit').length;
+  await page.clock.runFor(15010);
+  await page.waitForFunction(() => document.getElementById('refreshButton').disabled === false);
+  assert.equal(fixture.requests.filter(entry => entry.path === '/api/devices').length, deviceCount);
+  assert.equal(fixture.requests.filter(entry => entry.path === '/api/audit').length, auditCount + 1);
+  assert.equal(fixture.requests.filter(entry => entry.path === '/api/jobs').length, 0);
+  assert.match(await page.locator('#auditRows').textContent(), /Fixture verification/);
+  assert.doesNotMatch(await page.locator('body').textContent(), /DO-NOT-RENDER-THIS-FIXTURE/);
+  assert.deepEqual(fixture.errors, []);
+});
+test('session expiry shows sign-in and removes actionable stale inventory', async t => {
+  const { page, fixture } = await scenario(t);
+  fixture.overrides.set('GET /api/devices', () => ({ status: 401, body: { error: { message: 'Session expired' } } }));
+  await page.locator('#refreshButton').click();
+  await page.locator('#noticeLink').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#accountName').textContent(), 'Sign-in required');
+  assert.equal(await page.locator('#deviceTablePanel').isVisible(), false);
+  assert.equal(await page.locator('#deviceCards').isVisible(), false);
+  assert.equal(await page.locator('#signoutButton').isDisabled(), true);
+  assert.equal(await page.locator('#metricTotal').textContent(), '—');
+  assert.equal(fixture.requests.some(entry => entry.method === 'POST'), false);
+  assert.deepEqual(fixture.errors, []);
+});

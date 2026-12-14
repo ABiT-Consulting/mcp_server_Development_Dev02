@@ -1,0 +1,230 @@
+/**
+ * Pinned MeshCentral foreground launcher for the generated ABiT local-Mesh profile.
+ * --check performs read-only preflight. No dependency installation or service creation.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createRequire } from 'node:module';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { MESH_SECURITY_PATCH, MeshSecurityPatchError, verifySecurityPatch } from './abit-mesh-security-patch.mjs';
+
+const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MESH_VERSION = '1.3.2';
+const WINDOWS_PINS = { 'node-windows': '1.0.0-beta.8', 'loadavg-windows': '1.1.1' };
+const APPROVED_BASE_OVERRIDES = { ws: '8.23.2', 'node-forge': '1.4.5' };
+export class MeshStartError extends Error {
+  constructor(code, message) { super(message); this.name = 'MeshStartError'; this.code = code; }
+}
+function fail(code, message) { throw new MeshStartError(code, message); }
+export function assertHubNodeVersion(version = process.versions.node) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  const parts = match?.slice(1).map(Number);
+  if (!parts || parts[0] < 22 || (parts[0] === 22 && (parts[1] < 21 || (parts[1] === 21 && parts[2] < 1)))) {
+    fail('NODE_VERSION', 'The ABiT hub requires Node22.21.1 or newer; use the tested Node24 family.');
+  }
+}
+async function verifyMeshEntry(meshEntry, securityVerifier) {
+  let result;
+  try { result = await securityVerifier({ meshRoot: path.dirname(meshEntry) }); }
+  catch (error) {
+    if (error instanceof MeshSecurityPatchError) throw error;
+    fail('MESH_SECURITY_PATCH_FAILED', 'The reviewed Mesh security patch could not be verified.');
+  }
+  if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_SECURITY_PATCH.patchedSha256) {
+    fail('MESH_SECURITY_PATCH_REQUIRED', 'Apply the reviewed ABiT Mesh security patch after npm ci and before startup.');
+  }
+  return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
+}
+function normalized(value) {
+  if (Array.isArray(value)) return value.map(normalized);
+  if (!value || typeof value !== 'object') return value;
+  const result = Object.create(null);
+  for (const [key, item] of Object.entries(value)) {
+    const lower = key.toLowerCase();
+    if (['__proto__', 'prototype', 'constructor'].includes(lower) || Object.hasOwn(result, lower)) fail('CONFIG_INVALID', 'Configuration contains ambiguous or unsafe keys.');
+    result[lower] = normalized(item);
+  }
+  return result;
+}
+function assertNoLinks(target) {
+  let current = path.resolve(target);
+  while (current !== path.dirname(current)) {
+    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) fail('PRIVATE_PATH_REQUIRED', 'Mesh private paths cannot cross a symbolic link or junction.');
+    current = path.dirname(current);
+  }
+}
+export function assertPrivateMeshDirectory(directory) {
+  assertNoLinks(directory);
+  if (!fs.lstatSync(directory).isDirectory()) fail('PRIVATE_PATH_REQUIRED', 'Mesh datapath must be an existing private directory.');
+  if (process.platform === 'win32') {
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      "$root=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PATH__'))",
+      "$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')",
+      "$queue=New-Object 'System.Collections.Generic.Stack[string]'; $queue.Push($root); $count=0",
+      "while($queue.Count -gt 0){",
+      " $item=Get-Item -LiteralPath ($queue.Pop()) -Force; $count++; if($count -gt 100000){throw 'Private tree limit'}",
+      " if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Reparse point'}",
+      " $acl=Get-Acl -LiteralPath $item.FullName",
+      " foreach($rule in $acl.Access){if($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value){throw 'Nonprivate ACL'}}",
+      " if($item.PSIsContainer){foreach($child in Get-ChildItem -LiteralPath $item.FullName -Force){$queue.Push($child.FullName)}}",
+      "}", "'private-acl-verified'"
+    ].join('\n').replace('__PATH__', Buffer.from(directory, 'utf8').toString('base64'));
+    try {
+      execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 30000, stdio: 'pipe' });
+    } catch { fail('PRIVATE_PATH_REQUIRED', 'Mesh datapath ACL must admit only this service identity, SYSTEM and Administrators.'); }
+  } else {
+    const pending = [directory]; let count = 0;
+    while (pending.length) {
+      const target = pending.pop(), stat = fs.lstatSync(target);
+      if (++count > 100000 || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) fail('PRIVATE_PATH_REQUIRED', 'Mesh private directory contains an unsupported entry.');
+      if ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()) fail('PRIVATE_PATH_REQUIRED', 'Mesh files must be owner-only and owned by the service identity.');
+      if (stat.isDirectory()) for (const name of fs.readdirSync(target)) pending.push(path.join(target, name));
+    }
+  }
+}
+function has(value) { return value !== undefined && value !== null; }
+export function validateMeshConfiguration(input, dataPath) {
+  const config = normalized(input);
+  if (!config || typeof config !== 'object' || Array.isArray(config)) fail('CONFIG_INVALID', 'Mesh configuration must be an object.');
+  const s = config.settings, domains = config.domains;
+  if (!s || !domains || !domains.console || Object.keys(domains).some(name => !['', 'console'].includes(name) && !name.startsWith('_'))) fail('CONFIG_INVALID', 'The generated console-domain Mesh configuration is required.');
+  const administrative = /^(?:x?install|x?uninstall|start|stop|restart|createaccount|resetaccount|adminaccount|admin|unadmin|deletedomain|deletedefaultdomain|removesubdomain|nousers|user|name|domain|email|pass|token|unsealkey|logintoken|logintokenkey|logintokengen|mailtokengen|loadconfigfromdb|configfile|configkey|npmpath|recordencryptionrecode|setuptelegram|removetestagents|agentupdatetest|hashpassword|hashpass|indexmcrec|dumpcores|dev|translate|migratevolumeinfo|help|launch|show.*|listuserids|clearpower|db.*|vault.*)$/;
+  if (Object.keys(s).some(key => administrative.test(key))) fail('CONFIG_INVALID', 'Administrative commands and startup overrides are not allowed inside this server configuration.');
+  const loopback = new Set(['127.0.0.1', '::1', 'localhost']);
+  if (!loopback.has(s.portbind) || !loopback.has(s.agentportbind) || s.agentporttls !== false) fail('LOOPBACK_REQUIRED', 'Mesh web and native listeners must bind loopback; native TLS is offloaded only there.');
+  if (typeof s.tlsoffload !== 'string' || !s.tlsoffload.split(',').every(ip => loopback.has(ip.trim()))) fail('LOOPBACK_REQUIRED', 'TLS offload must trust only explicit loopback addresses.');
+  if (has(s.trustedproxy) && (typeof s.trustedproxy !== 'string' || !s.trustedproxy.split(',').every(ip => loopback.has(ip.trim())))) fail('LOOPBACK_REQUIRED', 'Trusted proxy addresses must stay on loopback.');
+  for (const port of [s.port, s.agentport]) if (!Number.isInteger(port) || port < 1024 || port > 65535) fail('CONFIG_INVALID', 'Mesh private listener ports must be unprivileged TCP ports.');
+  if (s.port === s.agentport || s.redirport !== 0 || s.mpsport !== 0 || s.exactports !== true || s.wanonly !== true) fail('CONFIG_INVALID', 'Use distinct exact private ports with redirect and AMT listeners disabled.');
+  if (s.selfupdate !== false || s.noagentupdate !== 1 || s.lockagentdownload !== true || s.ignoreagenthashcheck || s.no2factorauth === true || s.debug) fail('CONFIG_INVALID', 'Controlled updates, locked downloads, MFA and agent certificate validation are required.');
+  let cert;
+  try { cert = new URL(domains.console.certurl); } catch { fail('CONFIG_INVALID', 'The console domain needs its external HTTPS certUrl.'); }
+  if (cert.protocol !== 'https:' || cert.username || cert.password || cert.pathname !== '/' || cert.search || cert.hash || loopback.has(cert.hostname)) fail('CONFIG_INVALID', 'certUrl must be the approved public HTTPS origin.');
+  if (s.cert !== cert.hostname || s.agentaliasdns !== cert.hostname || s.aliasport !== Number(cert.port || 443) || s.agentaliasport !== Number(cert.port || 443)) fail('CONFIG_INVALID', 'Public certificate, native aliases and advertised ports must match certUrl.');
+  const d = domains.console;
+  if (!Array.isArray(d.allowedorigin) || !d.allowedorigin.includes(cert.hostname) || !d.allowedorigin.includes('127.0.0.1') || d.allowedorigin.some(host => ![cert.hostname, '127.0.0.1'].includes(host))) fail('CONFIG_INVALID', 'Console allowedOrigin must contain only the public host and private adapter hostname.');
+  if (d.passwordrequirements?.force2factor !== true || has(d.passwordrequirements?.skip2factor) || d.ignoreagenthashcheck) fail('CONFIG_INVALID', 'Console MFA and certificate checks cannot be bypassed.');
+  if (has(s.datapath) && path.resolve(s.datapath) !== dataPath) fail('CONFIG_INVALID', 'Configuration must not override the explicit private datapath.');
+  if (typeof s.filespath !== 'string' || !path.isAbsolute(s.filespath)) fail('CONFIG_INVALID', 'filesPath must be an absolute private child directory.');
+  const filesRelative = path.relative(dataPath, path.resolve(s.filespath));
+  if (!filesRelative || filesRelative.startsWith('..') || path.isAbsolute(filesRelative)) fail('CONFIG_INVALID', 'filesPath must remain beneath the private datapath.');
+  assertNoLinks(s.filespath);
+
+  // These features invoke additional upstream npm installs. Extend only after a pinned dependency review.
+  const integrations = ['mqtt', 'mysql', 'mongodb', 'xmongodb', 'postgres', 'mariadb', 'acebase', 'sqlite3', 'vault', 'plugins', 'prometheus'];
+  if (integrations.some(key => has(s[key])) || ['crowdsec', 'webpush'].some(key => typeof s[key] === 'object') || s.desktopmultiplex === true || s.heapdump === true || s.syslog || s.syslogjson || s.syslogtcp || typeof s.autobackup === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional Mesh integrations require an explicit pinned dependency review before startup.');
+  if (['letsencrypt', 'smtp', 'sendmail', 'sendgrid', 'sms', 'messaging', 'firebase'].some(key => has(config[key]))) fail('DEPENDENCY_REVIEW_REQUIRED', 'External Mesh integrations are outside this launcher profile.');
+  for (const domain of Object.values(domains)) {
+    if (!domain || typeof domain !== 'object') continue;
+    if (domain.auth || has(domain.authstrategies) || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
+  }
+  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport };
+}
+function packageMetadata(name, from) {
+  const requireFrom = createRequire(from);
+  let filename;
+  try { filename = requireFrom.resolve(name + '/package.json'); }
+  catch (error) {
+    if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') fail('DEPENDENCY_MISSING', 'Required package is unavailable: ' + name + '. Run the approved npm ci before startup.');
+    let directory;
+    try { directory = path.dirname(requireFrom.resolve(name)); } catch { fail('DEPENDENCY_MISSING', 'Required package is unavailable: ' + name + '.'); }
+    while (directory !== path.dirname(directory)) {
+      const candidate = path.join(directory, 'package.json');
+      if (fs.existsSync(candidate)) {
+        const value = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        if (value.name === name) { filename = candidate; break; }
+      }
+      directory = path.dirname(directory);
+    }
+  }
+  if (!filename) fail('DEPENDENCY_MISSING', 'Package metadata is unavailable: ' + name + '.');
+  return { ...JSON.parse(fs.readFileSync(filename, 'utf8')), filename };
+}
+export function inspectMeshDependencies({ root = repository, platform = process.platform, env = process.env, lookup = packageMetadata } = {}) {
+  const mesh = lookup('meshcentral', path.join(root, 'package.json'));
+  if (mesh.version !== MESH_VERSION) fail('DEPENDENCY_VERSION', 'MeshCentral must be pinned to ' + MESH_VERSION + '.');
+  const required = { ...mesh.dependencies, ...APPROVED_BASE_OVERRIDES, ...(platform === 'win32' ? WINDOWS_PINS : {}) };
+  if (env.HTTP_PROXY || env.HTTPS_PROXY || env.http_proxy || env.https_proxy) required['https-proxy-agent'] = '7.0.6';
+  for (const [name, version] of Object.entries(required)) {
+    const installed = lookup(name, mesh.filename);
+    if (installed.version !== version) fail('DEPENDENCY_VERSION', 'Installed version must match the reviewed pin for ' + name + ': ' + version + '.');
+  }
+  return { meshEntry: path.join(path.dirname(mesh.filename), 'meshcentral.js'), meshVersion: mesh.version, checkedDependencyCount: Object.keys(required).length };
+}
+export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch } = {}) {
+  assertHubNodeVersion();
+  if (Object.keys(env).some(name => /^meshcentral_/i.test(name))) fail('ENV_OVERRIDE_DENIED', 'MeshCentral environment overrides must be moved into the reviewed configuration before startup.');
+  if (typeof configPath !== 'string' || !configPath.trim() || /[\0\r\n]/.test(configPath)) fail('CONFIG_REQUIRED', 'Specify --config or ABIT_MESH_CONFIG with the private config.json path.');
+  const filename = path.resolve(configPath), dataPath = path.dirname(filename);
+  if (path.basename(filename) !== 'config.json') fail('CONFIG_INVALID', 'Use config.json in the explicit private Mesh datapath.');
+  assertNoLinks(filename);
+  if (!fs.existsSync(filename) || !fs.lstatSync(filename).isFile() || fs.statSync(filename).size > 1048576) fail('CONFIG_INVALID', 'The explicit private Mesh config.json is missing or invalid.');
+  privacyCheck(dataPath);
+  let config; try { config = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { fail('CONFIG_INVALID', 'Private Mesh configuration is invalid JSON.'); }
+  const details = validateMeshConfiguration(config, dataPath);
+  const dependencies = inspectMeshDependencies({ root, platform, env, lookup });
+  if (!fs.existsSync(dependencies.meshEntry)) fail('DEPENDENCY_MISSING', 'The pinned MeshCentral entry point is unavailable.');
+  const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
+  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch };
+}
+export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch } = {}) {
+  assertHubNodeVersion();
+  // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
+  await verifyMeshEntry(plan.meshEntry, securityVerifier);
+  const args = ['--disable-proto=delete', plan.meshEntry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
+  return new Promise((resolve, reject) => {
+    let child;
+    try { child = spawnImpl(process.execPath, args, { cwd: plan.dataPath, stdio: ['pipe', 'inherit', 'inherit'], windowsHide: true }); }
+    catch { reject(new MeshStartError('SPAWN_FAILED', 'MeshCentral could not be started.')); return; }
+    child.stdin?.on?.('error', () => {});
+    let settled = false, timer, stopping = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      parent.removeListener('SIGINT', interrupt); parent.removeListener('SIGTERM', terminate); parent.removeListener('exit', exit);
+    };
+    const finish = (code, signal) => {
+      if (settled) return; settled = true; cleanup();
+      resolve(Number.isInteger(code) ? code : signal ? 128 + (os.constants.signals[signal] || 1) : 1);
+    };
+    const stop = () => {
+      if (settled || stopping) return; stopping = true;
+      // Upstream handles SIGINT with Stop(); on Windows its parent-pipe EOF is the supported launch-parent shutdown path.
+      if (platform === 'win32') child.stdin?.end();
+      else child.kill('SIGINT');
+      timer = setTimeout(() => { if (!settled) child.kill('SIGKILL'); }, stopTimeoutMs); timer.unref?.();
+    };
+    const interrupt = () => stop(), terminate = () => stop();
+    const exit = () => { if (!settled) { child.stdin?.end(); child.kill('SIGTERM'); } };
+    parent.on('SIGINT', interrupt); parent.on('SIGTERM', terminate); parent.on('exit', exit);
+    child.once('error', () => { if (!settled) { settled = true; cleanup(); reject(new MeshStartError('SPAWN_FAILED', 'MeshCentral child process failed.')); } });
+    child.once('close', finish);
+  });
+}
+function argumentsFor(argv, env) {
+  const result = { configPath: env.ABIT_MESH_CONFIG };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--check') result.check = true;
+    else if (argv[i] === '--help' || argv[i] === '-h') result.help = true;
+    else if (argv[i] === '--config' && argv[i + 1] && !argv[i + 1].startsWith('--')) result.configPath = argv[++i];
+    else fail('INVALID_ARGUMENT', 'Use --config PATH, --check or --help; upstream service-install flags are not accepted.');
+  }
+  return result;
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try {
+    assertHubNodeVersion();
+    const args = argumentsFor(process.argv.slice(2), process.env);
+    if (args.help) console.log('Usage: npm run start:mesh -- --config /absolute/private/config.json [--check]\nABIT_MESH_CONFIG may supply the path. --check is read-only. Startup does not install packages or create an OS service.');
+    else {
+      const plan = await preflightMesh(args);
+      if (args.check) console.log(JSON.stringify({ valid: true, activation: 'not-performed', meshVersion: plan.meshVersion, checkedDependencyCount: plan.checkedDependencyCount, securityPatch: plan.securityPatch.patchId, meshPort: plan.meshPort, agentPort: plan.agentPort }));
+      else process.exitCode = await launchMesh(plan);
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ error: { code: (error instanceof MeshStartError || error instanceof MeshSecurityPatchError) ? error.code : 'PREFLIGHT_FAILED', message: (error instanceof MeshStartError || error instanceof MeshSecurityPatchError) ? error.message : 'Mesh startup preflight failed; inspect private configuration and installed dependencies.' } }));
+    process.exitCode = 1;
+  }
+}

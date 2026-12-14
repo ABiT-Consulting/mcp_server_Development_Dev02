@@ -1,0 +1,369 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import express from 'express';
+import { createServer } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createRemoteAuth } from '../src/abit-remote-auth.mjs';
+
+const PASSWORD = 'synthetic-auth-test-password';
+const digest = value => createHash('sha256').update(value).digest('base64url');
+const hidden = (html, name) => {
+  const match = html.match(new RegExp('name="' + name + '" value="([^"]+)"'));
+  assert.ok(match, 'Expected form field ' + name);
+  return match[1];
+};
+const cookieHeader = jar => [...jar].map(([name, value]) => name + '=' + value).join('; ');
+
+async function fixture(t, overrides = {}) {
+  const folder = mkdtempSync(join(tmpdir(), 'abit-auth-test-'));
+  let clock = Date.now();
+  const calls = [];
+  const f = { folder, auth: null, calls, advance: seconds => { clock += seconds * 1000; } };
+  const server = createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  f.base = 'http://127.0.0.1:' + server.address().port;
+  f.publicUrl = overrides.publicUrl || f.base;
+  f.resource = f.publicUrl + '/mcp';
+  f.options = {
+    dbPath: join(folder, 'auth.sqlite'), keyFile: join(folder, 'auth.key'),
+    publicUrl: f.publicUrl, meshBaseUrl: 'http://127.0.0.1:39999', now: () => clock,
+    loginMesh: async options => {
+      calls.push({ username: options.username, hasPassword: options.password === PASSWORD, hasToken: Boolean(options.token) });
+      if (options.password !== PASSWORD) throw Object.assign(new Error('Sensitive provider text must not be returned'), { code: 'AUTH_FAILED' });
+      if (options.username === 'mfa' && options.token !== '123456') throw Object.assign(new Error('MFA is required'), { code: options.token ? 'MFA_INVALID' : 'MFA_REQUIRED' });
+      return { cookie: 'synthetic-mesh-cookie-' + options.username, identity: { _id: 'user//' + options.username, name: options.username, email: options.username + '@example.invalid' } };
+    },
+    ...overrides
+  };
+  function mount() {
+    const app = express();
+    f.auth = createRemoteAuth(f.options);
+    f.auth.install(app);
+    app.get('/who', async (req, res) => {
+      const identity = await f.auth.authenticateBearer(req);
+      if (!identity) return res.status(401).json({ error: 'unauthorized' });
+      res.json({ userId: identity.userId, scope: identity.scope });
+    });
+    app.get('/session', (req, res) => {
+      const identity = f.auth.authenticateDashboard(req);
+      if (!identity) return res.status(401).json({ error: 'unauthorized' });
+      res.json({ userId: identity.userId, csrf: f.auth.dashboardCsrf(req) });
+    });
+    app.post('/api/change', express.json(), (req, res) => {
+      try { f.auth.requireDashboardCsrf(req); res.json({ ok: true }); }
+      catch { res.status(403).json({ error: 'csrf' }); }
+    });
+    app.use((error, req, res, next) => { res.status(error.status || 500).json({ error: 'request_failed' }); });
+    server.removeAllListeners('request'); server.on('request', app);
+  }
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    f.auth?.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  mount();
+  f.restart = () => { f.auth.close(); mount(); };
+  f.call = async (path, { method = 'GET', form, json, headers = {}, jar } = {}) => {
+    const h = { ...headers };
+    if (jar?.size) h.Cookie = cookieHeader(jar);
+    if (method !== 'GET' && !Object.hasOwn(h, 'Origin')) h.Origin = f.publicUrl;
+    let body;
+    if (form) { h['Content-Type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(Object.entries(form).filter(([, value]) => value !== undefined)); }
+    if (json) { h['Content-Type'] = 'application/json'; body = JSON.stringify(json); }
+    const response = await fetch(f.base + path, { method, headers: h, body, redirect: 'manual' });
+    if (jar) for (const line of response.headers.getSetCookie()) {
+      const first = line.split(';')[0], split = first.indexOf('='), name = first.slice(0, split), value = first.slice(split + 1);
+      if (!value) jar.delete(name); else jar.set(name, value);
+    }
+    const text = await response.text();
+    let data;
+    if (response.headers.get('content-type')?.includes('application/json')) data = JSON.parse(text);
+    return { status: response.status, headers: response.headers, text, data, location: response.headers.get('location') };
+  };
+  return f;
+}
+async function login(f, jar, username = 'alice', returnTo = '/', token) {
+  const form = await f.call('/login?returnTo=' + encodeURIComponent(returnTo), { jar });
+  assert.equal(form.status, 200, form.text);
+  const result = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(form.text, 'csrf'), username, password: PASSWORD, token } });
+  assert.equal(result.status, 303, result.text);
+  assert.equal(result.location, returnTo);
+  return result;
+}
+async function register(f, options = {}) {
+  const result = await f.call('/register', { method: 'POST', json: { client_name: 'ABiT test client', redirect_uris: ['http://127.0.0.1:48999/callback'], token_endpoint_auth_method: 'none', ...options } });
+  assert.equal(result.status, 201, result.text);
+  return result.data;
+}
+async function pending(f, jar, client, options = {}) {
+  const verifier = randomBytes(32).toString('base64url');
+  const fields = { client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code', code_challenge: digest(verifier), code_challenge_method: 'S256', scope: 'mcp:tools', state: 'fixture-state', resource: f.resource, ...options };
+  const result = await f.call('/authorize?' + new URLSearchParams(fields), { jar });
+  assert.equal(result.status, 303, result.text);
+  assert.ok(result.location.startsWith('/consent?'), result.location);
+  const consent = await f.call(result.location, { jar });
+  assert.equal(consent.status, 200, consent.text);
+  return { client, verifier, redirect: fields.redirect_uri, path: result.location, request: hidden(consent.text, 'request'), csrf: hidden(consent.text, 'csrf'), html: consent.text };
+}
+async function approve(f, jar, p, decision = 'allow') {
+  const result = await f.call('/consent', { method: 'POST', jar, form: { request: p.request, csrf: p.csrf, decision } });
+  assert.equal(result.status, 303, result.text);
+  const url = new URL(result.location);
+  assert.equal(url.searchParams.get('state'), 'fixture-state');
+  return { code: url.searchParams.get('code'), error: url.searchParams.get('error'), response: result };
+}
+async function exchange(f, p, code, overrides = {}) {
+  return f.call('/token', { method: 'POST', form: { grant_type: 'authorization_code', client_id: p.client.client_id, client_secret: p.client.client_secret, code, code_verifier: p.verifier, redirect_uri: p.redirect, resource: f.resource, ...overrides } });
+}
+async function grant(f, username = 'alice', clientOptions) {
+  const jar = new Map();
+  const client = await register(f, clientOptions);
+  await login(f, jar, username);
+  const p = await pending(f, jar, client);
+  const { code } = await approve(f, jar, p);
+  const response = await exchange(f, p, code);
+  assert.equal(response.status, 200, response.text);
+  return { jar, client, p, code, tokens: response.data };
+}
+const bearer = token => ({ Authorization: 'Bearer ' + token });
+
+test('real HTTP discovery, login, explicit consent and PKCE issue an encrypted durable user grant', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f);
+  const metadata = await f.call('/.well-known/oauth-authorization-server');
+  assert.equal(metadata.data.authorization_endpoint, f.base + '/authorize');
+  assert.deepEqual(metadata.data.code_challenge_methods_supported, ['S256']);
+  const resourceMetadata = await f.call('/.well-known/oauth-protected-resource/mcp');
+  assert.equal(resourceMetadata.data.resource, f.resource);
+  const verifier = randomBytes(32).toString('base64url');
+  const authorize = await f.call('/authorize?' + new URLSearchParams({ client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code', code_challenge: digest(verifier), code_challenge_method: 'S256', resource: f.resource, state: 'fixture-state' }), { jar });
+  assert.equal(authorize.status, 303);
+  assert.ok(authorize.location.startsWith('/login?'));
+  const next = new URL(authorize.location, f.base).searchParams.get('returnTo');
+  await login(f, jar, 'alice', next);
+  const consent = await f.call(next, { jar });
+  assert.match(consent.text, /alice@example.invalid/);
+  assert.match(consent.text, /ABiT test client/);
+  assert.doesNotMatch(consent.text, /synthetic-mesh-cookie/);
+  const p = { client, verifier, redirect: client.redirect_uris[0], request: hidden(consent.text, 'request'), csrf: hidden(consent.text, 'csrf') };
+  const { code } = await approve(f, jar, p);
+  const tokens = await exchange(f, p, code);
+  assert.equal(tokens.status, 200, tokens.text);
+  assert.equal(tokens.data.scope, 'mcp:tools');
+  const who = await f.call('/who', { headers: bearer(tokens.data.access_token) });
+  assert.equal(who.data.userId, 'user//alice');
+  assert.doesNotMatch(who.text, /cookie|password|refresh_token/);
+  const internal = await f.auth.authenticateBearer({ headers: { authorization: 'Bearer ' + tokens.data.access_token } });
+  assert.equal(internal.meshCookie, 'synthetic-mesh-cookie-alice');
+  assert.equal(readFileSync(f.options.keyFile).length, 32);
+  for (const file of readdirSync(f.folder).filter(name => name !== 'auth.key')) {
+    const bytes = readFileSync(join(f.folder, file)).toString('utf8');
+    for (const secret of [PASSWORD, internal.meshCookie, tokens.data.access_token, tokens.data.refresh_token, code]) assert.ok(!bytes.includes(secret), 'Sensitive value was persisted without protection');
+  }
+});
+
+test('login and dashboard writes require same-origin CSRF; form replay and open returns fail', async t => {
+  const f = await fixture(t), jar = new Map();
+  for (const path of ['https://evil.invalid/', '//evil.invalid/', '/\\evil.invalid/']) assert.equal((await f.call('/login?returnTo=' + encodeURIComponent(path))).status, 400);
+  const form = await f.call('/login', { jar }), csrf = hidden(form.text, 'csrf');
+  const fields = { csrf, username: 'alice', password: PASSWORD };
+  assert.equal((await f.call('/login', { method: 'POST', jar, form: fields, headers: { Origin: 'https://evil.invalid' } })).status, 403);
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.call('/login', { method: 'POST', jar, form: { ...fields, csrf: 'wrong' } })).status, 403);
+  const signed = await f.call('/login', { method: 'POST', jar, form: fields });
+  assert.equal(signed.status, 303);
+  assert.match(signed.headers.getSetCookie().join(';'), /HttpOnly; SameSite=Lax/);
+  assert.equal((await f.call('/login', { method: 'POST', jar, form: fields })).status, 403);
+  const session = await f.call('/session', { jar });
+  assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {} })).status, 403);
+  assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {}, headers: { 'X-CSRF-Token': session.data.csrf, Origin: 'https://evil.invalid' } })).status, 403);
+  assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {}, headers: { 'X-CSRF-Token': session.data.csrf } })).status, 200);
+  assert.equal((await f.call('/logout', { method: 'POST', jar, form: { csrf: 'wrong' } })).status, 403);
+  assert.equal((await f.call('/logout', { method: 'POST', jar, form: { csrf: session.data.csrf } })).status, 303);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+});
+
+test('MFA challenge requires a new transient password and verification code, without bypass', async t => {
+  const f = await fixture(t), jar = new Map();
+  const first = await f.call('/login', { jar });
+  const challenge = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(first.text, 'csrf'), username: 'mfa', password: PASSWORD } });
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.text, /verification code/i);
+  assert.doesNotMatch(challenge.text, new RegExp(PASSWORD));
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  const success = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(challenge.text, 'csrf'), username: 'mfa', password: PASSWORD, token: '123456' } });
+  assert.equal(success.status, 303, success.text);
+  assert.equal((await f.call('/session', { jar })).data.userId, 'user//mfa');
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls.map(x => x.hasToken), [false, true]);
+});
+
+test('PKCE mismatch and authorization-code replay fail without issuing another token', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f);
+  await login(f, jar);
+  const p = await pending(f, jar, client), { code } = await approve(f, jar, p);
+  assert.equal((await exchange(f, p, code, { code_verifier: randomBytes(32).toString('base64url') })).status, 400);
+  const first = await exchange(f, p, code);
+  assert.equal(first.status, 200, first.text);
+  assert.equal((await exchange(f, p, code)).status, 400);
+  assert.equal((await f.call('/who', { headers: bearer(first.data.access_token) })).status, 200);
+});
+
+test('code and authorization enforce exact client, redirect, resource and S256', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f), other = await register(f);
+  await login(f, jar);
+  const p = await pending(f, jar, client), { code } = await approve(f, jar, p);
+  for (const change of [{ client_id: other.client_id }, { redirect_uri: 'http://127.0.0.1:48998/callback' }, { resource: f.base + '/other' }, { resource: undefined }]) {
+    assert.equal((await exchange(f, p, code, change)).status, 400);
+  }
+  assert.equal((await exchange(f, p, code)).status, 200);
+  const base = { client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code', code_challenge: digest(p.verifier), code_challenge_method: 'S256', resource: f.resource };
+  for (const change of [{ redirect_uri: 'http://127.0.0.1:48998/callback' }, { resource: f.base + '/other' }, { code_challenge_method: 'plain' }, { scope: 'admin' }]) {
+    const result = await f.call('/authorize?' + new URLSearchParams({ ...base, ...change }), { jar });
+    assert.ok([302, 400].includes(result.status), result.text);
+    if (result.status === 302) assert.ok(new URL(result.location).searchParams.has('error'));
+  }
+});
+
+test('refresh rotation detects reuse and revokes only that grant family', async t => {
+  const f = await fixture(t), alice = await grant(f), bob = await grant(f, 'bob');
+  const refresh = token => f.call('/token', { method: 'POST', form: { grant_type: 'refresh_token', client_id: alice.client.client_id, refresh_token: token, resource: f.resource } });
+  const rotated = await refresh(alice.tokens.refresh_token);
+  assert.equal(rotated.status, 200, rotated.text);
+  assert.notEqual(rotated.data.refresh_token, alice.tokens.refresh_token);
+  assert.equal((await f.call('/who', { headers: bearer(rotated.data.access_token) })).status, 200);
+  assert.equal((await refresh(alice.tokens.refresh_token)).status, 400);
+  assert.equal((await f.call('/who', { headers: bearer(rotated.data.access_token) })).status, 401);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await f.call('/who', { headers: bearer(bob.tokens.access_token) })).data.userId, 'user//bob');
+});
+
+test('another OAuth client cannot refresh or revoke a user grant', async t => {
+  const f = await fixture(t), alice = await grant(f), other = await register(f);
+  const denied = await f.call('/token', { method: 'POST', form: { grant_type: 'refresh_token', client_id: other.client_id, refresh_token: alice.tokens.refresh_token, resource: f.resource } });
+  assert.equal(denied.status, 400);
+  const revoke = await f.call('/revoke', { method: 'POST', form: { client_id: other.client_id, token: alice.tokens.access_token } });
+  assert.equal(revoke.status, 200);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 200);
+  assert.equal((await f.call('/revoke', { method: 'POST', form: { client_id: alice.client.client_id, token: alice.tokens.refresh_token } })).status, 200);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+});
+
+test('expiry applies to access, dashboard session, authorization code and refresh grant', async t => {
+  const f = await fixture(t, { accessTtlSeconds: 2, sessionTtlSeconds: 5, codeTtlSeconds: 1, refreshTtlSeconds: 10 });
+  const alice = await grant(f);
+  const pendingCode = await pending(f, alice.jar, alice.client);
+  const { code } = await approve(f, alice.jar, pendingCode);
+  f.advance(3);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await f.call('/session', { jar: alice.jar })).status, 200);
+  assert.equal((await exchange(f, pendingCode, code)).status, 400);
+  f.advance(8);
+  assert.equal((await f.call('/session', { jar: alice.jar })).status, 401);
+  const refresh = await f.call('/token', { method: 'POST', form: { grant_type: 'refresh_token', client_id: alice.client.client_id, refresh_token: alice.tokens.refresh_token, resource: f.resource } });
+  assert.equal(refresh.status, 400);
+});
+
+test('consent is session-bound, and explicit account switching changes the granted identity', async t => {
+  const f = await fixture(t), alice = await grant(f), bobJar = new Map();
+  await login(f, bobJar, 'bob');
+  const p = await pending(f, alice.jar, alice.client);
+  assert.equal((await f.call(p.path, { jar: bobJar })).status, 403);
+  const bobSession = await f.call('/session', { jar: bobJar });
+  assert.equal((await f.call('/consent', { method: 'POST', jar: bobJar, form: { request: p.request, csrf: bobSession.data.csrf, decision: 'allow' } })).status, 403);
+  await login(f, alice.jar, 'bob', p.path);
+  const consent = await f.call(p.path, { jar: alice.jar });
+  assert.match(consent.text, /bob@example.invalid/);
+  assert.doesNotMatch(consent.text, /alice@example.invalid/);
+  const changed = { ...p, csrf: hidden(consent.text, 'csrf') };
+  const { code } = await approve(f, alice.jar, changed);
+  const token = await exchange(f, changed, code);
+  assert.equal(token.status, 200, token.text);
+  assert.equal((await f.call('/who', { headers: bearer(token.data.access_token) })).data.userId, 'user//bob');
+  // Separate, previously authorized OAuth grants retain their original identity.
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).data.userId, 'user//alice');
+});
+
+test('explicit denial and consent replay issue no authorization code', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f);
+  await login(f, jar);
+  const p = await pending(f, jar, client);
+  const denied = await approve(f, jar, p, 'deny');
+  assert.equal(denied.error, 'access_denied');
+  assert.equal(denied.code, null);
+  assert.equal((await f.call('/consent', { method: 'POST', jar, form: { csrf: p.csrf, request: p.request, decision: 'allow' } })).status, 403);
+});
+
+test('production registration is exact-HTTPS allowlisted and cookies are Secure', async t => {
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: ['https://client.example.invalid/callback'] });
+  for (const redirect of ['http://127.0.0.1:48999/callback', 'https://unknown.example.invalid/callback', 'https://client.example.invalid/callback/extra', 'https://client.example.invalid/callback#fragment']) {
+    const result = await f.call('/register', { method: 'POST', json: { redirect_uris: [redirect], token_endpoint_auth_method: 'none' } });
+    assert.equal(result.status, 400, result.text);
+  }
+  const registered = await register(f, { redirect_uris: ['https://client.example.invalid/callback'] });
+  assert.equal(registered.redirect_uris[0], 'https://client.example.invalid/callback');
+  const loginForm = await f.call('/login');
+  assert.match(loginForm.headers.get('set-cookie'), /^__Host-abit_remote_login=/);
+  assert.match(loginForm.headers.get('set-cookie'), /; Secure/);
+  assert.match(loginForm.headers.get('content-security-policy'), /form-action 'self'/);
+});
+
+test('public registration denies all redirects until an allowlist is configured', async t => {
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid' });
+  const result = await f.call('/register', { method: 'POST', json: { redirect_uris: ['https://client.example.invalid/callback'], token_endpoint_auth_method: 'none' } });
+  assert.equal(result.status, 400);
+  assert.throws(() => createRemoteAuth({ ...f.options, publicUrl: 'http://mcp.example.invalid' }), /HTTPS/);
+});
+
+test('confidential clients require their issued secret; secret is encrypted on disk', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f, { token_endpoint_auth_method: 'client_secret_post' });
+  assert.ok(client.client_secret);
+  await login(f, jar);
+  const p = await pending(f, jar, client), { code } = await approve(f, jar, p);
+  const denied = await exchange(f, p, code, { client_secret: 'incorrect-secret' });
+  assert.equal(denied.status, 400);
+  assert.equal(denied.data.error, 'invalid_client');
+  const result = await exchange(f, p, code);
+  assert.equal(result.status, 200, result.text);
+  for (const file of readdirSync(f.folder).filter(name => name !== 'auth.key')) assert.ok(!readFileSync(join(f.folder, file)).includes(Buffer.from(client.client_secret)), 'Client secret was persisted unencrypted');
+});
+
+test('restart restores clients, dashboard sessions and OAuth grants from encrypted storage', async t => {
+  const f = await fixture(t), alice = await grant(f);
+  const oldCsrf = (await f.call('/session', { jar: alice.jar })).data.csrf;
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).data.userId, 'user//alice');
+  const session = await f.call('/session', { jar: alice.jar });
+  assert.equal(session.data.userId, 'user//alice');
+  assert.equal(session.data.csrf, oldCsrf);
+  const refreshed = await f.call('/token', { method: 'POST', form: { grant_type: 'refresh_token', client_id: alice.client.client_id, refresh_token: alice.tokens.refresh_token, resource: f.resource } });
+  assert.equal(refreshed.status, 200, refreshed.text);
+});
+
+test('bearer checks reject malformed, duplicated, foreign-audience and wrong-scope tokens', async t => {
+  const f = await fixture(t), alice = await grant(f);
+  assert.equal((await f.call('/who', { headers: bearer('invented-token') })).status, 401);
+  assert.equal(await f.auth.authenticateBearer({ headers: { authorization: 'Bearer ' + alice.tokens.access_token }, rawHeaders: ['Authorization', 'Bearer one', 'authorization', 'Bearer two'] }), null);
+  const database = new DatabaseSync(f.options.dbPath);
+  try {
+    const hash = createHash('sha256').update(alice.tokens.access_token).digest('hex');
+    database.prepare('UPDATE auth_tokens SET resource=? WHERE token_hash=?').run(f.base + '/different', hash);
+    assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+    database.prepare('UPDATE auth_tokens SET resource=?,scope=? WHERE token_hash=?').run(f.resource, 'ungranted-scope', hash);
+    assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  } finally { database.close(); }
+});
+
+test('expired consent and login forms cannot be used later', async t => {
+  const f = await fixture(t, { requestTtlSeconds: 1 }), jar = new Map(), client = await register(f);
+  const form = await f.call('/login', { jar });
+  f.advance(2);
+  assert.equal((await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(form.text, 'csrf'), username: 'alice', password: PASSWORD } })).status, 403);
+  await login(f, jar);
+  const p = await pending(f, jar, client);
+  f.advance(2);
+  assert.equal((await f.call('/consent', { method: 'POST', jar, form: { csrf: p.csrf, request: p.request, decision: 'allow' } })).status, 403);
+});

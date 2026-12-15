@@ -9,11 +9,13 @@ import { createRequire } from 'node:module';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MESH_SECURITY_PATCH, MeshSecurityPatchError, verifySecurityPatch } from './abit-mesh-security-patch.mjs';
+import { MESH_OIDC_PATCH, MeshOidcPatchError, verifyOidcPatch } from './abit-mesh-oidc-patch.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MESH_VERSION = '1.3.2';
 const WINDOWS_PINS = { 'node-windows': '1.0.0-beta.8', 'loadavg-windows': '1.1.1' };
 const APPROVED_BASE_OVERRIDES = { ws: '8.23.2', 'node-forge': '1.4.5' };
+const GOOGLE_OIDC_PINS = { 'openid-client': '5.7.1', passport: '0.7.0', 'connect-flash': '0.1.1' };
 export class MeshStartError extends Error {
   constructor(code, message) { super(message); this.name = 'MeshStartError'; this.code = code; }
 }
@@ -34,6 +36,18 @@ async function verifyMeshEntry(meshEntry, securityVerifier) {
   }
   if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_SECURITY_PATCH.patchedSha256) {
     fail('MESH_SECURITY_PATCH_REQUIRED', 'Apply the reviewed ABiT Mesh security patch after npm ci and before startup.');
+  }
+  return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
+}
+async function verifyGoogleOidcEntry(meshEntry, oidcVerifier) {
+  let result;
+  try { result = await oidcVerifier({ meshRoot: path.dirname(meshEntry) }); }
+  catch (error) {
+    if (error instanceof MeshOidcPatchError) throw error;
+    fail('MESH_OIDC_PATCH_FAILED', 'The Google OIDC hardening could not be verified.');
+  }
+  if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_OIDC_PATCH.patchedSha256) {
+    fail('MESH_OIDC_PATCH_REQUIRED', 'Apply the reviewed Google OIDC patch before enabling Google sign-in.');
   }
   return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
 }
@@ -86,6 +100,32 @@ export function assertPrivateMeshDirectory(directory) {
   }
 }
 function has(value) { return value !== undefined && value !== null; }
+function exactKeys(value, keys) {
+  return !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+function validateGoogleOidc(domain, origin) {
+  const strategies = domain.authstrategies;
+  if (!exactKeys(strategies, ['oidc'])) fail('DEPENDENCY_REVIEW_REQUIRED', 'Only the reviewed Google OIDC strategy is available.');
+  const oidc = strategies.oidc;
+  if (!exactKeys(oidc, ['client', 'custom', 'newaccounts', 'newaccountsrights']) ||
+      !exactKeys(oidc.client, ['client_id', 'client_secret', 'redirect_uri']) ||
+      !exactKeys(oidc.custom, ['preset']) || oidc.custom.preset !== 'google' ||
+      oidc.newaccounts !== true || !Array.isArray(oidc.newaccountsrights) || oidc.newaccountsrights.length !== 0) {
+    fail('GOOGLE_OIDC_CONFIG', 'Google OIDC must use its reviewed preset without privilege or provider overrides.');
+  }
+  const client = oidc.client;
+  if (typeof client.client_id !== 'string' || client.client_id.length > 256 || !/^[0-9]+(?:-[A-Za-z0-9_-]+)?\.apps\.googleusercontent\.com$/.test(client.client_id) ||
+      typeof client.client_secret !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(client.client_secret) ||
+      client.redirect_uri !== origin + '/console/auth-oidc-callback') {
+    fail('GOOGLE_OIDC_CONFIG', 'Google OIDC requires a complete private client and the exact public callback.');
+  }
+  const defaultRights = domain.newaccountsrights;
+  if (domain.newaccounts !== false || (has(defaultRights) && defaultRights !== 0 && !(Array.isArray(defaultRights) && defaultRights.length === 0)) ||
+      has(domain.newaccountsusergroups) || has(domain.newaccountrealms)) {
+    fail('GOOGLE_OIDC_CONFIG', 'Google users must start without server rights or automatic group membership.');
+  }
+}
 export function validateMeshConfiguration(input, dataPath) {
   const config = normalized(input);
   if (!config || typeof config !== 'object' || Array.isArray(config)) fail('CONFIG_INVALID', 'Mesh configuration must be an object.');
@@ -117,11 +157,18 @@ export function validateMeshConfiguration(input, dataPath) {
   const integrations = ['mqtt', 'mysql', 'mongodb', 'xmongodb', 'postgres', 'mariadb', 'acebase', 'sqlite3', 'vault', 'plugins', 'prometheus'];
   if (integrations.some(key => has(s[key])) || ['crowdsec', 'webpush'].some(key => typeof s[key] === 'object') || s.desktopmultiplex === true || s.heapdump === true || s.syslog || s.syslogjson || s.syslogtcp || typeof s.autobackup === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional Mesh integrations require an explicit pinned dependency review before startup.');
   if (['letsencrypt', 'smtp', 'sendmail', 'sendgrid', 'sms', 'messaging', 'firebase'].some(key => has(config[key]))) fail('DEPENDENCY_REVIEW_REQUIRED', 'External Mesh integrations are outside this launcher profile.');
-  for (const domain of Object.values(domains)) {
+  let googleOidc = false;
+  for (const [name, domain] of Object.entries(domains)) {
     if (!domain || typeof domain !== 'object') continue;
-    if (domain.auth || has(domain.authstrategies) || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
+    if (has(domain.authstrategies)) {
+      if (name !== 'console') fail('DEPENDENCY_REVIEW_REQUIRED', 'Google OIDC is supported only in the reviewed console domain.');
+      validateGoogleOidc(domain, cert.origin);
+      googleOidc = true;
+    }
+    if (domain.auth || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
   }
-  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport };
+  if (googleOidc && domains['']?.newaccounts !== false) fail('GOOGLE_OIDC_CONFIG', 'Public password registration must remain disabled.');
+  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc };
 }
 function packageMetadata(name, from) {
   const requireFrom = createRequire(from);
@@ -143,10 +190,10 @@ function packageMetadata(name, from) {
   if (!filename) fail('DEPENDENCY_MISSING', 'Package metadata is unavailable: ' + name + '.');
   return { ...JSON.parse(fs.readFileSync(filename, 'utf8')), filename };
 }
-export function inspectMeshDependencies({ root = repository, platform = process.platform, env = process.env, lookup = packageMetadata } = {}) {
+export function inspectMeshDependencies({ root = repository, platform = process.platform, env = process.env, lookup = packageMetadata, googleOidc = false } = {}) {
   const mesh = lookup('meshcentral', path.join(root, 'package.json'));
   if (mesh.version !== MESH_VERSION) fail('DEPENDENCY_VERSION', 'MeshCentral must be pinned to ' + MESH_VERSION + '.');
-  const required = { ...mesh.dependencies, ...APPROVED_BASE_OVERRIDES, ...(platform === 'win32' ? WINDOWS_PINS : {}) };
+  const required = { ...mesh.dependencies, ...APPROVED_BASE_OVERRIDES, ...(platform === 'win32' ? WINDOWS_PINS : {}), ...(googleOidc ? GOOGLE_OIDC_PINS : {}) };
   if (env.HTTP_PROXY || env.HTTPS_PROXY || env.http_proxy || env.https_proxy) required['https-proxy-agent'] = '7.0.6';
   for (const [name, version] of Object.entries(required)) {
     const installed = lookup(name, mesh.filename);
@@ -154,7 +201,7 @@ export function inspectMeshDependencies({ root = repository, platform = process.
   }
   return { meshEntry: path.join(path.dirname(mesh.filename), 'meshcentral.js'), meshVersion: mesh.version, checkedDependencyCount: Object.keys(required).length };
 }
-export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch } = {}) {
+export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch } = {}) {
   assertHubNodeVersion();
   if (Object.keys(env).some(name => /^meshcentral_/i.test(name))) fail('ENV_OVERRIDE_DENIED', 'MeshCentral environment overrides must be moved into the reviewed configuration before startup.');
   if (typeof configPath !== 'string' || !configPath.trim() || /[\0\r\n]/.test(configPath)) fail('CONFIG_REQUIRED', 'Specify --config or ABIT_MESH_CONFIG with the private config.json path.');
@@ -165,15 +212,17 @@ export async function preflightMesh({ configPath, root = repository, platform = 
   privacyCheck(dataPath);
   let config; try { config = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { fail('CONFIG_INVALID', 'Private Mesh configuration is invalid JSON.'); }
   const details = validateMeshConfiguration(config, dataPath);
-  const dependencies = inspectMeshDependencies({ root, platform, env, lookup });
+  const dependencies = inspectMeshDependencies({ root, platform, env, lookup, googleOidc: details.googleOidc });
   if (!fs.existsSync(dependencies.meshEntry)) fail('DEPENDENCY_MISSING', 'The pinned MeshCentral entry point is unavailable.');
   const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
-  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch };
+  const oidcPatch = details.googleOidc ? await verifyGoogleOidcEntry(dependencies.meshEntry, oidcVerifier) : undefined;
+  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}) };
 }
-export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch } = {}) {
+export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch } = {}) {
   assertHubNodeVersion();
   // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
   await verifyMeshEntry(plan.meshEntry, securityVerifier);
+  if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
   const args = ['--disable-proto=delete', plan.meshEntry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
   return new Promise((resolve, reject) => {
     let child;

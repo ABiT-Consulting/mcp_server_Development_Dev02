@@ -66,6 +66,7 @@
   }
   async function api(path, { method = 'GET', json, signal } = {}) {
     const headers = { Accept: 'application/json' };
+    if (state.me?.sessionId) headers['X-Abit-Session'] = state.me.sessionId;
     if (method !== 'GET') {
       if (!state.me?.csrf) throw Object.assign(new Error('Sign in before making changes.'), { status: 401 });
       headers['X-CSRF-Token'] = state.me.csrf;

@@ -9,6 +9,8 @@ import { MeshStartError, assertHubNodeVersion, validateMeshConfiguration, inspec
 import { buildReleasePlan } from '../scripts/abit-remote-configure.mjs';
 import { ensurePrivateDirectory } from '../src/abit-private-runtime.mjs';
 import { MESH_SECURITY_PATCH, MeshSecurityPatchError } from '../scripts/abit-mesh-security-patch.mjs';
+import { MESH_OIDC_PATCH, MeshOidcPatchError } from '../scripts/abit-mesh-oidc-patch.mjs';
+const verifiedOidcPatch = async () => ({ ...MESH_OIDC_PATCH, state: 'patched', sourceSha256: MESH_OIDC_PATCH.patchedSha256 });
 const verifiedPatch = async () => ({ ...MESH_SECURITY_PATCH, state: 'patched', sourceSha256: MESH_SECURITY_PATCH.patchedSha256 });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function launchFixture(plan, options = {}) { return launchMesh(plan, { securityVerifier: verifiedPatch, ...options }); }
@@ -32,7 +34,8 @@ function lookup(overrides = {}, seen = []) {
     minimist: { version: '1.2.8' }, otplib: { version: '13.4.1' },
     ws: { version: '8.23.2' }, 'node-forge': { version: '1.4.5' },
     'node-windows': { version: '1.0.0-beta.8' }, 'loadavg-windows': { version: '1.1.1' },
-    'https-proxy-agent': { version: '7.0.6' }, ...overrides
+    'https-proxy-agent': { version: '7.0.6' },
+    'openid-client': { version: '5.7.1' }, passport: { version: '0.7.0' }, 'connect-flash': { version: '0.1.1' }, ...overrides
   };
   return (name, from) => {
     seen.push({ name, from });
@@ -199,5 +202,88 @@ test('launch rechecks patch integrity and never spawns on patch or verification 
   const spawnImpl = () => { spawned = true; throw new Error('must not spawn'); };
   await assert.rejects(launchMesh(plan, { spawnImpl, securityVerifier: async () => { throw new MeshSecurityPatchError('MESH_SECURITY_PATCH_HASH', 'Unknown source content'); } }), error => error.code === 'MESH_SECURITY_PATCH_HASH');
   await assert.rejects(launchMesh(plan, { spawnImpl, securityVerifier: async () => { throw new Error('synthetic-private-path'); } }), error => error.code === 'MESH_SECURITY_PATCH_FAILED' && !error.message.includes('synthetic'));
+  assert.equal(spawned, false);
+});
+
+function googleConfiguration() {
+  return changed(c => {
+    c.domains.console.authStrategies = {
+      oidc: {
+        client: { client_id: '123-fixture.apps.googleusercontent.com', client_secret: 'synthetic-private-client-secret', redirect_uri: 'https://mcp.abit.ai/console/auth-oidc-callback' },
+        custom: { preset: 'google' }, newAccounts: true, newAccountsRights: []
+      }
+    };
+  });
+}
+test('opted-in Google config enables only verified identities with no default server grants', () => {
+  const result = validateMeshConfiguration(googleConfiguration(), directory);
+  assert.equal(result.googleOidc, true);
+  assert.equal(JSON.stringify(result).includes('synthetic'), false);
+  assert.equal(validateMeshConfiguration(configuration, directory).googleOidc, false);
+});
+test('Google config rejects alternate providers, bypasses, groups and ambiguous client overrides', () => {
+  const changes = [
+    c => { c.domains.console.authStrategies.oidc.issuer = 'https://untrusted.invalid'; },
+    c => { c.domains.console.authStrategies.oidc.options = { usePKCE: false }; },
+    c => { c.domains.console.authStrategies.oidc.custom.preset = 'azure'; },
+    c => { c.domains.console.authStrategies.oidc.custom.claims = { uuid: 'email' }; },
+    c => { c.domains.console.authStrategies.oidc.groups = { siteadmin: ['all'] }; },
+    c => { c.domains.console.authStrategies.oidc.newAccountsRights = ['fulladmin']; },
+    c => { c.domains.console.authStrategies.oidc.newAccountsUserGroups = ['pilot']; },
+    c => { c.domains.console.authStrategies.oidc.newAccountRealms = ['all']; },
+    c => { c.domains.console.authStrategies.oidc.client.redirect_uri = 'https://another.invalid/callback'; },
+    c => { c.domains.console.authStrategies.oidc.client.redirect_uris = ['https://mcp.abit.ai/console/auth-oidc-callback']; },
+    c => { c.domains.console.authStrategies.oidc.client.client_id = 'not-a-google-client'; },
+    c => { c.domains.console.authStrategies.oidc.client.client_secret = ''; },
+    c => { c.domains.console.authStrategies.oidc.client.client_secret = 'synthetic\nsecret'; },
+    c => { c.domains.console.authStrategies.oidc.client.CLIENT_ID = 'duplicate'; },
+    c => { c.domains.console.newAccounts = true; },
+    c => { c.domains[''].newAccounts = true; },
+    c => { c.domains.console.newAccountsRights = ['fulladmin']; },
+    c => { c.domains.console.newAccountsUserGroups = ['pilot']; },
+    c => { c.domains.console.newAccountRealms = ['all']; },
+    c => { c.domains.console.passwordRequirements.force2factor = false; },
+    c => { c.domains.console.authStrategies.google = {}; }
+  ];
+  for (const change of changes) {
+    const value = googleConfiguration(); change(value);
+    assert.throws(() => validateMeshConfiguration(value, directory), error => error instanceof MeshStartError && !error.message.includes('synthetic'));
+  }
+});
+test('Google pins are conditional, resolved from Mesh, and reject each missing or mismatched package', () => {
+  const seen = [];
+  assert.equal(inspectMeshDependencies({ platform: 'linux', env: {}, googleOidc: true, lookup: lookup({}, seen) }).checkedDependencyCount, 7);
+  for (const name of ['openid-client', 'passport', 'connect-flash']) {
+    assert.equal(seen.find(item => item.name === name).from, meshPackage);
+    assert.throws(() => inspectMeshDependencies({ platform: 'linux', env: {}, googleOidc: true, lookup: lookup({ [name]: null }) }), error => error.code === 'DEPENDENCY_MISSING');
+    assert.throws(() => inspectMeshDependencies({ platform: 'linux', env: {}, googleOidc: true, lookup: lookup({ [name]: { version: '0.0.0' } }) }), error => error.code === 'DEPENDENCY_VERSION');
+  }
+  assert.doesNotThrow(() => inspectMeshDependencies({ platform: 'linux', env: {}, lookup: lookup({ 'openid-client': null, passport: null, 'connect-flash': null }) }));
+});
+test('Google preflight verifies both source patches and exposes no OAuth credentials', async () => {
+  const previous = fs.readFileSync(configPath);
+  fs.writeFileSync(configPath, JSON.stringify(googleConfiguration()));
+  try {
+    let observed;
+    const plan = await preflightMesh({ configPath, platform: 'linux', env: {}, lookup: lookup(), securityVerifier: verifiedPatch,
+      oidcVerifier: async value => { observed = value; return verifiedOidcPatch(); } });
+    assert.equal(plan.googleOidc, true);
+    assert.deepEqual(observed, { meshRoot: path.dirname(plan.meshEntry) });
+    assert.equal(plan.oidcPatch.sourceSha256, MESH_OIDC_PATCH.patchedSha256);
+    assert.equal(JSON.stringify(plan).includes('synthetic'), false);
+    for (const result of [
+      { ...(await verifiedOidcPatch()), state: 'unpatched' },
+      { ...(await verifiedOidcPatch()), sourceSha256: '0'.repeat(64) }
+    ]) {
+      await assert.rejects(preflightMesh({ configPath, platform: 'linux', env: {}, lookup: lookup(), securityVerifier: verifiedPatch, oidcVerifier: async () => result }), error => error.code === 'MESH_OIDC_PATCH_REQUIRED');
+    }
+  } finally { fs.writeFileSync(configPath, previous); }
+});
+test('Google launch rechecks hardening and never starts after failed source verification', async () => {
+  let spawned = false;
+  const plan = { meshEntry: 'fixture-meshcentral.js', dataPath: directory, googleOidc: true };
+  const options = { securityVerifier: verifiedPatch, spawnImpl: () => { spawned = true; throw new Error('must not spawn'); } };
+  await assert.rejects(launchMesh(plan, { ...options, oidcVerifier: async () => { throw new MeshOidcPatchError('MESH_OIDC_PATCH_HASH', 'Unknown source content'); } }), error => error.code === 'MESH_OIDC_PATCH_HASH');
+  await assert.rejects(launchMesh(plan, { ...options, oidcVerifier: async () => { throw new Error('synthetic-private-value'); } }), error => error.code === 'MESH_OIDC_PATCH_FAILED' && !error.message.includes('synthetic'));
   assert.equal(spawned, false);
 });

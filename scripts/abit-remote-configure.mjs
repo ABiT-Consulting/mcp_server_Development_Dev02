@@ -11,6 +11,8 @@ import { assertHubNodeVersion } from './abit-mesh-start.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pinnedMeshVersion = '1.3.2';
+const googleIssuer = 'https://accounts.google.com';
+const googleCallbackPath = '/console/auth-oidc-callback';
 const nativeWebSockets = ['agent.ashx', 'meshrelay.ashx', 'devicefile.ashx', 'agenttransfer.ashx'];
 const nativeHttp = ['meshagents', 'agentdownload.ashx'];
 
@@ -51,8 +53,24 @@ function envValue(value) {
   if (/[\r\n\0']/.test(s)) fail('An environment value contains an unsupported character.');
   return "'" + s + "'";
 }
-export function buildReleasePlan(options = {}) {
+function googleStrategy(publicUrl, environment) {
+  const clientId = environment?.ABIT_GOOGLE_CLIENT_ID;
+  const clientSecret = environment?.ABIT_GOOGLE_CLIENT_SECRET;
+  if (typeof clientId !== 'string' || clientId.length > 256 || !/^[0-9]+(?:-[A-Za-z0-9_-]+)?\.apps\.googleusercontent\.com$/.test(clientId) ||
+      typeof clientSecret !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(clientSecret)) {
+    fail('Google OIDC requires valid ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET environment values; use a private Node --env-file. Credential values are not printed.');
+  }
+  return {
+    client: { client_id: clientId, client_secret: clientSecret, redirect_uri: publicUrl.origin + googleCallbackPath },
+    custom: { preset: 'google' },
+    newAccounts: true,
+    newAccountsRights: []
+  };
+}
+export function buildReleasePlan(options = {}, environment = process.env) {
   const publicUrl = httpsOrigin(options.publicUrl || 'https://mcp.abit.ai');
+  if (options.googleOidc !== undefined && typeof options.googleOidc !== 'boolean') fail('Google OIDC requires an explicit boolean opt-in.');
+  const google = options.googleOidc === true ? googleStrategy(publicUrl, environment) : null;
   const runtimeBase = path.join(repository, '.runtime');
   const output = safePath(options.output || path.join(runtimeBase, 'abit-remote-release'));
   const relative = path.relative(runtimeBase, output);
@@ -98,11 +116,17 @@ export function buildReleasePlan(options = {}) {
       }
     }
   };
+  if (google) {
+    meshConfig.domains.console.authStrategies = { oidc: google };
+    gatewayEnv.ABIT_GOOGLE_CLIENT_ID = google.client.client_id;
+  }
   return {
     schema: 'abit-remote-release-plan/v1', output, repository, publicUrl: publicUrl.origin,
     gatewayPort, meshPort, agentPort, gatewayEnv, meshConfig,
     callbacksConfigured: redirects.length, requiresObservedCallback: redirects.length === 0,
     meshVersion: pinnedMeshVersion,
+    googleOidcConfigured: google !== null,
+    googleOidc: google ? { issuer: googleIssuer, redirectUri: google.client.redirect_uri, scopes: ['openid', 'profile', 'email'] } : null,
     publicNativeRoutes: { websocket: nativeWebSockets.map(p => '/console/' + p), get: nativeHttp.map(p => '/console/' + p) },
     activation: 'not-performed'
   };
@@ -138,15 +162,28 @@ function operatorNotes(plan) {
     'Grant command/file/desktop rights deliberately. Installer possession is enrollment authority, not an expiring pairing code.',
     'Expiring device-enrollment pairing remains separate from the approved browser-bound owner-account flow.',
     '',
+    '## Google sign-in (explicit opt-in)',
+    plan.googleOidcConfigured ? 'This inactive candidate contains the approved Google OIDC configuration. It does not register a Google client or verify a real Google login.' : 'Google OIDC is not configured. Supplying credentials without --google-oidc never enables it.',
+    'To opt in, provide ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET through the environment or a protected Node --env-file, then pass --google-oidc. Never put credential values in command-line arguments.',
+    'The Google client must be a Web application in an authorized ABiT Cloud project. Use External audience for consumer Gmail and Workspace users, with only openid profile email scopes.',
+    'Register this exact Google redirect URI: ' + plan.publicUrl + googleCallbackPath + '. This is separate from the ChatGPT redirect allowlist.',
+    'Of generated files, only private Mesh config.json contains the Google client secret. gateway.env receives the non-secret client ID for conditional login UI; previews, manifests and these notes contain no Google credential values.',
+    'The reviewed Mesh Google preset patch enforces issuer ' + googleIssuer + ', authorization code flow, PKCE S256, per-request nonce and prompt=select_account. Do not add unreviewed issuer/options/claims overrides.',
+    'Only the Google strategy may create federated accounts; public password signup stays disabled. No automatic device-group grants are configured. Complete the private administrator bootstrap before exposing a new hub.',
+    'Do not automatically link an existing password account or grant server access from a matching email address. Account linking and device rights require explicit verified authorization.',
+    'Production Google branding requires accurate support/ownership details, a verified domain, a public app homepage and applicable privacy/terms URLs. Supply real information; this generator creates no legal policy or provider registration.',
+    'Google may apply its own account-security challenge. Federated login does not turn off MFA for local administrative accounts.',
+    '',
     '## Dependency preparation (after review, no activation)',
     'The hub requires Node22.21.1 or newer; Node24 is the tested family. The separate device worker requires Node22.13+.',
-    'Run from the reviewed repository: npm ci --ignore-scripts. On the production Linux hub use npm ci --omit=optional --ignore-scripts.',
+    plan.googleOidcConfigured ? 'For this Google-enabled candidate, run npm ci --ignore-scripts with optional dependencies included on Windows and Linux. Do not use --omit=optional: Google requires the reviewed openid-client5.7.1, passport0.7.0 and connect-flash0.1.1.' : 'Run from the reviewed repository: npm ci --ignore-scripts. A Linux hub without Google OIDC may use npm ci --omit=optional --ignore-scripts.',
     'After every npm ci, apply the exact reviewed patch: node scripts/abit-mesh-security-patch.mjs --apply',
     'Verify it without changes: node scripts/abit-mesh-security-patch.mjs --check',
+    ...(plan.googleOidcConfigured ? ['Apply the additional reviewed Google OIDC patch: node scripts/abit-mesh-oidc-patch.mjs --apply', 'Verify it without changes: node scripts/abit-mesh-oidc-patch.mjs --check'] : []),
     'The patch accepts only the approved Mesh1.3.2 source hash, updates the Windows helper pin and disables runtime npm installation.',
-    'Windows hubs require node-windows1.0.0-beta.8 and loadavg-windows1.1.1; Linux hubs omit those optional helpers.',
+    'Windows hubs require node-windows1.0.0-beta.8 and loadavg-windows1.1.1; Linux hubs do not use those Windows-specific helpers.',
     'The lockfile pins reviewed ws8.23.2/forge1.4.5 overrides and the patched transitive dependencies. Never use npm audit fix --force.',
-    'Recheck the resolved tree with npm audit --omit=dev (add --omit=optional for the Linux installation), then run the release test gate.',
+    plan.googleOidcConfigured ? 'Recheck npm audit --omit=dev with optional dependencies included, then run the release test gate.' : 'Recheck npm audit --omit=dev (add --omit=optional only for a Linux installation without Google OIDC), then run the release test gate.',
     '',
     '## Manual candidate start (after review, not performed by this script)',
     'Mesh preflight: npm run start:mesh -- --config "' + path.join(plan.output, 'config.json') + '" --check',
@@ -222,12 +259,12 @@ export function writeReleasePlan(plan) {
   const files = {
     'config.json': JSON.stringify(meshConfig, null, 2) + '\n',
     'gateway.env': '# Inactive ABiT release candidate. Load with node --env-file; do not source as shell code.\n' + Object.entries(plan.gatewayEnv).map(([key, value]) => key + '=' + envValue(value)).join('\n') + '\n',
-    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
+    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
     'OPERATIONS.md': operatorNotes(plan)
   };
   for (const [name, value] of Object.entries(files)) writeFileSync(path.join(privateRoot, name), value, { flag: 'wx', mode: 0o600 });
   ensurePrivateDirectory(privateRoot);
-  return { directory: privateRoot, files: Object.keys(files), activation: 'not-performed', callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback };
+  return { directory: privateRoot, files: Object.keys(files), activation: 'not-performed', callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc };
 }
 function parseArgs(args) {
   const options = { oauthRedirects: [] };
@@ -235,6 +272,7 @@ function parseArgs(args) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--write') options.write = true;
+    else if (arg === '--google-oidc') options.googleOidc = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--oauth-redirect') { if (!args[i + 1] || args[i + 1].startsWith('--')) fail('Missing --oauth-redirect value.'); options.oauthRedirects.push(args[++i]); }
     else if (names[arg]) { if (!args[i + 1] || args[i + 1].startsWith('--')) fail('Missing ' + arg + ' value.'); options[names[arg]] = args[++i]; }
@@ -247,10 +285,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     assertHubNodeVersion();
     const options = parseArgs(process.argv.slice(2));
     if (options.help) {
-      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing callback remains deny-all.');
+      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--google-oidc] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing ChatGPT callback remains deny-all. Google opt-in requires ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET from the environment or a private Node --env-file; never pass credential values as command-line arguments.');
     } else {
       const plan = buildReleasePlan(options);
-      console.log(JSON.stringify(options.write ? writeReleasePlan(plan) : { valid: true, writesPerformed: false, activation: plan.activation, directory: plan.output, publicUrl: plan.publicUrl, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, ports: { gateway: plan.gatewayPort, meshWeb: plan.meshPort, meshAgent: plan.agentPort } }, null, 2));
+      console.log(JSON.stringify(options.write ? writeReleasePlan(plan) : { valid: true, writesPerformed: false, activation: plan.activation, directory: plan.output, publicUrl: plan.publicUrl, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ports: { gateway: plan.gatewayPort, meshWeb: plan.meshPort, meshAgent: plan.agentPort } }, null, 2));
     }
   } catch (error) {
     console.error(JSON.stringify({ error: error?.code === 'ENOENT' ? 'Pinned dependencies or required parent directory are unavailable.' : error.message }));

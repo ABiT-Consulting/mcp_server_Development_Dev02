@@ -27,8 +27,11 @@
     "zod": "4.6.7"
   },
   "optionalDependencies": {
+    "connect-flash": "0.1.1",
     "loadavg-windows": "1.1.1",
-    "node-windows": "1.0.0-beta.8"
+    "node-windows": "1.0.0-beta.8",
+    "openid-client": "5.7.1",
+    "passport": "0.7.0"
   },
   "overrides": {
     "@hono/node-server": "2.1.12",

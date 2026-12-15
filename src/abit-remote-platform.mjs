@@ -42,7 +42,8 @@ export function createRemotePlatform(options={}){
   try{
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
-      publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh
+      publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId)
     });
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
     const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
@@ -78,6 +79,7 @@ export function createRemotePlatform(options={}){
       try{
         const ctx=await auth.authenticateDashboard(req);
         if(!ctx)return res.status(401).json({error:{code:'AUTH_REQUIRED',message:'Sign in to ABiT Remote'}});
+        if(req.headers['x-abit-session']&&req.headers['x-abit-session']!==ctx.sessionId)return res.status(401).json({error:{code:'SESSION_CHANGED',message:'This browser changed accounts. Reload to continue with the selected account.'}});
         req.abitPrincipal=ctx;next();
       }catch(error){next(error);}
     });
@@ -86,7 +88,7 @@ export function createRemotePlatform(options={}){
       try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
       catch(error){next(error);}
     });
-    api.get('/me',(req,res)=>res.json({userId:req.abitPrincipal.userId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    api.get('/me',(req,res)=>res.json({userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
     api.get('/devices',async(req,res)=>res.json(await service.listDevices(req.abitPrincipal)));
     api.get('/jobs',(req,res)=>res.json(jobs.list(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     api.get('/jobs/:id',async(req,res)=>res.json(await service.jobStatus(req.abitPrincipal,req.params.id)));
@@ -158,6 +160,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],

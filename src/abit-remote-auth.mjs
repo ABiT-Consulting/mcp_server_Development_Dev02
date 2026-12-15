@@ -1,4 +1,5 @@
 import express from 'express';
+import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './abit-google-signin.mjs';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { createOwnerInvitation } from './abit-remote-invitation.mjs';
 import { createMeshInvitationBackend, INVITED_GROUP_RIGHTS } from './abit-mesh-invitation.mjs';
@@ -53,6 +54,7 @@ function privateKey(path, dbPath) {
  */
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
+  googleClientId, googleMesh, onSessionEnded,
   allowedRedirectUris = [], now = () => Date.now(),
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -63,6 +65,7 @@ export function createRemoteAuth({
   if (issuer.protocol !== 'https:' && !(development && issuer.protocol === 'http:')) throw new Error('Public auth requires HTTPS');
   if (issuer.protocol === 'http:' && issuer.hostname === '[::1]') throw new Error('Use localhost or 127.0.0.1 for HTTP SDK development');
   const origin = issuer.origin, resource = origin + '/mcp';
+  if (googleClientId !== undefined) validateGoogleClientId(googleClientId);
   const mesh = new URL(meshBaseUrl);
   if (mesh.username || mesh.password || mesh.search || mesh.hash || (mesh.protocol !== 'https:' && !(mesh.protocol === 'http:' && LOOPBACK.has(mesh.hostname)))) throw new Error('Mesh URL must use HTTPS or development loopback HTTP');
   if (!Array.isArray(allowedRedirectUris)) throw new Error('allowedRedirectUris must be an array');
@@ -131,7 +134,9 @@ export function createRemoteAuth({
     const cutoff = time();
     db.prepare('DELETE FROM auth_login_forms WHERE expires_at <= ?').run(cutoff);
     db.prepare('DELETE FROM auth_requests WHERE expires_at <= ?').run(cutoff);
+    const expiredSessions = db.prepare('SELECT sid FROM auth_sessions WHERE expires_at <= ?').all(cutoff);
     db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(cutoff);
+    for (const row of expiredSessions) onSessionEnded?.(row.sid);
     db.prepare('DELETE FROM auth_login_rate WHERE window_start < ?').run(cutoff - 86400);
   }
   function withinRate(req, group, maximum) {
@@ -177,7 +182,7 @@ export function createRemoteAuth({
     return {
       userId: row.user_id, displayName: row.display_name, email: row.email,
       meshCookie: decrypt(row.cookie_enc, kind + ':' + (row.sid || row.gid) + ':' + row.user_id),
-      scope, sessionId: row.sid || row.gid
+      scope, sessionId: row.sid || row.gid, expiresAt: row.expires_at
     };
   }
   function authenticateDashboard(req) {
@@ -207,9 +212,11 @@ export function createRemoteAuth({
     const form = random(), csrf = random(), old = sessionRecord(req);
     db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha(form), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
     setCookie(res, loginCookie, form, ttl.request);
-    res.status(status).type('html').send(page('Sign in to ABiT Remote', '<p>Use your account on the configured ABiT device service.</p>' + (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
-      '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>'));
+    const googleForm = googleClientId ? '<p>Choose your Google account to sign in or create your account.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Google</button></form><small>No separate ABiT authenticator setup is required for Google sign-in.</small><details><summary>Sign in with an administrator account</summary>' : '<p>Use your account on the configured ABiT device service.</p>';
+    res.status(status).type('html').send(page('Sign in to ABiT Remote', (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') + googleForm +
+      '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>' + (googleClientId ? '</details>' : '')));
   }
+
   function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p>')); }
   function readGrant(gid) {
     const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
@@ -330,15 +337,49 @@ export function createRemoteAuth({
       return setupBackend.provision({ ...approval, userId: context.userId, meshCookie: context.meshCookie });
     }
   });
+  function consumeLoginForm(req, res) {
+    const raw = cookie(req, loginCookie);
+    const form = raw ? db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?').get(sha(raw)) : null;
+    if (!sameOrigin(req) || !form || form.expires_at <= time() || typeof req.body?.csrf !== 'string' || !same(form.csrf_hash, sha(req.body.csrf))) {
+      safeError(res, 403, 'Sign-in form expired or came from another origin. Open Sign in again.'); return null;
+    }
+    const consumed = db.prepare('DELETE FROM auth_login_forms WHERE form_hash=?').run(form.form_hash);
+    if (consumed.changes !== 1) { safeError(res, 403, 'Sign-in form was already used.'); return null; }
+    setCookie(res, loginCookie, '', 0);
+    return form;
+  }
+  function finishLogin(req, res, result, form) {
+    enrollment.clear(req, res);
+    google?.clear(req, res);
+    const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
+    const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
+    transaction(() => {
+      db.prepare('INSERT INTO auth_sessions(sid,token_hash,user_id,display_name,email,cookie_enc,expires_at) VALUES (?,?,?,?,?,?,?)').run(sid, sha(sessionToken), userId, name, email, encrypt(result.cookie, 'session:' + sid + ':' + userId), time() + ttl.session);
+      if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
+      const next = new URL(form.return_to, issuer);
+      const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
+      if (pending) db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND (sid IS NULL OR sid=?) AND used=0 AND expires_at>?').run(sid, sha(pending), form.previous_sid, time());
+    });
+    if (form.previous_sid) onSessionEnded?.(form.previous_sid);
+    setCookie(res, sessionCookie, sessionToken, ttl.session);
+    return res.redirect(303, form.return_to);
+  }
+  const google = googleClientId ? createGoogleSignIn({
+    clientId: googleClientId, meshBaseUrl, origin, tlsCa, adapter: googleMesh,
+    db, encrypt, decrypt, time, ttl: ttl.request, secure, setCookie, getCookie: cookie, withinRate,
+    consumeLoginForm, currentSessionId: req => sessionRecord(req)?.sid || null,
+    finishLogin, showLogin, safeError
+  }) : null;
   function install(app) {
     if (installed || closed) throw new Error('Auth can be installed once on an open instance');
     installed = true;
     const forms = express.Router();
-    forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel', '/setup', '/api/setup/approve'], (req, res, next) => {
+    forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel', '/setup', '/api/setup/approve', GOOGLE_CALLBACK], (req, res, next) => {
       // Native form POSTs serialize Origin as null under no-referrer; preserve it for same-origin CSRF checks.
-      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
+      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'" + (googleClientId ? ' https://accounts.google.com' : '') + "; frame-ancestors 'none'; base-uri 'none'" });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
+    google?.install(forms);
     enrollment.install(forms);
     ownerSetup.install(forms);
     forms.post('/api/setup/approve', (req, res, next) => {
@@ -368,12 +409,8 @@ export function createRemoteAuth({
       catch (error) { if (error instanceof InvalidRequestError) safeError(res, 400, error.message); else throw error; }
     });
     forms.post('/login', async (req, res) => {
-      const raw = cookie(req, loginCookie);
-      const form = raw ? db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?').get(sha(raw)) : null;
-      if (!sameOrigin(req) || !form || form.expires_at <= time() || typeof req.body?.csrf !== 'string' || !same(form.csrf_hash, sha(req.body.csrf))) return safeError(res, 403, 'Sign-in form expired or came from another origin. Open Sign in again.');
-      const consumed = db.prepare('DELETE FROM auth_login_forms WHERE form_hash=?').run(form.form_hash);
-      if (consumed.changes !== 1) return safeError(res, 403, 'Sign-in form was already used.');
-      setCookie(res, loginCookie, '', 0);
+      const form = consumeLoginForm(req, res);
+      if (!form) return;
       if (!withinRate(req, 'login', 15)) return safeError(res, 429, 'Too many sign-in attempts. Please wait.');
       const { username, password, token } = req.body;
       if (typeof username !== 'string' || !username.trim() || username.length > 256 || typeof password !== 'string' || !password || password.length > 4096 || (token !== undefined && (typeof token !== 'string' || token.length > 512))) return showLogin(req, res, form.return_to, 'Enter a valid username, password and optional verification code.', 400);
@@ -395,21 +432,12 @@ export function createRemoteAuth({
           const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
           if (pending && form.previous_sid) db.prepare('UPDATE auth_requests SET sid=NULL WHERE request_hash=? AND sid=? AND used=0').run(sha(pending), form.previous_sid);
         });
+        if (form.previous_sid) onSessionEnded?.(form.previous_sid);
+        google?.clear(req, res);
         setCookie(res, sessionCookie, '', 0);
         return enrollment.begin(req, res, result, form.return_to);
       }
-      enrollment.clear(req, res);
-      const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
-      const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
-      transaction(() => {
-        db.prepare('INSERT INTO auth_sessions(sid,token_hash,user_id,display_name,email,cookie_enc,expires_at) VALUES (?,?,?,?,?,?,?)').run(sid, sha(sessionToken), userId, name, email, encrypt(result.cookie, 'session:' + sid + ':' + userId), time() + ttl.session);
-        if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
-        const next = new URL(form.return_to, issuer);
-        const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
-        if (pending) db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND (sid IS NULL OR sid=?) AND used=0 AND expires_at>?').run(sid, sha(pending), form.previous_sid, time());
-      });
-      setCookie(res, sessionCookie, sessionToken, ttl.session);
-      res.redirect(303, form.return_to);
+      return finishLogin(req, res, result, form);
     });
     forms.get('/consent', (req, res) => {
       const session = sessionRecord(req);
@@ -460,7 +488,8 @@ export function createRemoteAuth({
     forms.post('/logout', (req, res) => {
       try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid sign-out form or origin.'); }
       const session = sessionRecord(req);
-      if (session) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid);
+      if (session) { db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid); onSessionEnded?.(session.sid); }
+      google?.clear(req, res);
       setCookie(res, sessionCookie, '', 0);
       res.redirect(303, '/login');
     });

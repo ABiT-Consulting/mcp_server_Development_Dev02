@@ -220,3 +220,100 @@ test('native browser auth forms preserve Origin while null and cross-origin subm
     assert.ok(observed.filter(item => item.origin === origin).length >= 7);
   });
 });
+
+
+test('native Chromium Google form crosses to the account chooser, returns without ABiT MFA, and switches accounts', {
+  timeout: 60000,
+  skip: browserAvailable ? false : 'Pinned Chromium is not installed; run with PLAYWRIGHT_BROWSERS_PATH.'
+}, async t => {
+  // The provider UI is an explicit isolated test fixture. No real Google login is claimed.
+  const folder = mkdtempSync(join(tmpdir(), 'abit-google-browser-'));
+  const server = createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const clientId = '123456789-browserfixture.apps.googleusercontent.com';
+  let selected = '101234567890123456789', platform, browser;
+  const observed = [];
+  const googleMesh = {
+    async begin() {
+      const state = randomBytes(32).toString('base64url');
+      const params = new URLSearchParams({
+        client_id: clientId, redirect_uri: origin + '/console/auth-oidc-callback',
+        response_type: 'code', scope: 'openid profile email', state,
+        nonce: randomBytes(32).toString('base64url'), code_challenge: randomBytes(32).toString('base64url'),
+        code_challenge_method: 'S256', prompt: 'select_account'
+      });
+      return { url: 'https://accounts.google.com/o/oauth2/v2/auth?' + params, state, cookie: 'synthetic-private-mesh-browser-' + state };
+    },
+    async complete() {
+      return { cookie: 'synthetic-private-mesh-user-' + selected, identity: { _id: 'user/console/~oidc:' + selected, name: 'Browser Google user', email: selected + '@gmail.com', emailVerified: true } };
+    }
+  };
+  platform = createRemotePlatform({
+    publicUrl: origin, meshBaseUrl: 'http://127.0.0.1:39999/console/', runtimeDirectory: folder,
+    googleClientId: clientId, googleMesh,
+    meshFactory: ctx => ({ connect: async () => ({ _id: ctx.userId }), listDevices: async () => [], close() {} })
+  });
+  server.on('request', (req, res) => {
+    if (req.url.startsWith('/login/google')) observed.push({ method: req.method, origin: req.headers.origin || null });
+    platform.app(req, res);
+  });
+  t.after(async () => {
+    await browser?.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await platform?.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  // CDP intercepts the redirected navigation itself; Playwright route handlers only
+  // see the first URL in this form POST redirect chain. No Google traffic leaves the fixture.
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Fetch.enable', {patterns:[{urlPattern:'https://accounts.google.com/*',requestStage:'Request'}]});
+  cdp.on('Fetch.requestPaused', async event => {
+    const request = new URL(event.request.url);
+    assert.equal(request.origin, 'https://accounts.google.com');
+    assert.equal(request.pathname, '/o/oauth2/v2/auth');
+    assert.equal(request.searchParams.get('prompt'), 'select_account');
+    const target = origin + '/console/auth-oidc-callback?' + new URLSearchParams({state:request.searchParams.get('state'),code:'synthetic-browser-code'});
+    const html = '<!doctype html><title>Synthetic Google account chooser</title><a id="choose" href="' + target.replace(/&/g,'&amp;') + '">Use selected test account</a>';
+    await cdp.send('Fetch.fulfillRequest', {requestId:event.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html'}],body:Buffer.from(html).toString('base64')});
+  });
+  const diagnostics = [];
+  page.on('console', message => { if(message.type()==='error') diagnostics.push(message.text()); });
+  page.on('requestfailed', request => diagnostics.push({path:new URL(request.url()).origin+new URL(request.url()).pathname,error:request.failure()}));
+  await page.goto(origin + '/login');
+  await page.getByRole('button', { name: 'Continue with Google', exact: true }).click();
+  await page.waitForURL(url => url.origin === 'https://accounts.google.com' && url.pathname === '/o/oauth2/v2/auth', {timeout:8000}).catch(error => { t.diagnostic(JSON.stringify({page:page.url().split('?')[0],observed,diagnostics})); throw error; });
+  assert.equal(new URL(page.url()).origin, 'https://accounts.google.com');
+  await page.locator('#choose').click();
+  await page.waitForURL(origin + '/');
+  await page.locator('#accountEmail').filter({ hasText: selected + '@gmail.com' }).waitFor();
+  assert.doesNotMatch(await page.content(), /Set up your authenticator/);
+  const first = await (await context.request.get(origin + '/api/me')).json();
+  assert.equal(first.userId, 'user/console/~oidc:' + selected);
+  const stale = await context.newPage();
+  await stale.goto(origin + '/');
+  await stale.locator('#accountEmail').filter({ hasText: selected + '@gmail.com' }).waitFor();
+
+  selected = '109876543210987654321';
+  await page.getByRole('link', { name: 'Switch / add account', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue with Google', exact: true }).click();
+  await page.waitForURL(url => url.origin === 'https://accounts.google.com' && url.pathname === '/o/oauth2/v2/auth', {timeout:8000}).catch(error => { t.diagnostic(JSON.stringify({page:page.url().split('?')[0],observed,diagnostics})); throw error; });
+  await page.locator('#choose').click();
+  await page.waitForURL(origin + '/');
+  await page.locator('#accountEmail').filter({ hasText: selected + '@gmail.com' }).waitFor();
+  const second = await (await context.request.get(origin + '/api/me')).json();
+  assert.equal(second.userId, 'user/console/~oidc:' + selected);
+  assert.notEqual(second.sessionId, first.sessionId);
+  const staleRead = await context.request.get(origin + '/api/devices', { headers: { 'X-Abit-Session': first.sessionId } });
+  assert.equal(staleRead.status(), 401);
+  await stale.locator('#refreshButton').click();
+  await stale.locator('#accountName').filter({ hasText: 'Sign-in required' }).waitFor();
+  const browserCookies = await context.cookies(origin);
+  assert.ok(browserCookies.some(item => item.name === 'abit_remote_session' && item.httpOnly && item.sameSite === 'Lax'));
+  assert.ok(!browserCookies.some(item => item.name === 'xid' || item.name === 'xid.sig' || item.value.includes('synthetic-private-mesh')));
+  assert.deepEqual(observed, [{ method: 'POST', origin }, { method: 'POST', origin }]);
+});

@@ -335,7 +335,7 @@ for (const exitCode of [0, 7]) {
     assert.equal(completed.outputTruncated, true, 'Unclosed descendant output must be reported as incomplete');
     assert.match(completed.output, /launcher-output/);
     const deviceElapsed = Date.parse(completed.finishedAt) - Date.parse(completed.startedAt);
-    t.diagnostic('Device receipt completed after ' + deviceElapsed + 'ms; external PowerShell observation took ' + (Date.now() - started) + 'ms');
+    t.diagnostic('Device receipt completed after ' + deviceElapsed + 'ms; external shell observation took ' + (Date.now() - started) + 'ms');
     assert.ok(deviceElapsed >= 0 && deviceElapsed < 15000, 'Known launcher exit must finish before its timeout without waiting for the descendant');
     const descendantPid = Number(await fs.readFile(pidFile, 'utf8'));
     assert.doesNotThrow(() => process.kill(descendantPid, 0), 'Finishing the launcher must not terminate an intentional background process');

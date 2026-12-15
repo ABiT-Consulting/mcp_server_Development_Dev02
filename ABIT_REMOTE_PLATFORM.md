@@ -1,6 +1,6 @@
-# ABiT Remote Platform — Product, Release and Acceptance Specification
+# ABiT Remote Platform - Product, Release and Acceptance Specification
 
-Status: source candidate and private pilots; production publication is pending.
+Status: approved live pilot deployed and publicly verified in part on 2026-12-15; actual ChatGPT connection and owner onboarding remain pending.
 Target: ABiT-owned https://mcp.abit.ai; dashboard /, remote MCP /mcp, Mesh console /console/.
 Branch: feature/abit-remote-platform in the existing canonical checkout.
 This document records implementation and release gates; it does not authorize production release or SAP posting.
@@ -15,32 +15,36 @@ Supported devices and capabilities must be identified by tested OS/version and o
 
 ## 2. Source scope and migration
 
-This candidate extends the existing repository on feature/abit-remote-platform.
+The approved pilot extends the existing repository on feature/abit-remote-platform.
 The new gateway entry is src/abit-remote-platform.mjs; the existing src/server.js is not replaced.
 Existing deployed connectors and unrelated working-tree changes remain outside the candidate.
-Use private ports 3895 for the gateway, 3896 for the Mesh browser listener and 3897 for native agents.
+The live pilot uses loopback ports 3895 for the gateway, 3896 for the Mesh browser listener and 3897 for native agents.
 Verify that these ports and the target hostname are available on the chosen release host.
 Keep the existing connector available during an approved pilot and retain a documented rollback.
 Private runtime state, enrollment settings, auth keys, test credentials and deployment environment files are not source artifacts.
+The Mesh datapath is recursively private: POSIX directories0700/files0600. Keep the gateway Playwright installation/cache outside it, under .runtime/abit-browser-runtime. Browser software executables and caches have different permission requirements and must not be placed inside .runtime/abit-remote-release.
 A DNS record or an HTTP response alone does not prove that this candidate has been published.
 
 ## 3. Built versus verified
 
+Current checkpoint: approved live pilot on 2026-12-15. Public protocol tests are separate from a connection created inside the owner's ChatGPT account.
+
 | Capability | Recorded evidence | Still required |
 | --- | --- | --- |
-| Gateway | src/abit-remote-platform.mjs; version0.1.0-preview; real OAuth-to-native-agent end-to-end pilot passed all ten phases | Public route and actual ChatGPT acceptance. |
-| Account/OAuth | SDK provider, durable encrypted sessions/grants; loopback HTTP tests plus real Mesh account login, PKCE, consent and MCP exchange | Real ChatGPT registration/consent/refresh/revocation. |
-| Dashboard | Devices/Jobs/Audit; 8 Playwright tests with mocked APIs; real delegated account dashboard and console HTTP200 passed | Public browser journeys and MFA enrollment. |
-| Mesh foundation | MeshCentral1.3.2; strict-CA private Windows foreground-agent pilot | Persistent Windows/Linux installation and external TLS route. |
-| Device rights/files | Three account logins, group separation, shell, list/read, binary and empty upload/readback passed | Full OS/version coverage and service identity checks. |
-| Managed browser | Target Chromium fixtures passed through the native agent; scoped sessions and screenshots | Public connector acceptance and client application UAT. |
-| Native desktop prototype | Console identity, permissions and native relay connected; zero image frames in foreground SYSTEM Session 0 | Service-mode capture and input verification; disabled by default. |
-| Installer candidate | Config generation, private ACL/env/overwrite checks; Windows synthetic validation; both script syntax checks | Actual installer, reboot, upgrade and rollback tests. |
-| Public platform | Not deployed | Production approval and all applicable gates below. |
+| Gateway/public route | ABIT-DEV-LINUX deployment; exact public /health returned service abit-remote/version0.1.0-preview; public authenticated console HTTP and WebSocket control passed | Longer-running edge/TLS renewal and general production recovery coverage. |
+| Account/OAuth/MFA | Real password+TOTP login; restricted /mfa/setup; approved browser-bound owner setup; SDK discovery, DCR, exact QA callback, explicit consent and PKCE passed | Human owner password/MFA handover and actual ChatGPT callback/connection acceptance. |
+| Dashboard | Devices/Jobs/Audit component tests; real delegated-account dashboard/console; public login page visually checked | Owner browser journeys and client application UAT. |
+| Persistent device agents | DEV-02 Windows x64 LocalSystem service and Linux x64 jimran user service installed, online and reconnected with the same identities after individual idle service restarts | Host reboot, controlled upgrade and full rollback tests. |
+| Device rights/commands/files | Real public MCP identity, permitted DEV-02 shell, wrong-device denial, file create/read/edit, original backup, metadata preservation and stale-hash rejection passed; public MCP selection/identity verified on Linux as well | Full OS/version and client workload coverage. |
+| Jobs | Public cancellation reached cancelled/CANCELLED; earlier real pilot covered duplicate receipts and cross-user denial | Broader network-loss and durable recovery cases on the public deployment. |
+| Managed browser | Public MCP prepared pinned Chromium on DEV-02; observed-reference fill/click/wait/snapshot verified fixture text and returned a valid JPEG; browser session closed | Application-specific QA login and client regression/UAT suites. |
+| Native desktop prototype | Linux production driver verified exact session 1 capture, typing/save with independent 63-byte file proof, and one mouse click with independent caret response. Public MCP view-only open/snapshot/close returned 1920 x 1080; feature enabled | Locked/UAC/multiuser edge cases, Linux desktop support and application UAT. |
+| Windows bootstrap privacy | Official package and settings hashes checked; real installation and post-install ACL hardening passed; executable access preserved; future private child inheritance verified | Upgrade/rollback and reboot verification. |
+| ChatGPT connection | Public MCP/OAuth SDK flow passed using an exact temporary QA callback | Actual connection creation in ChatGPT, owner consent and conversation-level device selection have not occurred. |
 
-The foreground-agent pilot cleaned up its processes and installed no service.
-Native desktop screenshots/input, Session0 limitations and Linux native-agent behavior are separate gates.
-Implementation, mock tests, private integration and production verification are distinct statuses.
+Historical foreground-agent pilots in section 15 installed no persistent service and are not the current deployment.
+The approved live pilot, its permanent agents and remaining gates are recorded in section 16.
+Implementation, component tests, private integration and public verification remain distinct statuses.
 
 ## 4. Architecture and boundaries
 
@@ -75,7 +79,7 @@ Generate a private release plan:
 The first command validates a plan; the second writes only ignored .runtime/abit-remote-release files.
 It creates config.json, gateway.env, release-manifest.json and OPERATIONS.md with private permissions.
 It never starts services, creates accounts, downloads agents, publishes a route or changes existing connectors.
-It refuses nonempty output directories, path escapes, port collisions and wildcard/placeholder callbacks.
+It refuses nonempty output directories, path escapes, duplicate configured ports and wildcard/placeholder callbacks.
 Without --oauth-redirect copied from the actual ChatGPT management page, OAuth registration remains deny-all.
 Review the generated files under the intended service identity before any activation.
 Do not print session keys, enrollment settings, token-bearing URLs, cookies or private configuration in tickets/logs.
@@ -85,14 +89,26 @@ Do not print session keys, enrollment settings, token-bearing URLs, cookies or p
 Use dedicated service identities for gateway and Mesh; local administrator/root access is unnecessary for those server processes.
 Generate private storage as the intended identity. Windows ACLs admit that identity, SYSTEM and Administrators; POSIX storage is owner-only.
 Changing identity requires a deliberate ACL/ownership migration, never a broad Everyone/world grant.
-Keep listeners loopback and the public route disabled during initial Mesh administrator bootstrap.
-Temporarily enable console.newAccounts only for this private bootstrap; create the first administrator, then restore false.
-Use the private Mesh UI to finish MFA enrollment before ABiT login; the first Mesh account is privileged.
-The candidate requires MFA and has no skip2factor exception for the adapter/proxy loopback address.
-Create named operator accounts, groups and device rights; avoid shared administrator credentials.
+For a new deployment, keep listeners loopback and the public route disabled during the initial Mesh administrator bootstrap.
+Temporarily enable console.newAccounts only for that private bootstrap; create the first administrator, then restore false.
+The first Mesh account is privileged. Public self-registration stays disabled; create named operator accounts and explicit device-group rights.
+
+Ordinary account MFA enrollment now uses ABiT's /mfa/setup flow. After a password-verified login detects missing MFA, it creates a separate, limited enrollment session.
+That session cannot access dashboard APIs, console/device tools or OAuth consent. The account owner adds the private setup key to an authenticator and verifies a current six-digit TOTP code.
+Successful setup clears enrollment state and returns to login; a fresh password+TOTP login is required before dashboard access or OAuth consent.
+Setup is bound to its account/session, same-origin CSRF checks, expiry and attempt limits. A new owner does not need a private Mesh-console tunnel just to enroll MFA.
+Never put setup keys, recovery material or passwords into source, chat transcripts or ordinary logs.
+The required MFA policy has no skip2factor exception for the adapter/proxy loopback address.
+
+Named owner accounts can be requested at /setup. The request is bound to an HttpOnly browser cookie and exposes only a non-secret request ID for administrative approval.
+A currently MFA-authenticated full Mesh administrator approves the exact request, account name and device group through /api/setup/approve. The same requesting browser then chooses the account password privately; approval is expiring, CSRF-protected and single-use.
+The live password policy is 16 to 128 characters, including uppercase, lowercase, digit and symbol. Existing accounts are refused rather than overwritten or reset.
+Provisioning grants siteadmin=0 and exactly the approved group rights; the owner pilot profile uses rights 131087. It does not set emailVerified, send a secret invitation link or automatically create a dashboard/OAuth session.
+The new owner must complete password login, the limited /mfa/setup flow, and a fresh password+TOTP login before normal account access.
+The live administrator/operator and a nonhuman owner-flow fixture passed real MFA and OAuth verification. The human owner handover remains pending.
 ABiT login verifies Mesh userinfo, displays the account and obtains explicit AI-client consent.
 Dashboard sign-out, OAuth grant revocation and device revocation are separate operations; test each.
-A valid ABiT refresh token cannot repair an expired/revoked upstream Mesh login session; reauthentication must be clear.
+A valid ABiT refresh token cannot repair an expired/revoked upstream Mesh login session; require a fresh authenticated login.
 
 ## 7. Windows/Linux device enrollment
 
@@ -105,17 +121,18 @@ Do not paste dashboard cookies or enrollment identifiers into shell commands to 
 The bootstrap helpers consume local files and independently supplied hashes; default mode performs verification only.
 Windows parameters: -AgentPath, -SettingsPath, -ExpectedSHA384, -ExpectedSettingsSHA384, -PublicUrl.
 Linux parameters: --agent, --settings, --sha384, --settings-sha384, --public-url.
-Only explicit -Install / --install invokes upstream -fullinstall --copy-msh=1; this has not been executed by these helper checks.
+Only explicit -Install / --install invokes upstream -fullinstall --copy-msh=1. The approved DEV-02 pilot executed the Windows helper and installed its persistent service; earlier synthetic/helper checks did not. The current Linux pilot instead uses an explicitly installed user service, not the privileged Linux helper installation path.
 Helpers verify the public wss host/path, server/group fields, package hashes and Node22.13+; Linux checks ELF architecture.
 Existing Mesh installations are refused. Use a separately reviewed migration/upgrade rather than overwriting device identity.
-Native full-install creates a privileged SYSTEM/root device service; authorize the target and capability scope first.
+Native full-install creates a privileged SYSTEM/root device service; authorize the target and capability scope first. The installed DEV-02 service is LocalSystem. The Linux pilot agent runs as jimran with no effective capabilities and NoNewPrivileges=1; its tools have that user's OS access, not root access.
 Linux helper currently requires systemd. Other init systems and unsupported architectures remain separate procedures.
-After installation verify dashboard hostname, group/account, actual service identity, Node service PATH and reconnect after reboot.
+After installation verify dashboard hostname, group/account, actual service identity and Node service PATH. Both current pilot agents passed reconnect after their own idle service restart with the same device ID. Neither host was rebooted; reboot/upgrade recovery remains a separate gate.
+The Windows bootstrap protects installed .db/.msh state and future state-file inheritance for SYSTEM/Administrators, preserves executable access for interactive helpers and saves a private pre-change ACL backup.
 Managed browser/helper prerequisites and interactive-session availability are verified separately from an online agent.
 
 ## 8. Public TLS, tunnel and native routes
 
-Candidate listeners: gateway127.0.0.1:3895, Mesh web127.0.0.1:3896, Mesh native127.0.0.1:3897.
+Live pilot listeners: gateway127.0.0.1:3895, Mesh web127.0.0.1:3896, Mesh native127.0.0.1:3897.
 ABIT_MESH_BASE_URL is http://127.0.0.1:3896/console/; ABIT_MESH_AGENT_BASE_URL is http://127.0.0.1:3897/console/.
 Forward the approved public HTTPS hostname to the gateway, preserving its exact Host and HTTP/1.1 WebSocket Upgrade.
 Use Mesh cert/public aliases for the external hostname/port, tlsOffload=127.0.0.1 and agentPortTls=false only on loopback.
@@ -136,6 +153,7 @@ The native proxy accepts only the upstream-native endpoint set, preserving the s
 Native forwarding injects no dashboard/user cookie or Authorization header; strip untrusted forwarding headers and never log query tokens.
 Keep control.ashx, meshsettings, account/admin pages and the remaining console behind dashboard authentication.
 Signed-in browser console requests use the web listener; native requests use the separate agent listener.
+The console proxy removes external client-IP forwarding/vendor headers consistently for HTTP and WebSocket requests. Mesh login cookies are bound to the trusted loopback peer; forwarding the outer Cloudflare client address into that hop invalidated otherwise valid delegated sessions and was corrected/tested in this deployment.
 AMT/APF/MQTT are outside this candidate. No blanket unauthenticated /console proxy is permitted.
 Disable caching and browser-only login challenges on native/OAuth/MCP routes; proxy idle timeout must exceed keepalive.
 Test 600-second-or-greater WebSocket idle settings on the actual edge; CDN certificate consistency is an explicit gate.
@@ -143,7 +161,9 @@ Dashboard CSP permits its inline stylesheet/self-hosted script; do not impose th
 
 ## 9. ChatGPT connector and callback policy
 
-Connect the actual HTTPS /mcp resource after public/staging discovery and routing have passed verification.
+Public discovery and a real SDK OAuth/MCP flow have passed at https://mcp.abit.ai/mcp. The exact temporary https://mcp.abit.ai/qa/callback was used only for the owned QA client; it is not a ChatGPT callback.
+After QA acceptance, that temporary callback was removed. The live exact redirect allowlist is empty; configure only the callback actually displayed for the owner's ChatGPT connection.
+The owner's actual ChatGPT connection has not been created. Its observed management callback, owner login/consent and real tool invocation remain required; do not infer connection success from SDK acceptance.
 Protected metadata: /.well-known/oauth-protected-resource/mcp; authorization metadata: /.well-known/oauth-authorization-server.
 Use DCR, authorization-code PKCE S256 and exact resource binding; CIMD/private_key_jwt are not implemented here.
 Copy the complete redirect URI displayed on ChatGPT's MCP management page into the exact HTTPS allowlist.
@@ -163,7 +183,9 @@ Duplicate delivery must reuse the existing receipt; a lost response is an uncert
 Never retry uncertain SAP posts, deployments or service mutations automatically; retain request identity across disconnects.
 Cancellation is a request until observed; record output limits, exit status, times and whether output was truncated.
 Windows background services are separate from interactive user desktops; Session0 alone is not native UI availability.
-Identify and serialize the authorized user/session/window; locked, UAC or disconnected states must be reported without retargeting.
+Identify and serialize the authorized user/session/window. Call native list_sessions and select its observed os_session_id explicitly for Windows; there is no automatic console or other-user selection.
+Fresh inventory checks bind capture/input to that account and OS session; locked, UAC, changed-owner or disconnected states must be reported without retargeting.
+Live jam.kamran session 1 capture, benign keyboard/save and pointer effects passed through the production Linux gateway topology, with independent saved-file and editor-state verification. Section 16 records the actual evidence and remaining coverage.
 Linux native desktop is separate from shell/browser support; test it before advertising.
 Use isolated managed browser contexts per job and account/environment; never share one persistent profile concurrently.
 Private QA DNS/TLS access, correct SAP company, AG Grid editor commits and UDF/FMS outcomes require actual UI assertions.
@@ -221,14 +243,100 @@ ABIT_ENABLE_NATIVE_DESKTOP defaults to false. Its prototype uses the target nati
 Keep optional dependencies enabled on Windows; use npm ci --omit=optional --ignore-scripts on Linux. Apply the asserted security patch after every clean install.
 The start:mesh launcher verifies the Node minimum, exact platform dependencies and approved upstream patch before startup. Runtime dependency installation fails closed.
 
-## 15. Recorded private pilot evidence
+## 15. Historical private pilot evidence
 
 The full Windows integration used a real verified Mesh native agent and ordinary operator account. Its ten phases passed: OAuth/PKCE, device grants, selected-host shell and duplicate-request idempotency, large-file creation/backup/replacement/stale-hash denial, observed child cancellation, cross-user job denial, browser installation/health, target-local browser fill/click/screenshot, authenticated native console HTTP200, and the real-account dashboard. Cleanup confirmed the pilot processes stopped.
 
-That pilot does not verify native desktop image/input, persistent service installation, public TLS routing, a live ChatGPT connection, or production publication. The later ingress changes have separate HTTP regression coverage.
+That earlier pilot alone did not verify native desktop image/input, persistent service installation, public TLS routing, a live ChatGPT connection, or production publication. Later live installation/public-route and native evidence is recorded separately in section 16; actual ChatGPT connection remains a separate gate. The ingress changes also have separate HTTP regression coverage.
 
-### Verification record
+### Historical verification record
 
 The focused run covered 136 tests: 120 non-envelope component checks passed, 13 of 14 command-envelope checks passed, and two opt-in native suites were skipped. The one failure exposed a real torn-heartbeat JSON race. A concurrent-reader test reproduced it; the shared inline/staged worker now publishes heartbeat files atomically. The complete affected envelope suite was then rerun: 14/14 passed, including 2,935 concurrent reads, terminal cancellation and confirmed child cleanup. This gives 134 verified component checks across the original run and the affected-suite rerun; the entire default command was not rerun after that narrow fix.
 
-The real Windows OAuth-to-agent integration separately passed all ten phases. The final ingress HTTP regressions passed 8/8. The resolved dependency audit reported zero known vulnerabilities. Native desktop driver unit tests use fixtures; real desktop image/input remains explicitly unverified and disabled.
+The real Windows OAuth-to-agent integration separately passed all ten phases. The final ingress HTTP regressions passed 8/8. The resolved dependency audit reported zero known vulnerabilities. At that historical checkpoint, native driver tests used fixtures and real desktop image/input had not been verified; the later native result is recorded below.
+
+## 16. Approved live pilot checkpoint - 2026-12-15
+
+The user approved this pilot's public activation and permanent device enrollment. This section records observed deployment results; it does not turn incomplete gates into a general production or owner-connection acceptance.
+
+### Hub and public route
+
+Initial public protocol acceptance used d01170fb49ee1ab3390b3a89712cf0a704a22bda (public proxy/MFA/session work and Windows bootstrap privacy). The subsequent live core activation 196d460 includes approved owner setup, command pipe-drain handling and native socket coercion. Public health, /setup and OAuth S256 metadata were verified after that activation; native feature activation is recorded separately below.
+The existing Linux checkout is /srv/abit-dev-linux/mcp_server_Development_Dev02.
+The enabled jimran user units are abit-remote-mesh.service, abit-remote-gateway.service and abit-remote-tunnel.service; lingering is enabled.
+They run as UID722237112 without sudo/root. Gateway and Mesh listeners remain loopback; the dedicated public tunnel serves https://mcp.abit.ai.
+The exact public health identity/version, authenticated console HTTP and WebSocket control were verified.
+
+The Mesh datapath is .runtime/abit-remote-release, with directories0700/files0600.
+Gateway Playwright is installed at .runtime/abit-browser-runtime outside that datapath; an actual headless Chromium launch passed.
+Placing browser software/cache with executable755 entries under the recursively private Mesh datapath caused a real PRIVATE_PATH_REQUIRED restart failure.
+The cache was moved, owned private-state permissions were corrected, and Mesh preflight/start plus public health were verified afterward.
+Keep these paths separate; do not relax private-state checks to accommodate browser binaries.
+
+### Permanent enrolled devices
+
+| Device | Installation and identity | Observed verification |
+| --- | --- | --- |
+| DEV-02, Windows Server2019 x64 | Mesh Agent Automatic service at C:\\Program Files\\Mesh Agent\\MeshAgent.exe, LocalSystem, architecture4 | Official package/settings hashes checked; online through public control; command returned DEV-02, NT AUTHORITY\\SYSTEM, session0, Node v24.15.0 from Machine PATH; same device reconnected after only the idle agent service restart. |
+| abit-dev-linux, Linux x86_64 | .runtime/abit-linux-agent; enabled jimran user unit abit-linux-agent.service; UID722237112, CapEff0, NoNewPrivileges1, lingering enabled; architecture6 | Official agent manifest hash checked; remote command returned jimran@abitcons.com, UID722237112 and abit-dev-linux; after an idle agent-only restart, the same device reconnected. Public MCP later selected this Linux target and returned the same identity/hostname with Node24.22.2. |
+
+Both devices were observed online together. The Linux device has the jimran account's permissions; this pilot does not demonstrate Linux root administration.
+No host reboot was performed. Reboot persistence, controlled agent upgrades and full restore/rollback remain pending.
+
+On DEV-02, installed enrollment/database files admit only SYSTEM/Administrators, future state files inherit those private permissions, and the executable's existing read/execute rights were preserved for interactive helpers.
+The bootstrap's actual installed-service path/hash and ACL operation were exercised successfully. Its pre-change SDDL was saved privately, and a temporary inheritance probe passed and was removed.
+The existing ABITMCPDev02 connector and tunnel stayed Running; the existing Desktop Commander account was not changed.
+
+### Real public protocol acceptance
+
+The normal SDK1.32.2 auth() path performed public discovery and dynamic client registration using the exact owned temporary QA callback https://mcp.abit.ai/qa/callback.
+Real password+TOTP login, explicit consent, PKCE code exchange and a StreamableHTTP MCP session matched the pilot operator and permitted group/device.
+An unauthorized device read was denied. Real public run_shell returned the DEV-02 hostname, LocalSystem identity and Node24.15.0.
+File create/read/edit passed, with the original backup bytes and permission metadata verified; a stale SHA write was rejected and content remained unchanged.
+Cancellation reached an observed terminal cancelled state with code CANCELLED, rather than merely acknowledging a cancellation request.
+Public MCP managed-browser preparation and real DEV-02 headless Chromium actions passed. Observed references drove fill/click/wait/snapshot, confirmed the text "Verified ABiT on DEV-02", and get_browser_result returned a valid 24,259-byte JPEG. The browser session was closed.
+The first owned loopback-fixture launcher exposed a command-envelope child.close pipe-drain hang after its direct child exited. That original fixture/receipt was reconciled, then a bounded connector-owned HTTP fixture was used. Every browser action still traversed the real public MCP, gateway and installed agent.
+The follow-up command-envelope fix passed all 14 existing affected Windows checks and two targeted inherited-pipe cases. Device receipts completed in 2,301ms (exit0) and 2,488ms (exit7), retained the real exit status, and marked outputDrainTimedOut/output truncation. Descendants remained alive until explicit owned cleanup, and replay returned the original receipt. The first two-case assertions incorrectly included slow external shell observation time; only those assertions were corrected, then both cases passed. The broader suite was not rerun after that test-only correction.
+The same targeted pair also passed on Linux at source3066d4f, with 2,217ms/2,238ms device receipt durations and descendant cleanup verified. These are code/regression results; deployment uses the separately reviewed running service revision.
+
+The final combined targeted auth/Mesh/owner suites passed 139/139. Actual Mesh owner-flow acceptance separately verified exact browser-bound approval, private fixture password entry, one-use replay refusal, no automatic login, real MFA, fresh password+TOTP, OAuth PKCE, siteadmin=0 and the single approved Pilot group with rights 131087. The nonhuman fixture account was deleted. Earlier MFA/account verification included 39 auth/Mesh checks plus a cleaned MFA/OAuth fixture.
+These checks are additional evidence sets; their counts are not added to the historical totals because suites may overlap.
+The public MCP run verified explicit selection of both DEV-02 and abit-dev-linux. Final cleanup stopped the owned fixture, removed four owned fixture/proof/backup files and closed the browser. The QA OAuth grant was revoked; a subsequent request with its revoked access returned HTTP401. Protected acceptance receipts and the screenshot proof were retained.
+The QA client is an acceptance fixture. This did not create a connection in the owner's ChatGPT account and did not finish owner account onboarding.
+
+### Native desktop acceptance
+
+Native session selection and numeric socket compatibility passed 20/20 focused tests.
+Fresh inventory selected only ABITCONSULTING\jam.kamran, OS session 1, RDP-Tcp#104. The earlier disconnected-session retry was rejected, and no other user or console was selected automatically.
+
+The initial zero-frame failure had a concrete transport cause: stock Mesh sends protocol 2 as a number, while Playwright's routed socket serialized that number as two zero binary bytes. The isolated native driver's send wrapper restores native WebSocket number-to-string coercion while preserving strings, binary objects, receiver and exceptions. Exact private-origin routing and account/device/session checks remain in place.
+
+After the user reconnected and unlocked the same RDP session, the Windows diagnostic driver received an actual 1920 x 1080 desktop image. Later nested Windows-to-public-console attempts suffered intermittent authority/relay failures and sent no input. Final acceptance used the intended deployed topology on Linux: gateway Chromium with loopback Mesh at 127.0.0.1:3896 and a fresh real password+TOTP pilot login. No authentication, permission, frame or OS-session guard was relaxed.
+
+The production Linux driver visibly captured the unique owned Notepad title in session 1 at 1920 x 1080. A separately verified interactive helper had foregrounded only that Notepad process. The native bridge then typed one fixed benign marker and sent Control+S once. One stale frame was rejected before dispatch; uncertain input was not replayed. A later actual image visibly contained the exact marker.
+An independent Windows filesystem read verified the saved text byte for byte: 63 bytes, SHA256 af0d4cff3d67dec3686927cf8f8ff99b5f7e4ee129a0b923b38613097bbbfc71. The same PID, creation time, session 1 and ABITCONSULTING\jam.kamran ownership were checked independently.
+This proves native keyboard/save effects on the selected interactive session.
+A separate pointer test then used a new uniquely titled, owned Notepad in the same session and the production Linux bridge. An earlier stale-frame attempt was rejected before dispatch. After a new actual image observation, exactly one left click was sent at image coordinate (205,87), inside the second text line, at 05:35:33 UTC; the native client then closed successfully without keyboard input or replay.
+The contemporaneous pre-click image showed line 2, column 42. An independent read of the exact Notepad process/editor at 05:36:08 UTC returned EM_GETSEL 75/75, corresponding to line 2, column 21, which matches the clicked text position. The original preparation caret 0 was not treated as the before-click state. At the later read Notepad was no longer foreground/focused; no claim of continuing focus or attempt to restore it was made.
+The pointer fixture content remained unchanged. Its process closed gracefully, both temporary files and all helper tasks were removed by 05:38:13 UTC, and the human session plus existing services remained healthy. The protected pointer receipt records the observed response and cleanup.
+
+The native session and all owned diagnostic clients closed. The exact Notepad process closed gracefully; its text/focus files and all temporary helper tasks were removed. Mesh Agent, the existing Dev-02 MCP connector and its tunnel remained Running, and the human RDP session remained Active.
+No server reboot, user-session reconnect/lock/logoff or Desktop Commander account change was performed by the test.
+
+After that gate, ABIT_ENABLE_NATIVE_DESKTOP was enabled on the live 196d460 gateway with a gateway-only restart.
+At 05:26:53 UTC, a new standard public SDK OAuth/MCP run confirmed the native tool was exposed, both enrolled devices were online, and exact jam.kamran session 1 view-only open/snapshot/close passed. It returned a valid 1920 x 1080 JPEG of150,744 bytes. The test used the public endpoint through the running Linux gateway; no native input was sent in this public SDK run.
+The separate QA grant was revoked and its access token then returned HTTP401. This verifies public native capture/selection plus the separately proven production-driver keyboard effects; it is not an actual connection in the owner's ChatGPT account.
+After the public tests, the temporary QA callback was removed and the exact live redirect allowlist became empty. Only the gateway was restarted; native remained enabled, and public health, /setup and OAuth metadata returned HTTP200. The actual ChatGPT management callback remains to be observed and configured.
+
+### Private evidence and remaining owner steps
+
+Operational receipts remain private and ignored by git:
+
+- Windows: .runtime/abit-remote-release/dev02-pilot-acceptance.json, dev02-agent-acl-verification.json, dev02-native-file-proof.json and dev02-native-pointer-proof.json.
+- Linux agent: .runtime/abit-linux-agent/installation-record.json and acceptance-report.json.
+- Public SDK: .runtime/abit-remote-release/public-sdk-acceptance.json and public-sdk-browser-proof.jpg.
+- Linux native: .runtime/abit-remote-release/native-loopback-acceptance.json and native-loopback-current.jpg; native-pointer-retry-acceptance.json; public-native-sdk-acceptance.json and public-native-proof.jpg.
+
+Keep enrollment settings, private keys, authenticator material, session cookies and screenshots out of committed reports.
+Owner account/MFA handover, the exact callback observed in the owner's ChatGPT management page, actual connection creation/consent and real ChatGPT tool invocation are still required.
+Application-specific browser/native UAT, locked/UAC/multiuser edge cases, Linux desktop capability, reboot/upgrade/restore and the remaining operational gates in section 11 remain separate acceptance items.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession } from '../src/abit-native-desktop.mjs';
+import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession, installNativeSocketCoercion } from '../src/abit-native-desktop.mjs';
 
 const deviceId='node/console/device-a';
 const groupId='mesh/console/group-a';
@@ -260,4 +260,30 @@ test('a driver that binds a different OS session is closed before any frame is e
   })});
   await assert.rejects(open(),hasCode('DESKTOP_SESSION_SELECTION_REQUIRED'));
   assert.equal(closed,1);assert.equal(captured,0);
+});
+
+
+test('routed Mesh protocol numbers retain native text coercion while binary payloads and send semantics stay intact',()=>{
+  const calls=[],sentinel={sent:true},underlyingError=new Error('Underlying socket failed'),throwingPayload={fail:true};
+  class FixtureSocket {
+    send(value) { if(value===throwingPayload)throw underlyingError; calls.push({receiver:this,value}); return sentinel; }
+  }
+  installNativeSocketCoercion(FixtureSocket);
+  const socket=new FixtureSocket();
+  for(const value of [2,0,1.5,NaN]){
+    assert.equal(socket.send(value),sentinel);
+    assert.equal(calls.at(-1).receiver,socket);
+    assert.equal(calls.at(-1).value,String(value));
+    assert.equal(typeof calls.at(-1).value,'string');
+  }
+  const array=new Uint8Array([2,7,255]);
+  const payloads=['2',JSON.stringify({type:'options',tsid:1}),array,array.buffer,new DataView(array.buffer),Buffer.from([1,2]),new Blob([array]),false,null];
+  for(const value of payloads){
+    assert.equal(socket.send(value),sentinel);
+    assert.equal(calls.at(-1).receiver,socket);
+    assert.equal(calls.at(-1).value,value);
+  }
+  const before=calls.length;
+  assert.throws(()=>socket.send(throwingPayload),error=>error===underlyingError);
+  assert.equal(calls.length,before);
 });

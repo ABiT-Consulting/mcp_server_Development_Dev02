@@ -117,6 +117,17 @@ export function selectNativeSession(sessions,id,expected) {
   return Object.freeze({...session});
 }
 
+/** Preserve DOM WebSocket number-to-text coercion through Playwright routing.
+ * The pinned Mesh redirect sends its numeric protocol enum. Playwright 1.66
+ * would encode that number as zero-filled binary; binary data must stay intact.
+ */
+export function installNativeSocketCoercion(Socket = globalThis.WebSocket) {
+  const send = Socket.prototype.send;
+  Socket.prototype.send = function(value) {
+    return send.call(this, typeof value === 'number' ? String(value) : value);
+  };
+}
+
 /** Browser implementation is replaceable only by trusted in-process tests. */
 export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, deviceId, osSessionId, listOnly = false, timeoutMs = 20000 }) {
   const baseUrl = transport(meshBaseUrl);
@@ -173,6 +184,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
     await page.waitForFunction(id => window.currentNode?._id === id && window.userinfo?._id && typeof window.CreateAgentRemoteDesktop === 'function', deviceId, {timeout:timeoutMs});
     const actualUser = await page.evaluate(() => window.userinfo?._id);
     if (actualUser !== ctx.userId) throw fail('IDENTITY_MISMATCH','The native console belongs to a different account.');
+    await page.evaluate(installNativeSocketCoercion);
     await page.evaluate(() => {
       window.attemptWebRTC = false;
       Object.assign(window.desktopsettings,{autolock:false,autoclipboard:false,rdpautoclipboard:false,remotekeymap:false});

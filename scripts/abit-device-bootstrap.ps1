@@ -28,6 +28,72 @@ function Get-VerifiedFile([string]$Value,[string]$ExpectedHash) {
   if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA384).Hash -ne $ExpectedHash) { throw 'The package hash does not match the approved record.' }
   return $item.FullName
 }
+function Protect-MeshServiceState($Service,[string]$ExpectedHash,[string]$BackupDirectory) {
+  if ($Service.StartName -ne 'LocalSystem') { throw 'Review a non-System agent service before changing its state permissions.' }
+  $command=$Service.PathName.Trim()
+  if ($command -match '^"([^"\r\n]+\.exe)"(?:\s.*)?$') { $binaryPath=$matches[1] }
+  elseif ($command -match '^([^"\r\n]+?\.exe)(?:\s.*)?$') { $binaryPath=$matches[1] }
+  else { throw 'The installed service executable path could not be verified.' }
+  $binaryPath=Get-VerifiedFile $binaryPath $ExpectedHash
+  $directory=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($binaryPath))
+  $programDirectories=@($env:ProgramFiles,[Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
+  if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $directory.Parent.FullName -notin $programDirectories) {
+    throw 'The new service must own a dedicated regular directory directly below Program Files.'
+  }
+  if ($directory.Parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse points are not accepted in the service installation path.' }
+  $stem=[IO.Path]::GetFileNameWithoutExtension($binaryPath)
+  $files=@(Get-ChildItem -LiteralPath $directory.FullName -Force)
+  foreach ($file in $files) {
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $file.Name.StartsWith($stem+'.',[StringComparison]::OrdinalIgnoreCase)) {
+      throw 'The service directory contains an unexpected item; review it before changing permissions.'
+    }
+  }
+  if (-not ($files.FullName -contains $binaryPath) -or -not ($files.Name -contains ($stem+'.msh'))) { throw 'The installed executable and enrollment settings were not both found.' }
+  $backupPath=Join-Path $BackupDirectory ('agent-acl-before-'+[Guid]::NewGuid().ToString('N')+'.json')
+  $before=@($directory)+$files | ForEach-Object {
+    $entryAcl=Get-Acl -LiteralPath $_.FullName
+    [pscustomobject]@{ Path=$_.FullName; Sddl=$entryAcl.Sddl; Owner=$entryAcl.Owner; InheritanceProtected=$entryAcl.AreAccessRulesProtected }
+  }
+  $before | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $backupPath -Encoding UTF8
+  # Preserve executable access for interactive helpers. Change access rules only;
+  # ownership and existing audit rules are preserved.
+  $binaryAcl=Get-Acl -LiteralPath $binaryPath
+  $binaryAcl.SetAccessRuleProtection($true,$true)
+  Set-Acl -LiteralPath $binaryPath -AclObject $binaryAcl
+  $directoryAcl=Get-Acl -LiteralPath $directory.FullName
+  $traverseSids=@('S-1-5-32-545','S-1-15-2-1','S-1-15-2-2')
+  $preserveTraverse=@($directoryAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+    $_.IdentityReference.Value -in $traverseSids -and $_.AccessControlType -eq 'Allow' -and -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAndExecute) -eq [Security.AccessControl.FileSystemRights]::ReadAndExecute
+  } | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+  $directoryAcl.SetAccessRuleProtection($true,$false)
+  foreach ($rule in @($directoryAcl.Access)) { $directoryAcl.RemoveAccessRuleSpecific($rule) }
+  foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+    $securityId=New-Object Security.Principal.SecurityIdentifier($sid)
+    $directoryAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($securityId,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))
+  }
+  foreach ($sid in $preserveTraverse) {
+    $securityId=New-Object Security.Principal.SecurityIdentifier($sid)
+    $directoryAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($securityId,'ReadAndExecute','None','None','Allow')))
+  }
+  Set-Acl -LiteralPath $directory.FullName -AclObject $directoryAcl
+  foreach ($file in $files | Where-Object { $_.FullName -ne $binaryPath }) {
+    $stateAcl=Get-Acl -LiteralPath $file.FullName
+    $stateAcl.SetAccessRuleProtection($true,$false)
+    foreach ($rule in @($stateAcl.Access)) { $stateAcl.RemoveAccessRuleSpecific($rule) }
+    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+      $securityId=New-Object Security.Principal.SecurityIdentifier($sid)
+      $stateAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($securityId,'FullControl','Allow')))
+    }
+    Set-Acl -LiteralPath $file.FullName -AclObject $stateAcl
+    $verifiedAcl=Get-Acl -LiteralPath $file.FullName
+    $unexpected=@($verifiedAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544') })
+    if (-not $verifiedAcl.AreAccessRulesProtected -or $unexpected.Count -gt 0) { throw 'Private agent state permissions were not confirmed. Review the saved ACL backup before any further enrollment.' }
+  }
+  $verifiedDirectoryAcl=Get-Acl -LiteralPath $directory.FullName
+  $unexpectedInheritance=@($verifiedDirectoryAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.InheritanceFlags -ne 'None' -and $_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544') })
+  if (-not $verifiedDirectoryAcl.AreAccessRulesProtected -or $unexpectedInheritance.Count -gt 0) { throw 'Private inheritance for future agent state was not confirmed.' }
+  [pscustomobject]@{ StatePrivacy='Verified'; Directory=$directory.FullName; ProtectedStateFiles=($files.Count-1); AclBackup=$backupPath; ExecutableAccess='Preserved' }
+}
 $agent=Get-VerifiedFile $AgentPath $ExpectedSHA384
 $settingsFile=Get-VerifiedFile $SettingsPath $ExpectedSettingsSHA384
 if ([IO.Path]::GetExtension($agent) -ne '.exe') { throw 'Choose the correct Windows native agent executable.' }
@@ -92,4 +158,6 @@ $process=Start-Process -FilePath $stagedAgent -WorkingDirectory $stage -Argument
 if ($process.ExitCode -ne 0) { throw 'The native installer failed. Inspect the private installation logs; do not retry an uncertain installation automatically.' }
 $installed=@(Find-MeshService)
 if ($installed.Count -ne 1 -or $installed[0].State -ne 'Running') { throw 'The installer returned, but a single running service was not confirmed. Inspect the service before retrying.' }
-[pscustomobject]@{ Status='Installed'; Host=$env:COMPUTERNAME; ServiceRunning=$true; Identity=$installed[0].StartName; OnlineVerification='Pending in the authorized dashboard'; NodeServicePathVerification='Pending'; PrivateLogs=$stage }
+$statePrivacy=Protect-MeshServiceState $installed[0] $ExpectedSHA384 $stage
+if ((Get-Service -Name $installed[0].Name).Status -ne 'Running') { throw 'Agent state was protected but the service is no longer running; inspect its private logs.' }
+[pscustomobject]@{ StatePrivacy=$statePrivacy.StatePrivacy; AclBackup=$statePrivacy.AclBackup; Status='Installed'; Host=$env:COMPUTERNAME; ServiceRunning=$true; Identity=$installed[0].StartName; OnlineVerification='Pending in the authorized dashboard'; NodeServicePathVerification='Pending'; PrivateLogs=$stage }

@@ -367,3 +367,173 @@ test('expired consent and login forms cannot be used later', async t => {
   f.advance(2);
   assert.equal((await f.call('/consent', { method: 'POST', jar, form: { csrf: p.csrf, request: p.request, decision: 'allow' } })).status, 403);
 });
+
+const SETUP_KEY = 'JBSWY3DPEHPK3PXP';
+async function enrollmentFixture(t, overrides = {}) {
+  const enrolled = new Set(['alice']), operations = [];
+  const f = await fixture(t, {
+    loginMesh: async ({ username, password, token }) => {
+      if (password !== PASSWORD) throw Object.assign(new Error('Invalid password'), { code: 'AUTH_FAILED' });
+      if (enrolled.has(username) && username !== 'alice' && token !== '123456') throw Object.assign(new Error('Verification required'), { code: token ? 'MFA_INVALID' : 'MFA_REQUIRED' });
+      return {
+        cookie: 'synthetic-mesh-cookie-' + username,
+        identity: { _id: 'user//' + username, name: username },
+        ...(!enrolled.has(username) ? { enrollmentRequired: true } : {})
+      };
+    },
+    enrollmentMesh: async ({ operation, userId, cookie, secret, token }) => {
+      operations.push({ operation, userId });
+      assert.equal(cookie, 'synthetic-mesh-cookie-' + userId.split('/').at(-1));
+      if (operation === 'begin') return { secret: SETUP_KEY };
+      assert.equal(secret, SETUP_KEY);
+      if (token === '123456') enrolled.add(userId.split('/').at(-1));
+      return { success: token === '123456' };
+    },
+    ...overrides
+  });
+  f.enrolled = enrolled; f.operations = operations;
+  f.beginSetup = async (jar, username = 'new-user', returnTo = '/') => {
+    const form = await f.call('/login?returnTo=' + encodeURIComponent(returnTo), { jar });
+    const result = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(form.text, 'csrf'), username, password: PASSWORD } });
+    assert.equal(result.status, 303, result.text); assert.equal(result.location, '/mfa/setup');
+    return result;
+  };
+  return f;
+}
+async function setupForm(f, jar) {
+  const response = await f.call('/mfa/setup', { jar });
+  assert.equal(response.status, 200, response.text);
+  return { response, csrf: hidden(response.text, 'csrf') };
+}
+
+test('pending MFA uses a separate encrypted limited session with no dashboard or OAuth authority', async t => {
+  const f = await enrollmentFixture(t), jar = new Map();
+  await f.beginSetup(jar);
+  assert.equal(jar.has('abit_remote_session'), false);
+  assert.equal(jar.has('abit_remote_enrollment'), true);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  assert.equal((await f.call('/who', { headers: bearer(jar.get('abit_remote_enrollment')) })).status, 401);
+  assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {} })).status, 403);
+  const { response } = await setupForm(f, jar);
+  assert.match(response.text, /JBSW Y3DP EHPK 3PXP/);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.doesNotMatch(response.text, /synthetic-mesh-cookie/);
+  const other = await f.call('/mfa/setup', { jar: new Map() });
+  assert.equal(other.status, 303); assert.doesNotMatch(other.text, /JBSW/);
+  const client = await register(f);
+  const authorization = await f.call('/authorize?' + new URLSearchParams({
+    client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code',
+    code_challenge: digest(randomBytes(32)), code_challenge_method: 'S256', resource: f.resource
+  }), { jar });
+  assert.equal(authorization.status, 303); assert.ok(authorization.location.startsWith('/login?'));
+  for (const file of readdirSync(f.folder).filter(name => name !== 'auth.key')) {
+    const bytes = readFileSync(join(f.folder, file)).toString('utf8');
+    for (const value of [PASSWORD, SETUP_KEY, 'synthetic-mesh-cookie-new-user', jar.get('abit_remote_enrollment')]) assert.ok(!bytes.includes(value), 'Enrollment credential persisted without encryption/hash');
+  }
+});
+
+test('MFA setup validates same-origin CSRF and requires a fresh password plus OTP login after success', async t => {
+  const f = await enrollmentFixture(t), jar = new Map();
+  await f.beginSetup(jar, 'new-user', '/devices');
+  const { csrf } = await setupForm(f, jar);
+  const fields = { csrf, token: '123456' };
+  assert.equal((await f.call('/mfa/setup', { method: 'POST', jar, form: fields, headers: { Origin: 'https://evil.invalid' } })).status, 403);
+  assert.equal((await f.call('/mfa/setup', { method: 'POST', jar, form: { ...fields, csrf: 'wrong' } })).status, 403);
+  assert.equal((await f.call('/mfa/setup', { method: 'POST', jar, form: { csrf, token: 'x' } })).status, 400);
+  assert.equal(f.operations.filter(x => x.operation === 'verify').length, 0);
+  const done = await f.call('/mfa/setup', { method: 'POST', jar, form: fields });
+  assert.equal(done.status, 303); assert.equal(done.location, '/login?returnTo=%2Fdevices&setup=complete');
+  assert.equal(jar.has('abit_remote_enrollment'), false); assert.equal(jar.has('abit_remote_session'), false);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  const fresh = await f.call(done.location, { jar });
+  assert.match(fresh.text, /password and current verification code/);
+  const passwordOnly = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(fresh.text, 'csrf'), username: 'new-user', password: PASSWORD } });
+  assert.equal(passwordOnly.status, 401);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  const signedIn = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(passwordOnly.text, 'csrf'), username: 'new-user', password: PASSWORD, token: '123456' } });
+  assert.equal(signedIn.status, 303); assert.equal(signedIn.location, '/devices');
+  assert.equal((await f.call('/session', { jar })).data.userId, 'user//new-user');
+});
+
+test('MFA setup limits incorrect codes and never retries an uncertain mutation', async t => {
+  const f = await enrollmentFixture(t), jar = new Map();
+  await f.beginSetup(jar);
+  const { csrf } = await setupForm(f, jar);
+  for (let i = 1; i <= 5; i++) {
+    const result = await f.call('/mfa/setup', { method: 'POST', jar, form: { csrf, token: '000000' } });
+    assert.equal(result.status, i === 5 ? 429 : 401);
+  }
+  assert.equal(jar.has('abit_remote_enrollment'), false);
+  assert.equal(f.operations.filter(x => x.operation === 'verify').length, 5);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+
+  let dispatches = 0;
+  const g = await enrollmentFixture(t, { enrollmentMesh: async ({ operation }) => {
+    if (operation === 'begin') return { secret: SETUP_KEY };
+    dispatches++; throw Object.assign(new Error('Connection interrupted'), { code: 'OUTCOME_UNKNOWN' });
+  } });
+  const other = new Map(); await g.beginSetup(other);
+  const challenge = await setupForm(g, other);
+  const outcome = await g.call('/mfa/setup', { method: 'POST', jar: other, form: { csrf: challenge.csrf, token: '123456' } });
+  assert.equal(outcome.status, 502);
+  assert.equal(other.has('abit_remote_enrollment'), false); assert.equal(dispatches, 1);
+  assert.equal((await g.call('/session', { jar: other })).status, 401);
+});
+
+test('MFA setup expiry, cancellation and restart invalidate pending cookies without granting access', async t => {
+  const f = await enrollmentFixture(t, { requestTtlSeconds: 2 }), jar = new Map();
+  await f.beginSetup(jar); const first = await setupForm(f, jar);
+  f.advance(3);
+  assert.equal((await f.call('/mfa/setup', { method: 'POST', jar, form: { csrf: first.csrf, token: '123456' } })).status, 403);
+  await f.beginSetup(jar); const second = await setupForm(f, jar);
+  assert.equal((await f.call('/mfa/cancel', { method: 'POST', jar, form: { csrf: second.csrf } })).status, 303);
+  assert.equal(jar.has('abit_remote_enrollment'), false);
+  await f.beginSetup(jar); await setupForm(f, jar);
+  f.restart();
+  assert.equal((await f.call('/mfa/setup', { jar })).location, '/login');
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  assert.equal(f.operations.filter(x => x.operation === 'verify').length, 0);
+});
+
+test('changing accounts to a pending MFA user clears the old dashboard identity and preserves OAuth handoff', async t => {
+  const f = await enrollmentFixture(t), jar = new Map(), client = await register(f);
+  await login(f, jar, 'alice');
+  const p = await pending(f, jar, client);
+  await f.beginSetup(jar, 'new-user', p.path);
+  assert.equal((await f.call('/session', { jar })).status, 401);
+  const refused = await f.call('/consent', { method: 'POST', jar, form: { request: p.request, csrf: p.csrf, decision: 'allow' } });
+  assert.equal(refused.status, 403);
+  const { csrf } = await setupForm(f, jar);
+  const done = await f.call('/mfa/setup', { method: 'POST', jar, form: { csrf, token: '123456' } });
+  const fresh = await f.call(done.location, { jar });
+  const signedIn = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(fresh.text, 'csrf'), username: 'new-user', password: PASSWORD, token: '123456' } });
+  assert.equal(signedIn.location, p.path);
+  const consent = await f.call(p.path, { jar });
+  assert.equal(consent.status, 200); assert.match(consent.text, /new-user/);
+  const next = { ...p, csrf: hidden(consent.text, 'csrf') };
+  const { code } = await approve(f, jar, next);
+  const token = await exchange(f, next, code);
+  assert.equal(token.status, 200, token.text);
+  assert.equal((await f.call('/who', { headers: bearer(token.data.access_token) })).data.userId, 'user//new-user');
+});
+
+test('concurrent MFA verification is serialized per account and cannot replace an in-flight enrollment', async t => {
+  let started, release, dispatches = 0;
+  const entered = new Promise(resolve => { started = resolve; });
+  const f = await enrollmentFixture(t, { enrollmentMesh: async ({ operation }) => {
+    if (operation === 'begin') return { secret: SETUP_KEY };
+    dispatches++; started(); return await new Promise(resolve => { release = resolve; });
+  } });
+  const jar = new Map(); await f.beginSetup(jar);
+  const { csrf } = await setupForm(f, jar);
+  const first = f.call('/mfa/setup', { method: 'POST', jar, form: { csrf, token: '123456' } });
+  await entered;
+  assert.equal((await f.call('/mfa/setup', { method: 'POST', jar, form: { csrf, token: '123456' } })).status, 409);
+  assert.equal((await f.call('/mfa/cancel', { method: 'POST', jar, form: { csrf } })).status, 409);
+  const loginForm = await f.call('/login', { jar });
+  const switchAccount = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(loginForm.text, 'csrf'), username: 'another-new-user', password: PASSWORD } });
+  assert.equal(switchAccount.status, 409);
+  release({ success: true }); assert.equal((await first).status, 303);
+  assert.equal(dispatches, 1); assert.equal((await f.call('/session', { jar })).status, 401);
+});

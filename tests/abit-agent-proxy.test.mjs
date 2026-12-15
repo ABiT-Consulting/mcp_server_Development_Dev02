@@ -25,13 +25,16 @@ test('native agent relay never forwards dashboard or OAuth credentials',async()=
   const app=express();app.use(proxy.middleware);app.use((_req,res)=>res.status(404).end());listener.on('request',app);
   listener.on('upgrade',async(req,socket,head)=>{if(!await proxy.upgrade(req,socket,head))socket.destroy();});
   try{
-    const supplied={Cookie:'dashboard=secret',Authorization:'Bearer sensitive','X-MeshAuth':'secret','X-Forwarded-For':'spoofed','X-Forwarded-Host':'evil.example','Forwarded':'for=evil'};
+    const clientIdentity={"cf-connecting-ip":"198.51.100.30","cf-connecting-ipv6":"2001:db8::30","cf-pseudo-ipv4":"198.51.100.30","cf-visitor":"198.51.100.30","true-client-ip":"198.51.100.30","x-real-ip":"198.51.100.30","x-client-ip":"198.51.100.30","x-cluster-client-ip":"198.51.100.30","fastly-client-ip":"198.51.100.30","x-envoy-external-address":"198.51.100.30","x-forwarded-client-cert":"untrusted"};
+    const supplied={...clientIdentity,Cookie:'dashboard=secret',Authorization:'Bearer sensitive','X-MeshAuth':'secret','X-Forwarded-For':'spoofed','X-Forwarded-Host':'evil.example','Forwarded':'for=evil'};
     const response=await fetch(origin+'/console/meshagents?id=4',{headers:supplied});assert.equal(response.status,200);assert.equal(await response.text(),'binary fixture');assert.equal(response.headers.get('set-cookie'),null);
     for(const key of ['cookie','authorization','x-meshauth','x-forwarded-for','x-forwarded-host','forwarded','x-forwarded-proto'])assert.equal(observedHttp[key],undefined);
+    for(const key of Object.keys(clientIdentity))assert.equal(observedHttp[key],undefined,key);
     const socket=new WebSocket(origin.replace('http','ws')+'/console/agent.ashx',{headers:supplied});
     await new Promise((resolve,reject)=>{socket.once('open',resolve);socket.once('error',reject);});
     const answer=new Promise(resolve=>socket.once('message',data=>resolve(String(data))));socket.send('native handshake fixture');assert.equal(await answer,'native handshake fixture');
     for(const key of ['cookie','authorization','x-meshauth','x-forwarded-for','x-forwarded-host','forwarded'])assert.equal(observedWs[key],undefined);
+    for(const key of Object.keys(clientIdentity))assert.equal(observedWs[key],undefined,key);
     socket.terminate();
     assert.equal((await fetch(origin+'/console/control.ashx')).status,404);
     assert.equal((await fetch(origin+'/console/meshagents',{method:'POST'})).status,404);

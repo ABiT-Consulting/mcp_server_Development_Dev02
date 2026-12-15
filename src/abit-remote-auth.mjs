@@ -1,4 +1,5 @@
 import express from 'express';
+import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -49,7 +50,7 @@ function privateKey(path, dbPath) {
  * Production redirects are an exact HTTPS allowlist, empty/denied by default.
  */
 export function createRemoteAuth({
-  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa,
+  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh,
   allowedRedirectUris = [], now = () => Date.now(),
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -316,17 +317,19 @@ export function createRemoteAuth({
       throw error;
     }
   }
+  const enrollment = createMfaEnrollment({ db, time, ttl: ttl.request, encrypt, decrypt, mac, origin, secure, page, setCookie, getCookie: cookie, sameOrigin, withinRate, meshBaseUrl, tlsCa, adapter: enrollmentMesh });
   function install(app) {
     if (installed || closed) throw new Error('Auth can be installed once on an open instance');
     installed = true;
     const forms = express.Router();
-    forms.use(['/login', '/consent', '/logout'], (req, res, next) => {
+    forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel'], (req, res, next) => {
       res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
+    enrollment.install(forms);
     forms.get('/login', (req, res) => {
       if (!withinRate(req, 'form', 80)) return safeError(res, 429, 'Please wait before trying again.');
-      try { showLogin(req, res, normalizeReturn(req.query.returnTo)); }
+      try { showLogin(req, res, normalizeReturn(req.query.returnTo), req.query.setup === 'complete' ? 'Authenticator configured. Sign in with your password and current verification code.' : ''); }
       catch (error) { if (error instanceof InvalidRequestError) safeError(res, 400, error.message); else throw error; }
     });
     forms.post('/login', async (req, res) => {
@@ -350,6 +353,17 @@ export function createRemoteAuth({
         delete req.body.password; delete req.body.token;
       }
       if (!result || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 || typeof result.identity?._id !== 'string' || !result.identity._id.startsWith('user/') || result.identity._id.length > 512) return showLogin(req, res, form.return_to, 'The device service did not confirm a valid account.', 502);
+      if (result.enrollmentRequired === true) {
+        transaction(() => {
+          if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
+          const next = new URL(form.return_to, issuer);
+          const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
+          if (pending && form.previous_sid) db.prepare('UPDATE auth_requests SET sid=NULL WHERE request_hash=? AND sid=? AND used=0').run(sha(pending), form.previous_sid);
+        });
+        setCookie(res, sessionCookie, '', 0);
+        return enrollment.begin(req, res, result, form.return_to);
+      }
+      enrollment.clear(req, res);
       const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
       const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
       transaction(() => {
@@ -425,6 +439,6 @@ export function createRemoteAuth({
   cleanup();
   return {
     install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
-    close() { if (!closed) { closed = true; db.close(); key.fill(0); } }
+    close() { if (!closed) { closed = true; enrollment.close(); db.close(); key.fill(0); } }
   };
 }

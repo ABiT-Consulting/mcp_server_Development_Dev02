@@ -90,6 +90,8 @@ async function fakeMesh(t, options = {}) {
       send(ws, { action: 'userinfo', userinfo: { _id: 'user//' + user, name: 'Verified ' + user } });
       ws.on('message', raw => {
         const message = JSON.parse(raw.toString());
+        if (message.action.startsWith('otpauth-') && options.onSecurity) { options.onSecurity({ws,message,send,counts,user}); return; }
+        if (message.action === 'nodes' && options.onNodes) { options.onNodes({ws,message,send,counts,user}); return; }
         if (message.action === 'nodes') {
           send(ws, { action: 'nodes', responseid: randomUUID(), nodes: { 'mesh//other': [{ _id: nodeId('other') }] } });
           send(ws, { action: 'nodes', responseid: message.responseid, nodes: {
@@ -242,4 +244,68 @@ test('file read limits and permission denials do not become successful empty res
 test('a disconnected upload is unknown outcome and is never resent', async t => {
   const mesh = await fakeMesh(t, { disconnectUpload: true });
   await assert.rejects(mesh.client().writeFile({ deviceId: nodeId('alice'), path: { directory: '/tmp', name: 'partial' }, data: 'abc' }), error => error.code === 'OUTCOME_UNKNOWN');
+});
+
+test('password-verified userinfo cannot complete login while normal reads require MFA setup', async t => {
+  let enrolled = false, reads = 0, begins = 0, verifies = 0;
+  const secret = 'JBSWY3DPEHPK3PXP';
+  const mesh = await fakeMesh(t, {
+    onNodes({ ws, message, send }) {
+      reads++;
+      send(ws, enrolled ? { action: 'nodes', responseid: message.responseid, nodes: {} } :
+        { action: 'nodes', responseid: message.responseid, result: 'Two-factor authentication required' });
+    },
+    onSecurity({ ws, message, send }) {
+      if (message.action === 'otpauth-request') { begins++; send(ws, { action: message.action, secret, url: 'otpauth://unused' }); }
+      if (message.action === 'otpauth-setup') {
+        verifies++; enrolled = message.secret === secret && message.token === '123456';
+        send(ws, { action: message.action, success: enrolled });
+      }
+    }
+  });
+  const login = await loginMesh({ baseUrl: mesh.baseUrl, username: 'alice', password: 'correct-password' });
+  assert.equal(login.enrollmentRequired, true);
+  assert.equal(login.identity._id, 'user//alice');
+  assert.equal(reads, 1);
+  const client = mesh.client();
+  assert.deepEqual(await client.beginTotpEnrollment(), { secret });
+  assert.equal(await client.finishTotpEnrollment({ secret, token: '000000' }), false);
+  assert.equal(await client.finishTotpEnrollment({ secret, token: '123456' }), true);
+  assert.deepEqual(await client.listDevices(), []);
+  assert.equal(begins, 1); assert.equal(verifies, 2);
+  assert.equal((await loginMesh({ baseUrl: mesh.baseUrl, username: 'alice', password: 'correct-password' })).enrollmentRequired, undefined);
+});
+
+test('ordinary read denial after userinfo is never treated as MFA enrollment or a successful login', async t => {
+  const mesh = await fakeMesh(t, { onNodes({ ws, message, send }) {
+    send(ws, { action: 'nodes', responseid: message.responseid, result: 'Access denied' });
+  } });
+  await assert.rejects(loginMesh({ baseUrl: mesh.baseUrl, username: 'alice', password: 'correct-password' }), error => error.code === 'ACCESS_DENIED');
+});
+
+test('uncorrelated enrollment replies are validated and concurrent setup requests fail closed', async t => {
+  let requests = 0, release;
+  const mesh = await fakeMesh(t, { onSecurity({ ws, message, send }) {
+    requests++;
+    release = value => send(ws, { action: message.action, ...value });
+  } });
+  const client = mesh.client();
+  const first = client.beginTotpEnrollment();
+  while (!release) await pause(1);
+  await assert.rejects(client.beginTotpEnrollment(), error => error.code === 'ACCOUNT_SECURITY_BUSY');
+  release({ err: 4, secret: 'JBSWY3DPEHPK3PXP' });
+  await assert.rejects(first, error => error.code === 'MFA_ENROLLMENT_UNAVAILABLE');
+  assert.equal(requests, 1);
+  await assert.rejects(client.finishTotpEnrollment({ secret: 'invalid', token: '123456' }), error => error.code === 'INVALID_ARGUMENT');
+  assert.equal(requests, 1);
+});
+
+test('MFA setup disconnect after dispatch is an unknown outcome and is never replayed', async t => {
+  let attempts = 0;
+  const mesh = await fakeMesh(t, { onSecurity({ ws, message }) {
+    if (message.action === 'otpauth-setup') { attempts++; ws.close(); }
+  } });
+  const client = mesh.client();
+  await assert.rejects(client.finishTotpEnrollment({ secret: 'JBSWY3DPEHPK3PXP', token: '123456' }), error => error.code === 'OUTCOME_UNKNOWN');
+  assert.equal(attempts, 1); assert.equal(mesh.counts.controls, 1);
 });

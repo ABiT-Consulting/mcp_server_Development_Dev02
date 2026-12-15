@@ -57,6 +57,7 @@ function filePath(value, allowRoot = false) {
   return value;
 }
 function remoteError(result) {
+  if (String(result) === 'Two-factor authentication required') return fail('MFA_SETUP_REQUIRED', 'Complete authenticator setup before device access.');
   if (/access denied|permission|not allowed/i.test(String(result))) return fail('ACCESS_DENIED', 'MeshCentral denied this operation for the authenticated user.');
   if (/not connected|offline|unable to route/i.test(String(result))) return fail('DEVICE_UNAVAILABLE', 'MeshCentral could not route the operation to the device.');
   return fail('REMOTE_REJECTED', 'MeshCentral rejected the operation.');
@@ -170,7 +171,8 @@ export class MeshClient {
       this.#connectResolve = this.#connectReject = null;
       return;
     }
-    const key = message.action === 'authcookie' ? '@authcookie' : (message.responseid ?? message.tag);
+    const securityKey = '@security:' + message.action;
+    const key = message.action === 'authcookie' ? '@authcookie' : (this.#pending.has(securityKey) ? securityKey : (message.responseid ?? message.tag));
     const entry = this.#pending.get(key);
     if (!entry) return;
     if (entry.kind === 'command') {
@@ -209,7 +211,8 @@ export class MeshClient {
     await this.connect();
     if (this.#state !== 'connected' || this.#ws?.readyState !== WebSocket.OPEN) throw fail('DISCONNECTED', 'The MeshCentral connection is unavailable.');
     const id = randomUUID();
-    const key = kind === 'authcookie' ? '@authcookie' : id;
+    const key = kind === 'authcookie' ? '@authcookie' : kind === 'account-security' ? '@security:' + payload.action : id;
+    if (this.#pending.has(key)) throw fail('ACCOUNT_SECURITY_BUSY', 'An account security operation is already pending.');
     return new Promise((resolve, reject) => {
       const entry = { resolve, reject, kind, action: payload.action, mutation, sent: false };
       entry.timer = setTimeout(() => {
@@ -227,6 +230,18 @@ export class MeshClient {
         this.#settle(key, mutation ? unknown() : fail('DISCONNECTED', 'MeshCentral could not receive the request.'));
       }
     });
+  }
+
+  async beginTotpEnrollment() {
+    const result = await this.#request({ action: 'otpauth-request' }, { kind: 'account-security' });
+    if (result.err != null || typeof result.secret !== 'string' || !/^[A-Z2-7]{16,128}$/.test(result.secret)) throw fail('MFA_ENROLLMENT_UNAVAILABLE', 'MeshCentral did not issue a valid authenticator setup challenge.');
+    return { secret: result.secret };
+  }
+  async finishTotpEnrollment({ secret, token }) {
+    if (typeof secret !== 'string' || !/^[A-Z2-7]{16,128}$/.test(secret) || typeof token !== 'string' || !/^[0-9]{6}$/.test(token)) throw fail('INVALID_ARGUMENT', 'Use a valid authenticator setup key and six-digit token.');
+    const result = await this.#request({ action: 'otpauth-setup', secret, token }, { kind: 'account-security', mutation: true });
+    if (typeof result.success !== 'boolean') throw fail('MFA_ENROLLMENT_UNAVAILABLE', 'MeshCentral did not confirm authenticator setup.');
+    return result.success;
   }
 
   async listDevices() {
@@ -535,6 +550,11 @@ export async function loginMesh({ baseUrl, username, password, token, tlsCa, tim
   const client = new MeshClient({ baseUrl: base.href, cookie, tlsCa, timeoutMs: Math.max(1, deadline - Date.now()) });
   try {
     const identity = await client.connect();
+    try { await client.listDevices(); }
+    catch (error) {
+      if (error.code === 'MFA_SETUP_REQUIRED') return { cookie, identity, enrollmentRequired: true };
+      throw error;
+    }
     return { cookie, identity };
   } catch (error) {
     if (error.code === 'MFA_REQUIRED') throw fail(token ? 'MFA_INVALID' : 'MFA_REQUIRED', 'MeshCentral requires a valid second factor.');

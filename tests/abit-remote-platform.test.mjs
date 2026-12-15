@@ -93,13 +93,16 @@ test('console proxy injects only the signed-in user cookie for HTTP and WebSocke
   server.on('upgrade',async(req,socket,head)=>{if(!await proxy.upgrade(req,socket,head))socket.destroy();});
   await new Promise(resolve=>server.listen(proxyPort,'127.0.0.1',resolve));
   try{
-    const response=await fetch(publicUrl+'/console/test',{headers:{'x-test-account':'alice',Cookie:'browser-credential=wrong',Authorization:'Bearer wrong'}});
+    const clientIdentity={"cf-connecting-ip":"198.51.100.30","cf-connecting-ipv6":"2001:db8::30","cf-pseudo-ipv4":"198.51.100.30","cf-visitor":"198.51.100.30","true-client-ip":"198.51.100.30","x-real-ip":"198.51.100.30","x-client-ip":"198.51.100.30","x-cluster-client-ip":"198.51.100.30","fastly-client-ip":"198.51.100.30","x-envoy-external-address":"198.51.100.30","x-forwarded-client-cert":"untrusted"};
+    const response=await fetch(publicUrl+'/console/test',{headers:{...clientIdentity,'x-test-account':'alice',Cookie:'browser-credential=wrong',Authorization:'Bearer wrong'}});
     assert.equal(response.status,200);assert.equal(response.headers.get('set-cookie'),null);
     assert.equal(seenHttp.cookie,'alice-native-session');assert.equal(seenHttp.authorization,undefined);assert.equal(seenHttp['x-meshauth'],undefined);
-    const socket=new WebSocket(publicUrl.replace('http','ws')+'/console/control.ashx',{headers:{'x-test-account':'alice',Origin:publicUrl,Cookie:'wrong'}});
+    for(const key of Object.keys(clientIdentity))assert.equal(seenHttp[key],undefined,key);
+    const socket=new WebSocket(publicUrl.replace('http','ws')+'/console/control.ashx',{headers:{...clientIdentity,'x-test-account':'alice',Origin:publicUrl,Cookie:'wrong'}});
     await new Promise((resolve,reject)=>{socket.once('open',resolve);socket.once('error',reject);});
     const echoed=new Promise(resolve=>socket.once('message',data=>resolve(String(data))));
     socket.send('hello');assert.equal(await echoed,'hello');assert.equal(seenWs.cookie,'alice-native-session');
+    for(const key of Object.keys(clientIdentity))assert.equal(seenWs[key],undefined,key);
     socket.terminate();
     const refused=new WebSocket(publicUrl.replace('http','ws')+'/console/control.ashx',{headers:{'x-test-account':'alice',Origin:'https://evil.example'}});
     const status=await new Promise((resolve,reject)=>{refused.once('unexpected-response',(_req,res)=>{resolve(res.statusCode);res.resume();refused.terminate();});refused.on('error',()=>{});refused.once('open',()=>reject(new Error('Unexpected cross-origin connection')));});

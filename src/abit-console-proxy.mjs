@@ -1,6 +1,10 @@
 import http from 'node:http';
 import https from 'node:https';
 
+// Mesh sessions are created on the trusted loopback connection. Outer client
+// identity headers must not replace that peer and invalidate IP-bound cookies.
+const CLIENT_IDENTITY_HEADERS=new Set(["cf-connecting-ip","cf-connecting-ipv6","cf-pseudo-ipv4","cf-visitor","true-client-ip","x-real-ip","x-client-ip","x-cluster-client-ip","fastly-client-ip","x-envoy-external-address"]);
+
 const HOP_HEADERS = new Set(['connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade']);
 export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
   const publicOrigin=new URL(publicUrl).origin,upstream=new URL(meshBaseUrl),sockets=new Set();
@@ -11,7 +15,7 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
   function outgoing(req,ctx,websocket=false) {
     const headers={};
     for(const [key,value]of Object.entries(req.headers)){
-      if(HOP_HEADERS.has(key)||['cookie','authorization','x-meshauth','host','origin','forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto'].includes(key))continue;
+      if(HOP_HEADERS.has(key)||CLIENT_IDENTITY_HEADERS.has(key)||key.startsWith('x-forwarded-')||['cookie','authorization','x-meshauth','host','origin','forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto'].includes(key))continue;
       headers[key]=value;
     }
     headers.host=upstream.host;

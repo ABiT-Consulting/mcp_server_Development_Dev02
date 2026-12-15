@@ -87,8 +87,38 @@ function checkInput(input, frame) {
   if (input.action === 'scroll' && (!Number.isInteger(input.delta) || !input.delta || Math.abs(input.delta) > 1200)) throw fail('INVALID_INPUT', 'Use a nonzero vertical scroll delta between -1200 and 1200.');
 }
 
+
+/** Whitelist the native agent's OS-session inventory before returning it to MCP. */
+export function normalizeNativeSessions(value) {
+  if (!value || typeof value !== 'object') throw fail('DESKTOP_SESSION_PROTOCOL','The native agent did not return a session inventory.');
+  const entries=Object.values(value);
+  if(entries.length>128)throw fail('DESKTOP_SESSION_PROTOCOL','The native session inventory exceeds its limit.');
+  const sessions=[],seen=new Set();
+  const field=value=>typeof value==='string'&&value.length<=256&&!/[\x00-\x1f\x7f]/.test(value)?value:'';
+  for(const item of entries){
+    if(!item||typeof item!=='object')continue;
+    const raw=item.SessionId;
+    if(!(Number.isInteger(raw)||(typeof raw==='string'&&/^\d{1,10}$/.test(raw))))continue;
+    const id=Number(raw);
+    if(id<1||id>2147483647)continue;
+    if(seen.has(id))throw fail('DESKTOP_SESSION_PROTOCOL','The native session inventory is ambiguous.');
+    seen.add(id);
+    sessions.push({kind:'windows-session',osSessionId:id,username:field(item.Username),domain:field(item.Domain),station:field(item.StationName),state:field(item.State)});
+  }
+  return sessions.sort((a,b)=>a.osSessionId-b.osSessionId);
+}
+export function selectNativeSession(sessions,id,expected) {
+  if(id===undefined)throw fail('DESKTOP_SESSION_SELECTION_REQUIRED','Select an observed Windows OS session with os_session_id; no console or user is selected automatically.',{sessions});
+  if(!Number.isInteger(id)||id<1||id>2147483647)throw fail('INVALID_OS_SESSION','Use an OS session ID from the selected device session inventory.');
+  const session=sessions.find(item=>item.osSessionId===id);
+  if(!session)throw fail('DESKTOP_SESSION_UNAVAILABLE','The selected Windows OS session is no longer available.',{sessions});
+  if(!['Active','Connected'].includes(session.state))throw fail('DESKTOP_SESSION_INACTIVE','The selected Windows OS session is not active or connected.',{session});
+  if(expected&&(session.osSessionId!==expected.osSessionId||session.username!==expected.username||session.domain!==expected.domain))throw fail('DESKTOP_SESSION_CHANGED','The selected Windows OS session now belongs to a different user. Read the inventory and open it explicitly again.');
+  return Object.freeze({...session});
+}
+
 /** Browser implementation is replaceable only by trusted in-process tests. */
-export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, deviceId, timeoutMs = 20000 }) {
+export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, deviceId, osSessionId, listOnly = false, timeoutMs = 20000 }) {
   const baseUrl = transport(meshBaseUrl);
   let browser, context, page, proxy, origin, closed = false, stage = 'proxy';
   const secret = randomBytes(32).toString('hex');
@@ -162,6 +192,29 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       };
       document.getElementById('DeskControl').checked = false;
     });
+
+    let selectedSession=null;
+    const querySessions=async()=>{
+      const raw=await page.evaluate(({deviceId,userId,timeoutMs})=>new Promise((resolve,reject)=>{
+        const endpoint=new URL('control.ashx',location.href);endpoint.protocol='ws:';endpoint.search='';
+        const ws=new WebSocket(endpoint),tag=crypto.randomUUID();
+        let identity,inventory,finished=false;
+        const done=error=>{if(finished)return;finished=true;clearTimeout(timer);ws.close();error?reject(new Error(error)):resolve(inventory);};
+        const complete=()=>{if(identity!==undefined&&identity!==userId)return done('identity-mismatch');if(identity===userId&&inventory!==undefined)done();};
+        const timer=setTimeout(()=>done('session-timeout'),Math.min(timeoutMs,10000));
+        ws.onopen=()=>ws.send(JSON.stringify({action:'msg',type:'userSessions',nodeid:deviceId,tag}));
+        ws.onerror=()=>done('session-disconnected');
+        ws.onclose=()=>{if(!finished)done('session-disconnected');};
+        ws.onmessage=event=>{
+          if(typeof event.data!=='string'||event.data.length>4*1024*1024)return done('session-protocol');
+          let data;try{data=JSON.parse(event.data);}catch{return;}
+          if(data.action==='userinfo')identity=data.userinfo?._id??null;
+          if(data.action==='msg'&&data.type==='userSessions'&&data.nodeid===deviceId&&data.tag===tag)inventory=data.data;
+          complete();
+        };
+      }),{deviceId,userId:ctx.userId,timeoutMs}).catch(()=>{throw fail('DESKTOP_SESSION_UNAVAILABLE','The authorized native session inventory could not be verified.');});
+      return normalizeNativeSessions(raw);
+    };
     const permissions = async () => {
       // A fresh authenticated control socket returns authoritative current user,
       // full node links and group links. It is never sent to the MCP caller.
@@ -195,18 +248,26 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       if(!value.node || !(value.node.conn & 1)) throw fail('DEVICE_DENIED','The selected native desktop is unavailable or access was revoked.');
       const permission=desktopPermission(value);
       const globalInputDisabled=await page.evaluate(() => Boolean(window.features2 & 0x2000));
+      if(selectedSession?.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
       return {...permission,input:permission.input&&!globalInputDisabled};
     };
     stage='permissions';
     const initialPermission = await permissions();
     if (!initialPermission.view) throw fail('DESKTOP_DENIED','This account does not have remote desktop permission.');
+    const windowsTarget=await page.evaluate(()=>Boolean(window.isWindowsNode(window.currentNode)));
+    const sessions=windowsTarget?await querySessions():[{kind:'console',osSessionId:null,username:'',domain:'',station:'console',state:'Available'}];
+    if(listOnly)return {permissions,sessions,sessionKind:windowsTarget?'windows-session':'console',close};
+    if(windowsTarget)selectedSession=selectNativeSession(sessions,osSessionId);
+    else {if(osSessionId!==undefined)throw fail('INVALID_OS_SESSION','This native target exposes its console, not Windows OS session IDs.');selectedSession=Object.freeze(sessions[0]);}
     stage='connect';
     const button = page.locator('#connectbutton1');
     await button.waitFor({state:'visible',timeout:timeoutMs});
     if (!await button.isEnabled()) throw fail('DESKTOP_UNAVAILABLE','The native agent has no available desktop connection.');
-    // This is the existing native-agent Connect button with its documented
-    // Shift option, selecting the console session without sending an OS key.
-    await button.dispatchEvent('click',{shiftKey:true});
+    // Use the authenticated agent inventory's exact Windows session. Never
+    // bypass its chooser with Shift or silently fall back to another desktop.
+    if(windowsTarget)await page.evaluate(id=>window.connectDesktop(null,1,id),selectedSession.osSessionId);
+    else await button.click();
+    if(windowsTarget&&!await page.evaluate(id=>window.desktop?.options?.tsid===id,selectedSession.osSessionId))throw fail('DESKTOP_SESSION_CHANGED','The native console did not bind the selected OS session.');
     stage='frames';
     try {
       await page.waitForFunction(() => window.desktop?.State===3 && window.desktop?.contype===1 && window.__abitNative?.frames>0,undefined,{timeout:timeoutMs});
@@ -219,12 +280,14 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       throw fail(evidence.consoleStatus==='waiting-consent'?'DESKTOP_CONSENT_REQUIRED':'DESKTOP_FRAME_UNAVAILABLE','No native desktop image was received. An available interactive OS desktop and a supported native-agent capture mode are required.',evidence);
     }
     const capture = async () => {
-      const image=await page.evaluate(() => {
+      if(selectedSession.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
+      const image=await page.evaluate(expectedSessionId => {
         const canvas=document.getElementById('Desk');
+        if(expectedSessionId!==null&&window.desktop?.options?.tsid!==expectedSessionId)return null;
         if(window.desktop?.State!==3||window.desktop?.contype!==1||!window.__abitNative?.frames) return null;
         if(!canvas?.width||!canvas?.height||canvas.width>8192||canvas.height>8192||canvas.width*canvas.height>16777216) return {tooLarge:true};
         return {width:canvas.width,height:canvas.height,data:canvas.toDataURL('image/jpeg',0.75).split(',')[1]};
-      });
+      },selectedSession.osSessionId);
       if(!image)throw fail('DESKTOP_DISCONNECTED','The native desktop disconnected; open a new session.');
       if(image.tooLarge)throw fail('DESKTOP_IMAGE_LIMIT','Native desktop dimensions exceed the capture limit.');
       const data=Buffer.from(image.data,'base64');
@@ -232,10 +295,12 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       return {width:image.width,height:image.height,mimeType:'image/jpeg',data,sha256:digest(data)};
     };
     const send = async input => {
+      if(selectedSession.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
       const sequence=input.action==='key'?nativeKeySequence(input.key):undefined;
-      await page.evaluate(({input,sequence}) => {
+      await page.evaluate(({input,sequence,osSessionId}) => {
         const desktop=window.desktop,canvas=document.getElementById('Desk');
         if(desktop?.State!==3||desktop?.contype!==1||!canvas)throw new Error('desktop-disconnected');
+        if(osSessionId!==null&&desktop.options?.tsid!==osSessionId)throw new Error('desktop-session-changed');
         const rights=window.GetNodeRights(window.currentNode)>>>0;
         if((window.features2&0x2000)||(!(rights===0xffffffff)&&(!(rights&8)||(rights&(256|4096|65536)))))throw new Error('desktop-input-denied');
         const module=desktop.m;
@@ -247,9 +312,9 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
           if(input.action==='scroll')module.SendMouseMsg(module.KeyAction.SCROLL,{...event,detail:input.delta/120});
           else for(let i=0;i<(input.count||1);i++){module.SendMouseMsg(module.KeyAction.DOWN,event);module.SendMouseMsg(module.KeyAction.UP,event);}
         }
-      },{input,sequence});
+      },{input,sequence,osSessionId:selectedSession.osSessionId});
     };
-    return {permissions,capture,send,close};
+    return {permissions,capture,send,close,get osSession(){return selectedSession;}};
   } catch(error) {
     const readiness=page?await page.evaluate(id=>({dashboard:Boolean(document.getElementById('Desk')),loginForm:Boolean(document.querySelector('form[action$="login"]')),userLoaded:Boolean(window.userinfo?._id),deviceLoaded:window.currentNode?._id===id,controlState:window.meshserver?.State??null,kvmFactory:typeof window.CreateAgentRemoteDesktop==='function'}),deviceId).catch(()=>null):null;
     await close();
@@ -290,19 +355,33 @@ export class NativeDesktopBridge {
     if(!Buffer.isBuffer(image.data)||!image.data.length||image.data.length>2*1024*1024||!Number.isInteger(image.width)||!Number.isInteger(image.height)||image.width<1||image.height<1||image.width>8192||image.height>8192||image.width*image.height>16777216)throw fail('DESKTOP_IMAGE_LIMIT','The native desktop returned an invalid image.');
     const frame={id:randomUUID(),width:image.width,height:image.height,sha256:digest(image.data),capturedAt:this.clock()};
     session.frame=frame;this.#touch(session);
-    return {sessionId:session.id,deviceId:session.deviceId,frameId:frame.id,width:frame.width,height:frame.height,viewOnly:session.viewOnly,screenshot:{mimeType:'image/jpeg',data:image.data.toString('base64')}};
+    return {sessionId:session.id,deviceId:session.deviceId,osSession:{...session.driver.osSession},frameId:frame.id,width:frame.width,height:frame.height,viewOnly:session.viewOnly,screenshot:{mimeType:'image/jpeg',data:image.data.toString('base64')}};
   }
   async action(ctx,input) {
     if(!input||!validDevice(input.device_id))throw fail('INVALID_DEVICE','Select an explicit deviceId from list_devices.');
-    if(!['open','snapshot','close',...mutations].includes(input.action))throw fail('INVALID_ACTION','Use a supported native desktop action.');
+    if(!['list_sessions','open','snapshot','close',...mutations].includes(input.action))throw fail('INVALID_ACTION','Use a supported native desktop action.');
+    if(input.os_session_id!==undefined&&(!Number.isInteger(input.os_session_id)||input.os_session_id<1||input.os_session_id>2147483647))throw fail('INVALID_OS_SESSION','Use an OS session ID from the selected device inventory.');
     return locked(this.meshBaseUrl+input.device_id,async()=>{
+      if(input.action==='list_sessions'){
+        await this.#authorize(ctx,input.device_id);
+        let driver;
+        try{
+          driver=await this.driverFactory({meshBaseUrl:this.meshBaseUrl,tlsCa:this.tlsCa,ctx,deviceId:input.device_id,listOnly:true,timeoutMs:this.timeoutMs});
+          const permission=await driver.permissions();
+          if(!permission.view)throw fail('DESKTOP_DENIED','This account does not have native desktop permission.');
+          if(!Array.isArray(driver.sessions))throw fail('DESKTOP_SESSION_PROTOCOL','No verified native session inventory was returned.');
+          return {deviceId:input.device_id,sessionKind:driver.sessionKind,sessions:driver.sessions,selectionRequired:driver.sessionKind==='windows-session',observedAt:this.clock()};
+        }catch(error){if(error.nativeSafe)throw error;throw fail('DESKTOP_SESSION_UNAVAILABLE','The authorized native session inventory could not be read.');}
+        finally{await driver?.close();}
+      }
       if(input.action==='open'){
         await this.#authorize(ctx,input.device_id);
         if(this.#sessions.size>=this.maxSessions)throw fail('DESKTOP_SESSION_LIMIT','Close an existing native desktop session first.');
         let driver;
-        try { driver=await this.driverFactory({meshBaseUrl:this.meshBaseUrl,tlsCa:this.tlsCa,ctx,deviceId:input.device_id,timeoutMs:this.timeoutMs}); }
+        try { driver=await this.driverFactory({meshBaseUrl:this.meshBaseUrl,tlsCa:this.tlsCa,ctx,deviceId:input.device_id,osSessionId:input.os_session_id,timeoutMs:this.timeoutMs}); }
         catch(error) { if(error.nativeSafe)throw error;throw fail('DESKTOP_CONSOLE_UNAVAILABLE','The authenticated native console could not be opened.'); }
-        const session={id:randomUUID(),ownerId:ctx.userId,deviceId:input.device_id,driver,viewOnly:input.view_only!==false,frame:null};
+        if(!driver.osSession||!['windows-session','console'].includes(driver.osSession.kind)||(driver.osSession.kind==='windows-session'&&driver.osSession.osSessionId!==input.os_session_id)){await driver.close();throw fail('DESKTOP_SESSION_SELECTION_REQUIRED','Open an explicitly selected, verified OS session.');}
+        const session={id:randomUUID(),ownerId:ctx.userId,deviceId:input.device_id,osSession:{...driver.osSession},driver,viewOnly:input.view_only!==false,frame:null};
         this.#sessions.set(session.id,session);
         try{
           const permission=await driver.permissions();
@@ -314,6 +393,7 @@ export class NativeDesktopBridge {
       if(!uuid(input.session_id))throw fail('DESKTOP_SESSION_REQUIRED','Use the sessionId returned by open.');
       const session=this.#sessions.get(input.session_id);
       if(!session||session.ownerId!==ctx?.userId||session.deviceId!==input.device_id)throw fail('DESKTOP_SESSION_DENIED','This native desktop session does not belong to the selected account and device.');
+      if(input.os_session_id!==undefined&&input.os_session_id!==session.osSession.osSessionId)throw fail('DESKTOP_SESSION_MISMATCH','This desktop session is bound to a different OS session.');
       if(input.action==='close'){await this.#drop(session);return {sessionId:session.id,deviceId:session.deviceId,closed:true};}
       try{
         await this.#authorize(ctx,input.device_id);
@@ -330,12 +410,12 @@ export class NativeDesktopBridge {
         // replays a click or text; obtain a new session/frame and inspect outcome.
         session.frame=null;
         try{await session.driver.send(input);}
-        catch{await this.#drop(session);throw fail('OUTCOME_UNKNOWN','Native input may have been sent. Inspect the device before retrying.');}
+        catch(error){await this.#drop(session);if(error.nativeSafe&&['DESKTOP_SESSION_CHANGED','DESKTOP_SESSION_UNAVAILABLE','DESKTOP_SESSION_INACTIVE'].includes(error.code))throw error;throw fail('OUTCOME_UNKNOWN','Native input may have been sent. Inspect the device before retrying.');}
         await delay(100);
         try{return {...await this.#frame(session),inputStatus:'sent',effectVerified:false};}
         catch{await this.#drop(session);throw fail('OUTCOME_UNKNOWN','Native input was sent but its resulting screen could not be read. Inspect the device before retrying.');}
       }catch(error){
-        if(['DEVICE_DENIED','IDENTITY_MISMATCH','AUTH_FAILED','DESKTOP_DENIED','DESKTOP_AUTH_UNAVAILABLE','DEVICE_OFFLINE','DESKTOP_DISCONNECTED'].includes(error.code))await this.#drop(session);
+        if(['DEVICE_DENIED','IDENTITY_MISMATCH','AUTH_FAILED','DESKTOP_DENIED','DESKTOP_AUTH_UNAVAILABLE','DEVICE_OFFLINE','DESKTOP_DISCONNECTED','DESKTOP_SESSION_CHANGED','DESKTOP_SESSION_UNAVAILABLE','DESKTOP_SESSION_INACTIVE'].includes(error.code))await this.#drop(session);
         if(error.nativeSafe)throw error;
         throw fail('DESKTOP_OPERATION_FAILED','The native desktop operation could not be completed.');
       }
@@ -343,8 +423,9 @@ export class NativeDesktopBridge {
   }
   async close(){await Promise.allSettled([...this.#sessions.values()].map(session=>this.#drop(session)));}
   register({register,ctx,device}){
-    register('native_desktop_action','Prototype: operate the selected device through its authenticated native-agent desktop. Open is view-only by default. Read the returned image; input requires that exact account/device/session/frame, unchanged pixels and a fresh frame. Input receipt means sent, not verified success. Unavailable native capture returns an explicit error; no local gateway desktop fallback.',{
-      device_id:device,action:z.enum(['open','snapshot','click','type','key','scroll','close']),
+    register('native_desktop_action','Prototype: operate the selected device through its authenticated native-agent desktop. List OS sessions first and supply the observed os_session_id when opening a Windows target. No other user is selected automatically. Open is view-only by default. Read the returned image; input requires that exact account/device/session/frame, unchanged pixels and a fresh frame. Input receipt means sent, not verified success. Unavailable native capture returns an explicit error; no local gateway desktop fallback.',{
+      device_id:device,action:z.enum(['list_sessions','open','snapshot','click','type','key','scroll','close']),
+      os_session_id:z.number().int().min(1).max(2147483647).optional(),
       session_id:z.string().uuid().optional(),frame_id:z.string().uuid().optional(),view_only:z.boolean().default(true),
       x:z.number().int().min(0).max(8191).optional(),y:z.number().int().min(0).max(8191).optional(),
       button:z.enum(['left','middle','right']).optional(),count:z.number().int().min(1).max(2).optional(),

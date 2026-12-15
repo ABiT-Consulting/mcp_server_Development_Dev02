@@ -192,7 +192,7 @@ export class MeshClient {
       return;
     }
     if (message.action !== entry.action) return;
-    if (message.result != null && String(message.result).toLowerCase() !== 'ok') {
+    if (message.result != null && String(message.result).toLowerCase() !== 'ok' && message.result !== entry.okResult) {
       this.#settle(key, remoteError(message.result));
     } else if (raw.length > this.#limit && entry.kind !== 'authcookie') {
       this.#settle(key, fail('OUTPUT_LIMIT', 'MeshCentral returned more data than the configured output limit.'));
@@ -207,14 +207,14 @@ export class MeshClient {
     clearTimeout(entry.timer);
     if (error) entry.reject(error); else entry.resolve(value);
   }
-  async #request(payload, { timeoutMs = this.#timeout, kind = 'read', mutation = false } = {}) {
+  async #request(payload, { timeoutMs = this.#timeout, kind = 'read', mutation = false, okResult } = {}) {
     await this.connect();
     if (this.#state !== 'connected' || this.#ws?.readyState !== WebSocket.OPEN) throw fail('DISCONNECTED', 'The MeshCentral connection is unavailable.');
     const id = randomUUID();
     const key = kind === 'authcookie' ? '@authcookie' : kind === 'account-security' ? '@security:' + payload.action : id;
     if (this.#pending.has(key)) throw fail('ACCOUNT_SECURITY_BUSY', 'An account security operation is already pending.');
     return new Promise((resolve, reject) => {
-      const entry = { resolve, reject, kind, action: payload.action, mutation, sent: false };
+      const entry = { resolve, reject, kind, action: payload.action, mutation, okResult, sent: false };
       entry.timer = setTimeout(() => {
         this.#settle(key, mutation && entry.sent ? unknown() : fail('TIMEOUT', 'MeshCentral did not reply before the deadline.'));
         // Never reconnect or replay. Close this client so its queued commands do not run.
@@ -242,6 +242,29 @@ export class MeshClient {
     const result = await this.#request({ action: 'otpauth-setup', secret, token }, { kind: 'account-security', mutation: true });
     if (typeof result.success !== 'boolean') throw fail('MFA_ENROLLMENT_UNAVAILABLE', 'MeshCentral did not confirm authenticator setup.');
     return result.success;
+  }
+
+  async listAccounts() {
+    const result = await this.#request({ action: 'users' });
+    if (!Array.isArray(result.users)) throw fail('PROTOCOL_ERROR', 'MeshCentral returned an invalid account list.');
+    return result.users.map(user => structuredClone(user));
+  }
+  async createAccount({ username, password, displayName, email }) {
+    if (typeof username !== 'string' || !/^[a-z0-9][a-z0-9_.@-]{0,63}$/.test(username) || typeof password !== 'string' || password.length < 16 || password.length > 128 ||
+        (displayName !== undefined && (typeof displayName !== 'string' || displayName.length > 256)) ||
+        (email !== undefined && email !== '' && (typeof email !== 'string' || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))) throw fail('INVALID_ARGUMENT', 'Invalid invited account details.');
+    const result = await this.#request({ action: 'adduser', username, pass: password, siteadmin: 0,
+      ...(displayName ? { realname: displayName } : {}), ...(email ? { email } : {}) }, { mutation: true });
+    if (result.result !== 'ok') throw fail('ACCOUNT_CREATE_UNCONFIRMED', 'MeshCentral did not confirm account creation.');
+    return { created: true };
+  }
+  async addAccountToGroup({ username, userId, groupId, rights }) {
+    if (typeof username !== 'string' || !/^[a-z0-9][a-z0-9_.@-]{0,63}$/.test(username) || typeof userId !== 'string' || !userId.startsWith('user/') || userId.split('/').at(-1) !== username ||
+        typeof groupId !== 'string' || !groupId.startsWith('mesh/') || userId.split('/')[1] !== groupId.split('/')[1] || rights !== 131087) throw fail('INVALID_ARGUMENT', 'Invalid invited group membership.');
+    const result = await this.#request({ action: 'addmeshuser', meshid: groupId, userid: userId, meshadmin: rights },
+      { mutation: true, okResult: 'Added user ' + username });
+    if (result.result !== 'Added user ' + username || result.success !== 1 || result.failed !== 0) throw fail('ACCOUNT_GRANT_UNCONFIRMED', 'MeshCentral did not confirm the exact account membership.');
+    return { granted: true };
   }
 
   async listDevices() {

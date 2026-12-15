@@ -1,5 +1,7 @@
 import express from 'express';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
+import { createOwnerInvitation } from './abit-remote-invitation.mjs';
+import { createMeshInvitationBackend, INVITED_GROUP_RIGHTS } from './abit-mesh-invitation.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -50,7 +52,7 @@ function privateKey(path, dbPath) {
  * Production redirects are an exact HTTPS allowlist, empty/denied by default.
  */
 export function createRemoteAuth({
-  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh,
+  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
   allowedRedirectUris = [], now = () => Date.now(),
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -318,18 +320,50 @@ export function createRemoteAuth({
     }
   }
   const enrollment = createMfaEnrollment({ db, time, ttl: ttl.request, encrypt, decrypt, mac, origin, secure, page, setCookie, getCookie: cookie, sameOrigin, withinRate, meshBaseUrl, tlsCa, adapter: enrollmentMesh });
+  const setupBackend = invitationBackend || createMeshInvitationBackend({ baseUrl: meshBaseUrl, tlsCa });
+  const ownerSetup = createOwnerInvitation({
+    db, time, ttl: 900, mac, page, setCookie, getCookie: cookie, sameOrigin, withinRate, secure,
+    provision: async approval => {
+      const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at>?').get(approval.adminSessionId, approval.adminUserId, time());
+      if (!row) throw Object.assign(new Error('Setup administrator session expired.'), { code: 'SETUP_AUTHORITY_EXPIRED' });
+      const context = principal(row, 'session', 'dashboard');
+      return setupBackend.provision({ ...approval, userId: context.userId, meshCookie: context.meshCookie });
+    }
+  });
   function install(app) {
     if (installed || closed) throw new Error('Auth can be installed once on an open instance');
     installed = true;
     const forms = express.Router();
-    forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel'], (req, res, next) => {
+    forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel', '/setup', '/api/setup/approve'], (req, res, next) => {
       res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
     enrollment.install(forms);
+    ownerSetup.install(forms);
+    forms.post('/api/setup/approve', (req, res, next) => {
+      try { requireDashboardCsrf(req); next(); } catch { return res.status(403).json({ error: { code: 'SETUP_APPROVAL_DENIED' } }); }
+    }, express.json({ limit: '12kb', inflate: false }), async (req, res) => {
+      if (!withinRate(req, 'setup-approve', 15)) return res.status(429).json({ error: { code: 'SETUP_APPROVAL_RATE' } });
+      const body = req.body;
+      if (!body || Array.isArray(body) || Object.keys(body).some(name => !['requestId', 'username', 'groupId', 'displayName', 'email'].includes(name)) ||
+          typeof body.requestId !== 'string' || typeof body.username !== 'string' || typeof body.groupId !== 'string' ||
+          (body.displayName !== undefined && (typeof body.displayName !== 'string' || body.displayName.length > 256 || /[\0\r\n]/.test(body.displayName))) ||
+          (body.email !== undefined && (typeof body.email !== 'string' || body.email.length > 320 || (body.email !== '' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email))))) return res.status(400).json({ error: { code: 'INVALID_SETUP_APPROVAL' } });
+      const context = authenticateDashboard(req);
+      try {
+        const target = { username: body.username, groupId: body.groupId, rights: INVITED_GROUP_RIGHTS, userId: context.userId, meshCookie: context.meshCookie };
+        await setupBackend.authorize(target);
+        const result = ownerSetup.approve({ requestId: body.requestId, username: body.username, groupId: body.groupId, rights: INVITED_GROUP_RIGHTS,
+          adminSessionId: context.sessionId, adminUserId: context.userId, displayName: body.displayName || '', email: body.email || '' });
+        return res.json(result);
+      } catch (error) {
+        const code = /^[A-Z0-9_]{1,64}$/.test(error?.code || '') ? error.code : 'SETUP_APPROVAL_FAILED';
+        return res.status(code === 'SETUP_ADMIN_REQUIRED' ? 403 : 400).json({ error: { code } });
+      }
+    });
     forms.get('/login', (req, res) => {
       if (!withinRate(req, 'form', 80)) return safeError(res, 429, 'Please wait before trying again.');
-      try { showLogin(req, res, normalizeReturn(req.query.returnTo), req.query.setup === 'complete' ? 'Authenticator configured. Sign in with your password and current verification code.' : ''); }
+      try { showLogin(req, res, normalizeReturn(req.query.returnTo), req.query.setup === 'complete' ? 'Authenticator configured. Sign in with your password and current verification code.' : req.query.setup === 'account-created' ? 'Account created. Sign in with your chosen password to set up your authenticator.' : ''); }
       catch (error) { if (error instanceof InvalidRequestError) safeError(res, 400, error.message); else throw error; }
     });
     forms.post('/login', async (req, res) => {

@@ -537,3 +537,97 @@ test('concurrent MFA verification is serialized per account and cannot replace a
   release({ success: true }); assert.equal((await first).status, 303);
   assert.equal(dispatches, 1); assert.equal((await f.call('/session', { jar })).status, 401);
 });
+
+const ownerPassword = 'Synthetic-Owner-Password-93!';
+async function setupRequest(f, jar) {
+  const page = await f.call('/setup', { jar });
+  assert.equal(page.status, 200, page.text);
+  const requestId = page.text.match(/data-setup-request-id="true">([^<]+)</)?.[1];
+  assert.ok(requestId); return requestId;
+}
+async function setupFixture(t, overrides = {}) {
+  const approved = [], provisioned = [];
+  const f = await fixture(t, {
+    invitationBackend: {
+      async authorize(input) {
+        approved.push({ ...input });
+        if (input.userId !== 'user//admin') throw Object.assign(new Error('Administrator required'), { code: 'SETUP_ADMIN_REQUIRED' });
+        return { userId: 'user//' + input.username, rights: 131087 };
+      },
+      async provision(input) { provisioned.push({ ...input }); return { userId: 'user//' + input.username }; }
+    }, ...overrides
+  });
+  f.setupAuthorized = approved; f.setupProvisioned = provisioned; return f;
+}
+async function approveSetup(f, admin, requestId, extra = {}) {
+  const session = await f.call('/session', { jar: admin });
+  return f.call('/api/setup/approve', { method: 'POST', jar: admin,
+    headers: { 'X-CSRF-Token': session.data.csrf },
+    json: { requestId, username: 'imran', groupId: 'mesh//pilot', displayName: 'Muhammad Imran', email: 'imran@example.invalid', ...extra }
+  });
+}
+
+test('setup approval requires full administrator identity, same-origin CSRF and fixed server privileges', async t => {
+  const f = await setupFixture(t), owner = new Map(), admin = new Map(), ordinary = new Map();
+  const requestId = await setupRequest(f, owner);
+  assert.equal((await f.call('/api/setup/approve', { method: 'POST', json: { requestId, username: 'imran', groupId: 'mesh//pilot' } })).status, 403);
+  await login(f, ordinary, 'alice');
+  assert.equal((await approveSetup(f, ordinary, requestId)).status, 403);
+  await login(f, admin, 'admin');
+  const session = await f.call('/session', { jar: admin });
+  const body = { requestId, username: 'imran', groupId: 'mesh//pilot' };
+  assert.equal((await f.call('/api/setup/approve', { method: 'POST', jar: admin, json: body })).status, 403);
+  assert.equal((await f.call('/api/setup/approve', { method: 'POST', jar: admin, json: body, headers: { Origin: 'https://evil.invalid', 'X-CSRF-Token': session.data.csrf } })).status, 403);
+  assert.equal((await approveSetup(f, admin, requestId, { rights: 4294967295 })).status, 400);
+  const allowed = await approveSetup(f, admin, requestId);
+  assert.equal(allowed.status, 200, allowed.text); assert.equal(allowed.data.state, 'approved');
+  assert.equal(f.setupAuthorized.at(-1).rights, 131087);
+  assert.equal(f.setupAuthorized.at(-1).userId, 'user//admin');
+  assert.equal(f.setupAuthorized.at(-1).meshCookie, 'synthetic-mesh-cookie-admin');
+  assert.doesNotMatch(allowed.text, /cookie|session|password|token/i);
+  const other = await f.call('/setup', { jar: new Map() });
+  assert.doesNotMatch(other.text, /Choose your account password/);
+  const bound = await f.call('/setup', { jar: owner });
+  assert.match(bound.text, /Choose your account password/); assert.match(bound.text, /imran/);
+  assert.doesNotMatch(bound.text, /synthetic-mesh-cookie|adminSessionId/);
+});
+
+test('user-chosen setup password reaches only the private pinned provisioner and grants no session', async t => {
+  const f = await setupFixture(t), owner = new Map(), admin = new Map();
+  const requestId = await setupRequest(f, owner);
+  await login(f, admin, 'admin');
+  assert.equal((await approveSetup(f, admin, requestId)).status, 200);
+  const page = await f.call('/setup', { jar: owner });
+  const completed = await f.call('/setup', { method: 'POST', jar: owner, form: { csrf: hidden(page.text, 'csrf'), password: ownerPassword, passwordConfirm: ownerPassword,
+    username: 'attacker', groupId: 'mesh//another', rights: '4294967295' } });
+  assert.equal(completed.status, 303, completed.text);
+  assert.equal(completed.location, '/login?setup=account-created');
+  assert.equal(f.setupProvisioned.length, 1);
+  const sent = f.setupProvisioned[0];
+  assert.equal(sent.username, 'imran'); assert.equal(sent.password, ownerPassword);
+  assert.equal(sent.groupId, 'mesh//pilot'); assert.equal(sent.rights, 131087);
+  assert.equal(sent.adminUserId, 'user//admin'); assert.equal(sent.userId, 'user//admin');
+  assert.equal(sent.meshCookie, 'synthetic-mesh-cookie-admin');
+  assert.equal(sent.email, 'imran@example.invalid'); assert.equal(sent.emailVerified, undefined); assert.equal(sent.siteadmin, undefined);
+  assert.equal((await f.call('/session', { jar: owner })).status, 401);
+  assert.equal(owner.has('abit_remote_session'), false); assert.equal(owner.has('abit_remote_enrollment'), false);
+  const next = await f.call(completed.location, { jar: owner });
+  assert.match(next.text, /chosen password to set up your authenticator/);
+  for (const file of readdirSync(f.folder).filter(name => name !== 'auth.key')) {
+    const stored = readFileSync(join(f.folder, file)).toString('utf8');
+    assert.ok(!stored.includes(ownerPassword)); assert.ok(!stored.includes('synthetic-mesh-cookie-admin'));
+  }
+});
+
+test('revoked setup approver session fails closed before account creation and cannot be replayed', async t => {
+  const f = await setupFixture(t), owner = new Map(), admin = new Map();
+  const requestId = await setupRequest(f, owner);
+  await login(f, admin, 'admin'); await approveSetup(f, admin, requestId);
+  const form = await f.call('/setup', { jar: owner }), csrf = hidden(form.text, 'csrf');
+  const session = await f.call('/session', { jar: admin });
+  assert.equal((await f.call('/logout', { method: 'POST', jar: admin, form: { csrf: session.data.csrf } })).status, 303);
+  const result = await f.call('/setup', { method: 'POST', jar: owner, form: { csrf, password: ownerPassword, passwordConfirm: ownerPassword } });
+  assert.equal(result.status, 502); assert.equal(f.setupProvisioned.length, 0);
+  assert.equal((await f.call('/setup', { method: 'POST', jar: owner, form: { csrf, password: ownerPassword, passwordConfirm: ownerPassword } })).status, 403);
+  assert.equal((await f.call('/session', { jar: owner })).status, 401);
+});

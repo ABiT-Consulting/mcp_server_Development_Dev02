@@ -288,3 +288,60 @@ test('staged Windows cmd preserves exact script path and exit status', { skip: !
   assert.equal(completed.exitCode, 7, JSON.stringify(completed));
   assert.match(completed.output, /cmd-staged-proof/);
 });
+
+
+for (const exitCode of [0, 7]) {
+  test('an exited command with inherited descendant pipes drains within a bound and preserves exit ' + exitCode, async (t) => {
+    const root = await fixture(t);
+    const pidFile = path.join(root, 'pipe-holder.pid');
+    const stopFile = path.join(root, 'pipe-holder.stop');
+    const descendantSource = [
+      "const fs=require('node:fs');",
+      "setInterval(()=>{if(fs.existsSync(" + JSON.stringify(stopFile) + "))process.exit(0);},50);",
+      "setTimeout(()=>process.exit(0),60000);",
+    ].join('');
+    const source = [
+      "const fs=require('node:fs');",
+      "const child=require('node:child_process').spawn(process.execPath,['-e'," + JSON.stringify(descendantSource) + "],{detached:true,windowsHide:true,stdio:['ignore',1,2]});",
+      "fs.writeFileSync(" + JSON.stringify(pidFile) + ",String(child.pid));",
+      "child.unref();fs.writeSync(1,'launcher-output\\n');process.exit(" + exitCode + ");",
+    ].join('');
+    const job = buildCommandEnvelope({
+      jobId: 'inherited-pipes-' + exitCode,
+      command: source, shell: 'node', platform: process.platform,
+      journalDirectory: root, timeoutMs: 15000, staged: exitCode === 7,
+    });
+    cleanup(root, async () => {
+      await fs.writeFile(stopFile, 'stop');
+      const current = await run(job, 'cancelCommand');
+      if (current.code !== 'NOT_FOUND') await result(job);
+      let pid;
+      try { pid = Number(await fs.readFile(pidFile, 'utf8')); } catch { return; }
+      const deadline = Date.now() + 7000;
+      while (Date.now() < deadline) {
+        try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return; throw error; }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail('Owned pipe-holder process did not exit during cleanup');
+    });
+    if (job.staged) await prepare(job);
+    const started = Date.now();
+    assert.equal((await run(job)).status, 'running');
+    const completed = await result(job, 12000);
+    assert.equal(completed.status, exitCode === 0 ? 'completed' : 'failed');
+    assert.equal(completed.code, exitCode === 0 ? 'OK' : 'COMMAND_EXIT_NONZERO');
+    assert.equal(completed.exitCode, exitCode);
+    assert.equal(completed.outputDrainTimedOut, true);
+    assert.equal(completed.outputTruncated, true, 'Unclosed descendant output must be reported as incomplete');
+    assert.match(completed.output, /launcher-output/);
+    const deviceElapsed = Date.parse(completed.finishedAt) - Date.parse(completed.startedAt);
+    t.diagnostic('Device receipt completed after ' + deviceElapsed + 'ms; external PowerShell observation took ' + (Date.now() - started) + 'ms');
+    assert.ok(deviceElapsed >= 0 && deviceElapsed < 15000, 'Known launcher exit must finish before its timeout without waiting for the descendant');
+    const descendantPid = Number(await fs.readFile(pidFile, 'utf8'));
+    assert.doesNotThrow(() => process.kill(descendantPid, 0), 'Finishing the launcher must not terminate an intentional background process');
+    const replay = await run(job);
+    assert.equal(replay.status, completed.status);
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.outputDrainTimedOut, true);
+  });
+}

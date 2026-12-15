@@ -181,6 +181,7 @@ async function remoteRuntime(p) {
     let timedOut = false;
     let cancelled = false;
     let spawnFailed = false;
+    let outputDrainTimedOut = false;
     let killTimer;
     let child;
     const captureData = (data) => {
@@ -216,12 +217,31 @@ async function remoteRuntime(p) {
     const executable = p.shell === 'node' ? process.execPath : p.shell === 'powershell' ? 'powershell.exe' : p.shell === 'cmd' ? 'cmd.exe' : '/bin/bash';
     let timeout;
     let monitor;
+    let outputDrainTimer;
     const finished = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(outputDrainTimer);
+        resolve({ code, signal });
+      };
       child = spawn(executable, argumentsForShell, { windowsHide: true, windowsVerbatimArguments: process.platform === 'win32' && p.shell === 'cmd', detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
       child.stdout.on('data', captureData);
       child.stderr.on('data', captureData);
       child.once('error', () => { spawnFailed = true; });
-      child.once('close', (code, signal) => resolve({ code, signal }));
+      child.once('exit', (code, signal) => {
+        // Descendants can inherit these pipes after the requested process exits.
+        // Its exit is known; allow bounded draining without waiting for a daemon.
+        clearTimeout(timeout);
+        outputDrainTimer = setTimeout(() => {
+          outputDrainTimedOut = true;
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(code, signal);
+        }, 2000);
+      });
+      child.once('close', finish);
       timeout = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) { timedOut = true; terminateOwnChild(); } }, p.timeoutMs);
       monitor = setInterval(() => {
         beat();
@@ -244,7 +264,8 @@ async function remoteRuntime(p) {
       exitCode: Number.isInteger(finished.code) ? finished.code : null,
       signal: finished.signal ?? null,
       output: safeOutput.subarray(0, p.maxOutputBytes).toString('utf8'),
-      outputTruncated: totalBytes > p.maxOutputBytes || safeOutput.length > p.maxOutputBytes,
+      outputTruncated: outputDrainTimedOut || totalBytes > p.maxOutputBytes || safeOutput.length > p.maxOutputBytes,
+      outputDrainTimedOut,
       finishedAt: new Date().toISOString(),
     });
     try { storeRecord(result); }

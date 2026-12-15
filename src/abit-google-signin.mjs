@@ -5,6 +5,7 @@ import { MeshClient } from './abit-mesh-client.mjs';
 
 export const GOOGLE_CALLBACK = '/console/auth-oidc-callback';
 const GOOGLE_AUTHORIZATION = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_ISSUER = 'https://accounts.google.com';
 const COOKIE_NAMES = new Set(['xid', 'xid.sig']);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const fail = () => Object.assign(new Error('Google sign-in could not be verified. Start sign-in again.'), { code: 'GOOGLE_SIGNIN_FAILED' });
@@ -91,10 +92,13 @@ export function createMeshGoogleBackend({ baseUrl, publicUrl, clientId, tlsCa, t
       updateCookies(jar, response.headers['set-cookie']);
       return { url: url.href, state: p.get('state'), cookie: cookieHeader(jar) };
     },
-    async complete({ cookie, code, state }) {
+    async complete({ cookie, code, state, iss }) {
       if (!opaque(state) || typeof code !== 'string' || !code || code.length > 8192 || /[\r\n\0]/.test(code)) throw fail();
+      if (iss !== undefined && iss !== GOOGLE_ISSUER) throw fail();
       const jar = cookieJar(cookie), url = new URL('auth-oidc-callback', base), deadline = Date.now() + timeoutMs;
       url.searchParams.set('code', code); url.searchParams.set('state', state);
+      // Preserve the received issuer for native validation; never infer an omitted value.
+      if (iss !== undefined) url.searchParams.set('iss', iss);
       const response = await getPrivate(url, { cookie: cookieHeader(jar), tlsCa, timeoutMs });
       if (response.status < 200 || response.status >= 400) throw fail();
       updateCookies(jar, response.headers['set-cookie']);
@@ -158,7 +162,7 @@ export function createGoogleSignIn({
         const binding = getCookie(req, cookieName), query = new URL(req.originalUrl, origin).searchParams;
         const allowed = new Set(['code', 'state', 'scope', 'authuser', 'prompt', 'hd', 'iss', 'error', 'error_description', 'error_uri']);
         if (req.originalUrl.length > 12288 || [...query.keys()].some(name => !allowed.has(name) || query.getAll(name).length !== 1) ||
-            !opaque(query.get('state')) || (query.has('iss') && query.get('iss') !== 'https://accounts.google.com')) return safeError(res, 400, 'Invalid Google sign-in response. Open Sign in again.');
+            !opaque(query.get('state')) || (query.has('iss') && query.get('iss') !== GOOGLE_ISSUER)) return safeError(res, 400, 'Invalid Google sign-in response. Open Sign in again.');
         const hash = binding ? digest(binding) : null;
         const flow = hash ? db.prepare('SELECT * FROM auth_google_flows WHERE binding_hash=? AND state_hash=? AND used=0 AND expires_at>?').get(hash, digest(query.get('state')), time()) : null;
         if (!flow) return safeError(res, 403, 'Google sign-in expired or belongs to another browser. Open Sign in again.');
@@ -175,7 +179,10 @@ export function createGoogleSignIn({
         if (!code || code.length > 8192 || /[\r\n\0]/.test(code)) { discard(); return safeError(res, 400, 'Google did not return a valid sign-in response.'); }
         let result;
         try {
-          result = await backend.complete({ cookie: transaction.cookie, code, state: query.get('state') });
+          result = await backend.complete({
+            cookie: transaction.cookie, code, state: query.get('state'),
+            ...(query.has('iss') ? { iss: query.get('iss') } : {})
+          });
           if (!result || result.enrollmentRequired === true || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 ||
               !/^user\/console\/~oidc:[A-Za-z0-9_-]{1,255}$/.test(result.identity?._id || '') || result.identity?.emailVerified !== true) throw fail();
         } catch { discard(); return showLogin(req, res, transaction.returnTo, 'Google sign-in could not be verified. Please try again.', 401); }

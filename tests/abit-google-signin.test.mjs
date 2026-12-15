@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
+import { Issuer } from 'openid-client';
 import { createServer } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -306,4 +307,58 @@ test('native callback status alone is insufficient: local IDs, unverified claims
   f.identity = user(); f.readError = Object.assign(new Error('Restricted MFA'), { code: 'MFA_SETUP_REQUIRED' });
   await assert.rejects(f.backend.complete({ cookie: begun.cookie, code: 'code', state: begun.state }), { code: 'MFA_SETUP_REQUIRED' });
   assert.equal(f.closes, 4);
+});
+
+test('Google callback preserves the validated response issuer through the private native relay', async t => {
+  const native = await nativeFixture(t), f = await fixture(t, { googleMesh: native.backend });
+  const jar = new Map(), flow = await f.start(jar);
+  const result = await f.finish(flow, { query: { iss: 'https://accounts.google.com' } });
+  assert.equal(result.status, 303, result.text);
+  const callback = new URL(native.calls[1].path, native.publicUrl);
+  assert.equal(callback.pathname, GOOGLE_CALLBACK);
+  assert.deepEqual([...callback.searchParams.keys()].sort(), ['code', 'iss', 'state']);
+  assert.equal(callback.searchParams.get('iss'), 'https://accounts.google.com');
+  assert.equal(callback.searchParams.get('code'), 'synthetic-code');
+  assert.equal(callback.searchParams.get('state'), flow.state);
+  assert.equal((await f.call('/session', { jar })).data.userId, user()._id);
+  assert.equal(native.reads, 1);
+});
+
+test('Google callback and native relay do not invent a missing response issuer', async t => {
+  const native = await nativeFixture(t), f = await fixture(t, { googleMesh: native.backend });
+  const flow = await f.start(new Map());
+  assert.equal((await f.finish(flow)).status, 303);
+  const callback = new URL(native.calls[1].path, native.publicUrl);
+  assert.equal(callback.searchParams.has('iss'), false);
+  assert.equal(callback.searchParams.get('state'), flow.state);
+});
+
+test('native Google relay rejects an invalid issuer before contacting the native callback', async t => {
+  const f = await nativeFixture(t), begun = await f.backend.begin();
+  for (const iss of ['https://evil.invalid', 'https://accounts.google.com/', '', null, ['https://accounts.google.com']]) {
+    await assert.rejects(f.backend.complete({ cookie: begun.cookie, code: 'synthetic-code', state: begun.state, iss }), { code: 'GOOGLE_SIGNIN_FAILED' });
+  }
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.reads, 0);
+});
+
+test('OpenID client requires the response issuer before any authorization-code exchange', async () => {
+  const issuer = new Issuer({
+    issuer: 'https://accounts.google.com',
+    authorization_response_iss_parameter_supported: true,
+    token_endpoint: 'https://oauth2.googleapis.com/token'
+  });
+  const callback = 'https://mcp.abit.ai' + GOOGLE_CALLBACK;
+  const client = new issuer.Client({ client_id: CLIENT, client_secret: 'synthetic-client-secret', redirect_uris: [callback] });
+  const tokenRequests = [], stopped = new Error('Synthetic stop before any token request');
+  client.grant = async parameters => { tokenRequests.push(parameters); throw stopped; };
+  const parameters = { code: 'synthetic-code', state: 'synthetic-state' };
+  const checks = { state: parameters.state, response_type: 'code', code_verifier: 'A'.repeat(43) };
+  await assert.rejects(client.callback(callback, parameters, checks), { name: 'RPError', message: 'iss missing from the response' });
+  await assert.rejects(client.callback(callback, { ...parameters, iss: 'https://evil.invalid' }, checks), error => error.name === 'RPError' && /^iss mismatch/.test(error.message));
+  assert.equal(tokenRequests.length, 0);
+  await assert.rejects(client.callback(callback, { ...parameters, iss: 'https://accounts.google.com' }, checks), error => error === stopped);
+  assert.equal(tokenRequests.length, 1);
+  assert.equal(tokenRequests[0].code, parameters.code);
+  assert.equal(tokenRequests[0].code_verifier, checks.code_verifier);
 });

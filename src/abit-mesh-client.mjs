@@ -299,10 +299,14 @@ export class MeshClient {
     if (typeof command !== 'string' || !command || Buffer.byteLength(command) > 65535 || command.includes('\0')) throw fail('INVALID_ARGUMENT', 'Command must contain 1 to 65535 bytes and no NUL characters.');
     const types = { auto: 0, cmd: 1, powershell: 2, sh: 3, bash: 3 };
     if (!Object.hasOwn(types, shell) || ![0, 1, 2].includes(runAsUser)) throw fail('INVALID_ARGUMENT', 'Invalid shell or execution account mode.');
+    // MeshAgent keeps PowerShell -Command - stdin open and appends its own exit.
+    // End the script block with a blank line before that appended command.
+    const cmds = shell === 'powershell' ? command + '\r\n\r\n' : command;
+    if (Buffer.byteLength(cmds) > 65535) throw fail('INVALID_ARGUMENT', 'Command including its stdin terminator must not exceed 65535 bytes.');
     const timeout = integer(timeoutMs, this.#timeout, 3600000, 'timeout');
     return locked(commandLocks, this.#base.href + deviceId, () => this.#request({
       action: 'runcommands', nodeids: [deviceId], type: types[shell],
-      cmds: command, runAsUser, reply: true
+      cmds, runAsUser, reply: true
     }, { timeoutMs: timeout, kind: 'command', mutation: true }));
   }
 

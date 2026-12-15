@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { MeshClient, MeshClientError, loginMesh } from '../src/abit-mesh-client.mjs';
+import { renderDeviceNodeCommand } from '../src/abit-command-envelope.mjs';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const nodeId = user => 'node//' + user + '-device';
@@ -182,7 +185,7 @@ test('commands correlate completion, ignore dispatch ACK and serialize each devi
     a.runCommand({ deviceId: nodeId('alice'), command: 'first' }),
     b.runCommand({ deviceId: nodeId('alice'), command: 'second', shell: 'powershell' })
   ]);
-  assert.deepEqual(result, [{ output: 'first', completion: 'received' }, { output: 'second', completion: 'received' }]);
+  assert.deepEqual(result, [{ output: 'first', completion: 'received' }, { output: 'second\r\n\r\n', completion: 'received' }]);
   assert.equal(mesh.counts.maxActive, 1);
   assert.notEqual(mesh.counts.received[0].responseid, mesh.counts.received[1].responseid);
   assert.equal(mesh.counts.received[1].type, 2);
@@ -327,4 +330,80 @@ test('invited account creation accepts twelve characters and rejects eleven befo
   assert.deepEqual(created, [{ length: 12, siteadmin: 0 }, { length: 128, siteadmin: 0 }]);
   await assert.rejects(client.createAccount({ ...details, password: 'Aa1!' + 'x'.repeat(125) }), error => error.code === 'INVALID_ARGUMENT');
   assert.equal(created.length, 2);
+});
+
+test('PowerShell frames terminate stdin blocks and preserve commands for every other shell', async t => {
+  const mesh = await fakeMesh(t), client = mesh.client();
+  const command = "& {\nWrite-Output 'synthetic framing probe'\n}";
+  for (const shell of ['powershell', 'auto', 'cmd', 'sh', 'bash']) {
+    await client.runCommand({ deviceId: nodeId('alice'), command, shell });
+    const sent = mesh.counts.received.at(-1);
+    assert.equal(sent.cmds, shell === 'powershell' ? command + '\r\n\r\n' : command);
+    assert.deepEqual(sent.nodeids, [nodeId('alice')]);
+    assert.equal(sent.reply, true);
+    assert.equal(sent.runAsUser, 0);
+  }
+});
+
+test('PowerShell framing stays inside the byte limit and invalid commands never dispatch', async t => {
+  const mesh = await fakeMesh(t), client = mesh.client();
+  for (const command of ['', null, 'embedded\0NUL', 'x'.repeat(65532), 'é'.repeat(32766)]) {
+    await assert.rejects(client.runCommand({ deviceId: nodeId('alice'), command, shell: 'powershell' }), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.equal(mesh.counts.controls, 0);
+  assert.equal(mesh.counts.commands, 0);
+  for (const command of ['x'.repeat(65531), 'é'.repeat(32765) + 'x']) {
+    await client.runCommand({ deviceId: nodeId('alice'), command, shell: 'powershell' });
+    assert.equal(Buffer.byteLength(mesh.counts.received.at(-1).cmds), 65535);
+  }
+  await client.runCommand({ deviceId: nodeId('alice'), command: 'x'.repeat(65535), shell: 'cmd' });
+  assert.equal(Buffer.byteLength(mesh.counts.received.at(-1).cmds), 65535);
+  const count = mesh.counts.commands;
+  await assert.rejects(client.runCommand({ deviceId: nodeId('alice'), command: 'x'.repeat(65536), shell: 'cmd' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(mesh.counts.commands, count);
+});
+
+test('native PowerShell executes the device envelope with MeshAgent suffix and open stdin', {
+  skip: process.platform !== 'win32',
+  timeout: 25000
+}, async t => {
+  let child, closed, exitCode, signal, nativeError, stderr = '', explicitlyEnded;
+  t.after(async () => {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  });
+  const mesh = await fakeMesh(t, { onCommand({ ws, message, send, counts }) {
+    send(ws, { action: 'runcommands', responseid: message.responseid, result: 'OK' });
+    child = spawn(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NoLogo', '-Command', '-'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', bytes => { output += bytes.toString(); });
+    child.stderr.on('data', bytes => { stderr += bytes.toString(); });
+    child.once('error', error => { nativeError = error.code; });
+    child.stdin.on('error', error => { nativeError = error.code; });
+    closed = new Promise(resolve => child.once('close', (code, receivedSignal) => {
+      exitCode = code; signal = receivedSignal; explicitlyEnded = child.stdin.writableEnded;
+      counts.active--;
+      send(ws, { action: 'msg', type: 'runcommands', responseid: message.responseid, result: output });
+      resolve();
+    }));
+    // Exact native meshcore.js transport: keep stdin open and append its exit.
+    // Closing stdin here would hide the missing blank-line framing regression.
+    child.stdin.write(message.cmds + '\r\nexit\r\n');
+  } });
+  const marker = 'ABIT_OPEN_STDIN_ENVELOPE_OK';
+  const command = renderDeviceNodeCommand({
+    platform: 'win32', args: ['--input-type=commonjs', '-e', "process.stdout.write('" + marker + "\\n')"],
+    missingOutput: 'SYNTHETIC_NODE_REQUIRED', invalidOutput: 'SYNTHETIC_NODE_INVALID', unsupportedOutput: 'SYNTHETIC_NODE_UNSUPPORTED'
+  });
+  assert.ok(command.startsWith('& {\n') && command.endsWith('\n}'));
+  const result = await mesh.client().runCommand({ deviceId: nodeId('alice'), command, shell: 'powershell', timeoutMs: 15000 });
+  await closed;
+  assert.equal(nativeError, undefined);
+  assert.equal(exitCode, 0);
+  assert.equal(signal, null);
+  assert.equal(explicitlyEnded, false);
+  assert.equal(stderr, '');
+  assert.equal(result.output.trim(), marker);
+  assert.equal(mesh.counts.commands, 1);
 });

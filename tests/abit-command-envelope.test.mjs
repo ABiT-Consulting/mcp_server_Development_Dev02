@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { exec } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
+import { ensurePrivateDirectory } from '../src/abit-private-runtime.mjs';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 
-const { buildCommandEnvelope } = await import(process.env.ABIT_ENVELOPE_MODULE_PATH ? pathToFileURL(process.env.ABIT_ENVELOPE_MODULE_PATH).href : new URL('../src/abit-command-envelope.mjs', import.meta.url).href);
+const { buildCommandEnvelope, renderDeviceNodeCommand } = await import(process.env.ABIT_ENVELOPE_MODULE_PATH ? pathToFileURL(process.env.ABIT_ENVELOPE_MODULE_PATH).href : new URL('../src/abit-command-envelope.mjs', import.meta.url).href);
 const execute = promisify(exec);
 const isWindows = process.platform === 'win32';
 const shell = isWindows ? 'powershell' : 'bash';
@@ -345,3 +346,140 @@ for (const exitCode of [0, 7]) {
     assert.equal(replay.outputDrainTimedOut, true);
   });
 }
+
+
+// Runtime resolution tests own only temporary files and child-process environment.
+// They never install a runtime, edit machine PATH, or restart a device agent.
+const executeFile = promisify(execFile);
+function runtimeEnvironment(programFiles, lookupPath, extra = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['PATH','PROGRAMFILES','PROGRAMW6432','NODE_OPTIONS','NODE_PATH'].includes(key.toUpperCase())));
+  if (isWindows) Object.assign(env, { ProgramW6432: programFiles, ProgramFiles: programFiles, Path: lookupPath });
+  else env.PATH = lookupPath;
+  return { ...env, ...extra };
+}
+async function runtimeShellCommand(command, env) {
+  const executable = isWindows ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : '/bin/bash';
+  const parameters = isWindows ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] : ['--noprofile', '--norc', '-c', command];
+  const result = await executeFile(executable, parameters, { env, cwd: process.cwd(), timeout: 30000, maxBuffer: 1048576, windowsHide: true });
+  assert.equal(result.stderr.trim(), '');
+  return result.stdout.trim();
+}
+async function runtimeInvocation(args, env) {
+  return runtimeShellCommand(renderDeviceNodeCommand({
+    platform: process.platform, args,
+    missingOutput: 'RUNTIME_MISSING', invalidOutput: 'RUNTIME_INVALID', unsupportedOutput: 'RUNTIME_UNSUPPORTED'
+  }), env);
+}
+function runtimePayload(source, extra = []) {
+  return ['--input-type=commonjs', '-e', "eval(Buffer.from('" + Buffer.from(source).toString('base64') + "','base64').toString('utf8'))", ...extra];
+}
+
+test('runtime resolution retains compatible PATH fallback and isolates inherited Node options', async t => {
+  const root = await fixture(t), programFiles = path.join(root, 'No private runtime');
+  const poison = path.join(root, 'poison.cjs'), marker = path.join(root, 'must-not-run');
+  await fs.writeFile(poison, 'require("node:fs").writeFileSync(' + JSON.stringify(marker) + ',"bad");');
+  const originalPath = process.env.Path ?? process.env.PATH;
+  const env = runtimeEnvironment(programFiles, path.dirname(process.execPath), { NODE_OPTIONS: '--require=' + poison, NODE_PATH: root });
+  const data = JSON.parse(await runtimeInvocation(runtimePayload('console.log(JSON.stringify({executable:process.execPath,version:process.version,options:process.env.NODE_OPTIONS||null,nodePath:process.env.NODE_PATH||null}));'), env));
+  assert.equal(path.resolve(data.executable).toLowerCase(), path.resolve(process.execPath).toLowerCase());
+  assert.equal(data.version, process.version);
+  assert.equal(data.options, null);
+  assert.equal(data.nodePath, null);
+  assert.equal(process.env.Path ?? process.env.PATH, originalPath);
+  await assert.rejects(fs.access(marker));
+});
+
+test('runtime resolution returns a bounded missing-runtime result before running payload', async t => {
+  const root = await fixture(t), lookup = path.join(root, 'empty-path');
+  await fs.mkdir(lookup);
+  const result = await runtimeInvocation(runtimePayload('console.log("should-not-run")'), runtimeEnvironment(path.join(root, 'No private runtime'), lookup));
+  assert.equal(result, 'RUNTIME_MISSING');
+});
+
+test('runtime resolution prefers protected private Windows Node and preserves literal arguments', { skip: !isWindows }, async t => {
+  const root = await fixture(t), programFiles = path.join(root, "Program Files ' fixture");
+  const runtime = path.join(programFiles, 'ABiT Remote', 'runtime'), node = path.join(runtime, 'node.exe');
+  await fs.mkdir(runtime, { recursive: true });
+  await fs.copyFile(process.execPath, node);
+  ensurePrivateDirectory(root);
+  const literal = "literal $(not-executed) 'single' & spaces";
+  const env = runtimeEnvironment(programFiles, path.dirname(process.execPath));
+  const data = JSON.parse(await runtimeInvocation(runtimePayload(
+    "const cp=require('node:child_process');const next=cp.spawnSync('node.exe',['--input-type=commonjs','-p','process.execPath'],{encoding:'utf8',windowsHide:true});console.log(JSON.stringify({executable:process.execPath,version:process.version,literal:process.argv[1],child:next.stdout.trim(),childStatus:next.status}));",
+    [literal]
+  ), env));
+  assert.equal(path.resolve(data.executable).toLowerCase(), node.toLowerCase());
+  assert.equal(data.version, process.version);
+  assert.equal(data.literal, literal);
+  assert.equal(data.childStatus, 0);
+  assert.equal(path.resolve(data.child).toLowerCase(), node.toLowerCase());
+});
+
+test('runtime resolution refuses a partial or unusable private Windows runtime despite working PATH Node', { skip: !isWindows }, async t => {
+  const root = await fixture(t), programFiles = path.join(root, 'Program Files');
+  const runtime = path.join(programFiles, 'ABiT Remote', 'runtime');
+  await fs.mkdir(runtime, { recursive: true });
+  ensurePrivateDirectory(root);
+  const env = runtimeEnvironment(programFiles, path.dirname(process.execPath));
+  assert.equal(await runtimeInvocation(runtimePayload('console.log("should-not-run")'), env), 'RUNTIME_INVALID');
+  await fs.writeFile(path.join(runtime, 'node.exe'), 'not an executable');
+  ensurePrivateDirectory(root);
+  assert.equal(await runtimeInvocation(runtimePayload('console.log("should-not-run")'), env), 'RUNTIME_INVALID');
+});
+
+test('runtime resolution rejects a linked private Windows directory without using fallback', { skip: !isWindows }, async t => {
+  const root = await fixture(t), programFiles = path.join(root, 'Program Files');
+  const target = path.join(root, 'linked-target'), runtime = path.join(programFiles, 'ABiT Remote', 'runtime');
+  await fs.mkdir(target, { recursive: true });
+  await fs.mkdir(path.dirname(runtime), { recursive: true });
+  await fs.copyFile(process.execPath, path.join(target, 'node.exe'));
+  ensurePrivateDirectory(root);
+  await fs.symlink(target, runtime, 'junction');
+  const result = await runtimeInvocation(runtimePayload('console.log("should-not-run")'), runtimeEnvironment(programFiles, path.dirname(process.execPath)));
+  assert.equal(result, 'RUNTIME_INVALID');
+});
+
+test('runtime resolution checks actual POSIX probe output and the Node22.13 compatibility boundary', { skip: isWindows }, async t => {
+  const root = await fixture(t), lookup = path.join(root, 'node-path');
+  await fs.mkdir(lookup);
+  await fs.writeFile(path.join(lookup, 'node'), '#!/bin/sh\nif [ "$1" = "--input-type=commonjs" ] && [ "$2" = "-p" ] && [ "$3" = "process.version" ]; then printf "%s\\n" "$ABIT_TEST_NODE_VERSION"; else printf "%s\\n" "PAYLOAD_EXECUTED"; fi\n', { mode: 0o700 });
+  for (const [version, expected] of [['v20.99.0','RUNTIME_UNSUPPORTED'], ['v22.12.9','RUNTIME_UNSUPPORTED'], ['invalid-version','RUNTIME_INVALID'], ['v22x13y0','RUNTIME_INVALID'], ['v22.13.0','PAYLOAD_EXECUTED'], ['v24.24.0','PAYLOAD_EXECUTED']]) {
+    assert.equal(await runtimeInvocation(['--version'], runtimeEnvironment('', lookup, { ABIT_TEST_NODE_VERSION: version })), expected);
+  }
+});
+
+
+test('runtime resolution keeps staged file workers and their receipts on the private Windows executable', { skip: !isWindows }, async t => {
+  const root = await fixture(t), programFiles = path.join(root, 'Private Program Files');
+  const runtime = path.join(programFiles, 'ABiT Remote', 'runtime'), executable = path.join(runtime, 'node.exe');
+  await fs.mkdir(runtime, { recursive: true });
+  await fs.copyFile(process.execPath, executable);
+  ensurePrivateDirectory(root);
+  // Keep Windows built-ins available while omitting every global Node directory.
+  const systemPath = [path.join(process.env.SystemRoot, 'System32'), path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
+  const env = runtimeEnvironment(programFiles, systemPath);
+  const output = path.join(root, 'worker-result.json');
+  const command = 'const value={executable:process.execPath,version:process.version};require("node:fs").writeFileSync(' + JSON.stringify(output) + ',JSON.stringify(value));console.log(JSON.stringify(value));';
+  const job = buildCommandEnvelope({ jobId: 'private-worker', command, shell: 'node', platform: 'win32', journalDirectory: path.join(root, 'jobs'), timeoutMs: 10000, staged: true });
+  const prepared = job.parsePrepare(await runtimeShellCommand(job.prepareCommand, env));
+  assert.equal(prepared.status, 'prepared', JSON.stringify(prepared));
+  for (const file of job.stagedFiles) await fs.writeFile(prepared.files.find(value => value.kind === file.kind).path, file.content, { mode: 0o600 });
+  const started = job.parse(await runtimeShellCommand(job.command, env));
+  assert.equal(started.status, 'running');
+  let result;
+  const deadline = Date.now() + 15000;
+  do {
+    result = job.parse(await runtimeShellCommand(job.statusCommand, env));
+    if (terminal.has(result.status)) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.exitCode, 0);
+  const evidence = JSON.parse(await fs.readFile(output, 'utf8'));
+  assert.equal(path.resolve(evidence.executable).toLowerCase(), executable.toLowerCase());
+  assert.equal(evidence.version, process.version);
+  assert.deepEqual(JSON.parse(result.output.trim()), evidence);
+  const cancel = job.parse(await runtimeShellCommand(job.cancelCommand, env));
+  assert.equal(cancel.status, 'completed');
+  assert.equal(cancel.replayed, true);
+});

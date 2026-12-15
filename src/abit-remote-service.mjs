@@ -9,9 +9,6 @@ export const MAX_FILE_BYTES = 1024 * 1024;
 export function publicError(error) {
   return { code: /^[A-Z_0-9]+$/.test(error?.code || '') ? error.code : 'OPERATION_FAILED', message: redactOutput(String(error?.message || 'The operation did not complete')).slice(0, 600) };
 }
-export function nodeCommand(source) {
-  return 'node -e "eval(Buffer.from(\'' + Buffer.from(source, 'utf8').toString('base64') + '\',\'base64\').toString(\'utf8\'))"';
-}
 export function inferPlatform(device) {
   const description = String(device.osdesc || device.os || '').toLowerCase();
   if (description.includes('windows') || [3, 4, 43, 44].includes(device.agent?.id)) return 'win32';

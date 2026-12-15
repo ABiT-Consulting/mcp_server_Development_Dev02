@@ -165,3 +165,16 @@ test('CLI failures and unsupported plaintext credential arguments reveal no cred
     noCredentialOutput(rejected.stdout + rejected.stderr);
   }
 });
+
+test('device pairing opt-in binds native admission and gateway to one private database',()=>{
+  assert.throws(()=>buildReleasePlan({devicePairing:true},{}),/requires the Google OIDC/);
+  assert.throws(()=>buildReleasePlan({devicePairing:'true'},environment),/explicit boolean/);
+  const disabled=buildReleasePlan({googleOidc:true},environment);
+  assert.equal(disabled.gatewayEnv.ABIT_DEVICE_PAIRING_ENABLED,undefined);
+  assert.equal(disabled.meshConfig.settings.abitDeviceAdmissionDatabase,undefined);
+  const enabled=buildReleasePlan({googleOidc:true,devicePairing:true},environment);
+  assert.equal(enabled.devicePairingConfigured,true);
+  assert.equal(enabled.gatewayEnv.ABIT_DEVICE_PAIRING_ENABLED,'1');
+  assert.equal(enabled.gatewayEnv.ABIT_MESH_CONFIG,path.join(enabled.output,'config.json'));
+  assert.equal(enabled.meshConfig.settings.abitDeviceAdmissionDatabase,path.join(enabled.gatewayEnv.ABIT_RUNTIME_DIR,'auth.sqlite'));
+});

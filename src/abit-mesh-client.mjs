@@ -267,6 +267,14 @@ export class MeshClient {
     return { granted: true };
   }
 
+  async createDeviceGroup({ name, description }) {
+    if (typeof name !== 'string' || name.length < 1 || name.length > 128 || /[\x00-\x1f\x7f]/.test(name) ||
+        typeof description !== 'string' || !/^ABIT-PAIRING\/v1:[0-9a-f-]{36}$/.test(description)) throw fail('INVALID_ARGUMENT', 'Invalid private device group.');
+    const result = await this.#request({ action: 'createmesh', meshname: name, desc: description, meshtype: 2 }, { mutation: true });
+    if (result.result !== 'ok' || typeof result.meshid !== 'string' || !/^mesh\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(result.meshid)) throw fail('PAIRING_GROUP_UNCONFIRMED', 'MeshCentral did not confirm the private device group.');
+    return { groupId: result.meshid };
+  }
+
   async listDevices() {
     const data = await this.#request({ action: 'nodes' });
     if (!data.nodes || typeof data.nodes !== 'object' || Array.isArray(data.nodes)) throw fail('PROTOCOL_ERROR', 'MeshCentral returned an invalid device list.');
@@ -283,7 +291,7 @@ export class MeshClient {
     if (!Array.isArray(data.meshes)) throw fail('PROTOCOL_ERROR', 'MeshCentral returned an invalid group list.');
     return data.meshes.map(group => ({
       _id: group._id, name: group.name, desc: group.desc, mtype: group.mtype,
-      links: group.links
+      links: group.links, creatorid: group.creatorid, creatorname: group.creatorname
     }));
   }
   async runCommand({ deviceId, command, shell = 'auto', runAsUser = 0, timeoutMs = this.#timeout }) {

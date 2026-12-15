@@ -156,7 +156,7 @@
     $('deviceRows').replaceChildren(rows); $('deviceCards').replaceChildren(cards);
     $('deviceTablePanel').hidden = !selected.length || state.layout !== 'list';
     $('deviceCards').hidden = !selected.length || state.layout !== 'cards';
-    setEmpty('devices', !selected.length, all.length ? 'No matching devices' : 'No devices yet', all.length ? 'Try another name, operating system or connection filter.' : 'Open the remote console to add an authorized Windows or Linux device.');
+    setEmpty('devices', !selected.length, all.length ? 'No matching devices' : 'No devices yet', all.length ? 'Try another name, operating system or connection filter.' : 'Add a server to your ABiT account.');
     $('emptyAddDevice').hidden = all.length > 0;
   }
   function renderJobs() {

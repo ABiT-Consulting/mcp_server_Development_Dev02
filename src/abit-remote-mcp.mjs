@@ -28,7 +28,7 @@ export function createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,native
   register('write_text_file','Create or replace a text file on the selected device as a tracked job. Use expected_sha256 from a fresh read or new for an absent path. Existing files get a backup. Verify the job result before claiming success.',{
     device_id:device,request_id:request,path:z.string().min(1).max(4096),content:z.string().max(MAX_FILE_BYTES),expected_sha256:z.union([z.literal('new'),z.string().regex(/^[a-f0-9]{64}$/)])
   },false,input=>service.writeFile(ctx,input));
-  register('run_shell','Submit a privileged command on the selected server and return a durable job ID. This can change the whole server within its agent OS permissions. Retrieve get_job; a successful submission is not completed execution. Requires Node 22+ on the target. No automatic retries after uncertain execution.',{
+  register('run_shell','Submit a privileged command on the selected server and return a durable job ID. This can change the whole server within its agent OS permissions. Retrieve get_job; a successful submission is not completed execution. Uses the managed private runtime installed by ABiT setup; legacy devices require a compatible Node 22.13+ runtime. No automatic retries after uncertain execution.',{
     device_id:device,request_id:request,command:z.string().min(1).max(65536),shell:z.enum(['auto','powershell','bash','cmd']).default('auto'),
     timeout_ms:z.number().int().min(1000).max(3600000).default(60000),max_output_bytes:z.number().int().min(1024).max(1048576).default(131072),label:z.string().max(120).optional()
   },false,input=>service.submitShell(ctx,input));

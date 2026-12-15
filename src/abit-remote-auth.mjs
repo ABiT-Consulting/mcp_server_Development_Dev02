@@ -2,6 +2,7 @@ import express from 'express';
 import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './abit-google-signin.mjs';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { createOwnerInvitation } from './abit-remote-invitation.mjs';
+import { createDevicePairing } from './abit-device-pairing.mjs';
 import { createMeshInvitationBackend, INVITED_GROUP_RIGHTS } from './abit-mesh-invitation.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -54,7 +55,7 @@ function privateKey(path, dbPath) {
  */
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
-  googleClientId, googleMesh, onSessionEnded,
+  googleClientId, googleMesh, onSessionEnded, devicePairing,
   allowedRedirectUris = [], now = () => Date.now(),
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -217,7 +218,7 @@ export function createRemoteAuth({
       '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>' + (googleClientId ? '</details>' : '')));
   }
 
-  function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p>')); }
+  function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p><p><a href="/login">Open Sign in again</a></p>')); }
   function readGrant(gid) {
     const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
     if (!grant || grant.revoked || grant.expires_at <= time() || grant.resource !== resource || grant.scope !== SCOPE) throw new InvalidGrantError('Grant is unavailable');
@@ -370,6 +371,21 @@ export function createRemoteAuth({
     consumeLoginForm, currentSessionId: req => sessionRecord(req)?.sid || null,
     finishLogin, showLogin, safeError
   }) : null;
+  let pairing = null;
+  try {
+    pairing = devicePairing ? createDevicePairing({
+    db, dbPath: databasePath, encrypt, decrypt, time,
+    publicUrl: origin, meshBaseUrl, tlsCa,
+    authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
+    resolveDashboardSession(sid, userId) {
+      const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=?').get(sid, userId);
+      return row && row.expires_at > time() ? principal(row, 'session', 'dashboard') : null;
+    },
+    artifacts: devicePairing.artifacts, backend: devicePairing.backend
+    }) : null;
+  } catch (error) {
+    enrollment.close(); db.close(); key.fill(0); throw error;
+  }
   function install(app) {
     if (installed || closed) throw new Error('Auth can be installed once on an open instance');
     installed = true;
@@ -494,6 +510,7 @@ export function createRemoteAuth({
       res.redirect(303, '/login');
     });
     app.use(forms);
+    if (pairing) app.use(pairing.router);
     app.use(mcpAuthRouter({
       provider, issuerUrl: issuer, resourceServerUrl: new URL(resource),
       scopesSupported: [SCOPE], resourceName: 'ABiT Remote Platform',
@@ -502,7 +519,7 @@ export function createRemoteAuth({
   }
   cleanup();
   return {
-    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
-    close() { if (!closed) { closed = true; enrollment.close(); db.close(); key.fill(0); } }
+    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing,
+    close() { if (!closed) { closed = true; pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
   };
 }

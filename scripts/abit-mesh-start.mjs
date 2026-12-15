@@ -11,6 +11,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MESH_SECURITY_PATCH, MeshSecurityPatchError, verifySecurityPatch } from './abit-mesh-security-patch.mjs';
 import { MESH_OIDC_PATCH, MeshOidcPatchError, verifyOidcPatch } from './abit-mesh-oidc-patch.mjs';
 
+import { MESH_DEVICE_ADMISSION_PATCH, verifyDeviceAdmissionPatch } from './abit-mesh-device-admission-patch.mjs';
+import admission from '../src/abit-device-admission.cjs';
+
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MESH_VERSION = '1.3.2';
 const WINDOWS_PINS = { 'node-windows': '1.0.0-beta.8', 'loadavg-windows': '1.1.1' };
@@ -51,6 +54,14 @@ async function verifyGoogleOidcEntry(meshEntry, oidcVerifier) {
   }
   return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
 }
+async function verifyDeviceAdmissionEntry(meshEntry, databasePath, verifier, registryVerifier) {
+  const result = await verifier({ meshRoot: path.dirname(meshEntry) });
+  if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_DEVICE_ADMISSION_PATCH.patchedSha256 || result.guardSha256 !== MESH_DEVICE_ADMISSION_PATCH.guardSha256) fail('MESH_ADMISSION_PATCH_REQUIRED', 'Apply the reviewed native admission patch before device pairing.');
+  assertNoLinks(databasePath);
+  const registry = registryVerifier(databasePath);
+  if (registry?.ready !== true || registry.schema !== 1) fail('MESH_ADMISSION_REGISTRY_REQUIRED', 'Initialize the private admission registry before startup.');
+  return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256, guardSha256: result.guardSha256 };
+}
 function normalized(value) {
   if (Array.isArray(value)) return value.map(normalized);
   if (!value || typeof value !== 'object') return value;
@@ -69,20 +80,37 @@ function assertNoLinks(target) {
     current = path.dirname(current);
   }
 }
+export function windowsPrivateAclVerifierSource() {
+  return String.raw`function Assert-AbitPrivateAcl($acl) {
+ $identity=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ $allowed=@($identity,'S-1-5-18','S-1-5-32-544')
+ if($null -eq $acl -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $identity){throw 'Private owner mismatch'}
+ $descriptor=New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(),0)
+ if($null -eq $descriptor.DiscretionaryAcl){throw 'Null private DACL'}
+ $allows=0
+ foreach($rule in $acl.Access){
+  if($rule.AccessControlType -eq 'Allow'){
+   $allows++
+   if($allowed -notcontains $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value){throw 'Nonprivate ACL'}
+  }
+ }
+ if($allows -lt 1){throw 'Empty private allowlist'}
+}`;
+}
+
 export function assertPrivateMeshDirectory(directory) {
   assertNoLinks(directory);
   if (!fs.lstatSync(directory).isDirectory()) fail('PRIVATE_PATH_REQUIRED', 'Mesh datapath must be an existing private directory.');
   if (process.platform === 'win32') {
     const script = [
-      "$ErrorActionPreference='Stop'",
+      "$ErrorActionPreference='Stop'", windowsPrivateAclVerifierSource(),
       "$root=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PATH__'))",
-      "$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')",
       "$queue=New-Object 'System.Collections.Generic.Stack[string]'; $queue.Push($root); $count=0",
       "while($queue.Count -gt 0){",
       " $item=Get-Item -LiteralPath ($queue.Pop()) -Force; $count++; if($count -gt 100000){throw 'Private tree limit'}",
       " if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Reparse point'}",
       " $acl=Get-Acl -LiteralPath $item.FullName",
-      " foreach($rule in $acl.Access){if($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value){throw 'Nonprivate ACL'}}",
+      " Assert-AbitPrivateAcl $acl",
       " if($item.PSIsContainer){foreach($child in Get-ChildItem -LiteralPath $item.FullName -Force){$queue.Push($child.FullName)}}",
       "}", "'private-acl-verified'"
     ].join('\n').replace('__PATH__', Buffer.from(directory, 'utf8').toString('base64'));
@@ -168,7 +196,13 @@ export function validateMeshConfiguration(input, dataPath) {
     if (domain.auth || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
   }
   if (googleOidc && domains['']?.newaccounts !== false) fail('GOOGLE_OIDC_CONFIG', 'Public password registration must remain disabled.');
-  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc };
+  let deviceAdmissionDatabase;
+  if (has(s.abitdeviceadmissiondatabase)) {
+    if (typeof s.abitdeviceadmissiondatabase !== 'string' || !path.isAbsolute(s.abitdeviceadmissiondatabase) || path.basename(s.abitdeviceadmissiondatabase) !== 'auth.sqlite') fail('MESH_ADMISSION_CONFIG', 'Admission must use the absolute private gateway auth.sqlite path.');
+    deviceAdmissionDatabase = path.resolve(s.abitdeviceadmissiondatabase);
+    assertNoLinks(deviceAdmissionDatabase);
+  }
+  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc, ...(deviceAdmissionDatabase ? { deviceAdmissionDatabase } : {}) };
 }
 function packageMetadata(name, from) {
   const requireFrom = createRequire(from);
@@ -201,7 +235,7 @@ export function inspectMeshDependencies({ root = repository, platform = process.
   }
   return { meshEntry: path.join(path.dirname(mesh.filename), 'meshcentral.js'), meshVersion: mesh.version, checkedDependencyCount: Object.keys(required).length };
 }
-export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch } = {}) {
+export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   if (Object.keys(env).some(name => /^meshcentral_/i.test(name))) fail('ENV_OVERRIDE_DENIED', 'MeshCentral environment overrides must be moved into the reviewed configuration before startup.');
   if (typeof configPath !== 'string' || !configPath.trim() || /[\0\r\n]/.test(configPath)) fail('CONFIG_REQUIRED', 'Specify --config or ABIT_MESH_CONFIG with the private config.json path.');
@@ -216,13 +250,15 @@ export async function preflightMesh({ configPath, root = repository, platform = 
   if (!fs.existsSync(dependencies.meshEntry)) fail('DEPENDENCY_MISSING', 'The pinned MeshCentral entry point is unavailable.');
   const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
   const oidcPatch = details.googleOidc ? await verifyGoogleOidcEntry(dependencies.meshEntry, oidcVerifier) : undefined;
-  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}) };
+  const admissionPatch = details.deviceAdmissionDatabase ? await verifyDeviceAdmissionEntry(dependencies.meshEntry, details.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier) : undefined;
+  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}), ...(admissionPatch ? { admissionPatch } : {}) };
 }
-export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch } = {}) {
+export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
   await verifyMeshEntry(plan.meshEntry, securityVerifier);
   if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
+  if (plan.deviceAdmissionDatabase) await verifyDeviceAdmissionEntry(plan.meshEntry, plan.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier);
   const args = ['--disable-proto=delete', plan.meshEntry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
   return new Promise((resolve, reject) => {
     let child;

@@ -5,6 +5,7 @@ import { readFile, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { chromium } from 'playwright';
+import { renderDeviceConnect } from '../src/abit-remote-connect.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const me = { userId: 'user/test/operator', displayName: 'QA Operator', email: 'operator@example.invalid', csrf: 'fixture-csrf-not-a-real-token', version: '0.1.0-candidate', monthlyToolCallLimit: null };
@@ -18,12 +19,18 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const fixtureJob = (overrides = {}) => ({ jobId: 'job-fixture-1', deviceId: devices[0].deviceId, requestId: 'fixture-request-1', kind: 'command', label: 'Fixture connectivity check', state: 'running', createdAt: at, startedAt: at, finishedAt: null, updatedAt: at, expiresAt: '2026-12-14T09:41:00.000Z', terminal: false, reconciliationRequired: false, ...overrides });
 let browser, server, base;
 before(async () => {
-  const [html, js] = await Promise.all([
+  const [html, js, connectJs] = await Promise.all([
     readFile(path.join(root, 'src/abit-remote-ui.html')),
-    readFile(path.join(root, 'src/abit-remote-ui.js'))
+    readFile(path.join(root, 'src/abit-remote-ui.js')),
+    readFile(path.join(root, 'src/abit-remote-connect.js'))
   ]);
   server = createServer((req, res) => {
-    if (req.url === '/' || req.url === '/assets/app.js') {
+    if (req.url === '/connect') {
+      res.setHeader('Content-Type','text/html; charset=utf-8');
+      res.end(renderDeviceConnect({publicUrl:'https://mcp.example.test',principal:me,enabled:true,googleEnabled:true}));
+    } else if (req.url === '/assets/connect.js') {
+      res.setHeader('Content-Type','text/javascript; charset=utf-8');res.end(connectJs);
+    } else if (req.url === '/' || req.url === '/assets/app.js') {
       res.setHeader('Content-Type', req.url === '/' ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       res.end(req.url === '/' ? html : js);
@@ -91,7 +98,7 @@ test('desktop inventory, truthful counts, filters and local theme render without
   assert.match(await page.locator('#limitLabel').textContent(), /No monthly call cap/);
   assert.equal(await page.locator('#deviceRows tr').count(), 3);
   assert.equal(await page.locator('#deviceRows tr').nth(2).locator('button').isDisabled(), true);
-  assert.equal(await page.locator('#addDeviceButton').getAttribute('href'), '/console/');
+  assert.equal(await page.locator('#addDeviceButton').getAttribute('href'), '/connect');
   assert.equal(fixture.requests.filter(item => ['/api/jobs', '/api/audit'].includes(item.path)).length, 0);
   await page.locator('#deviceFilter').selectOption('online');
   assert.equal(await page.locator('#deviceRows tr').count(), 2);
@@ -269,4 +276,27 @@ test('session expiry shows sign-in and removes actionable stale inventory', asyn
   assert.equal(await page.locator('#metricTotal').textContent(), '—');
   assert.equal(fixture.requests.some(entry => entry.method === 'POST'), false);
   assert.deepEqual(fixture.errors, []);
+});
+
+test('server onboarding command copies correctly and remains usable on a narrow screen',async t=>{
+  const context=await browser.newContext({viewport:{width:390,height:844},permissions:['clipboard-read','clipboard-write']});
+  t.after(()=>context.close());
+  const page=await context.newPage(),errors=[],external=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await context.route('**/*',route=>{
+    if(new URL(route.request().url()).origin!==base){external.push(route.request().url());return route.abort();}
+    return route.continue();
+  });
+  await page.goto(base+'/connect');
+  assert.equal(await page.locator('h1').textContent(),'Connect a server');
+  const command="irm -ErrorAction Stop 'https://mcp.example.test/install/windows.ps1' | iex";
+  assert.equal(await page.locator('#installCommand').inputValue(),command);
+  assert.equal(await page.locator('#installCommand').getAttribute('readonly'),'');
+  assert.match(await page.locator('.account').textContent(),/operator@example.invalid/);
+  await assertFits(page);
+  await page.locator('#copyCommand').click();
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),command);
+  await page.setViewportSize({width:1440,height:960});
+  await assertFits(page);
+  assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
 });

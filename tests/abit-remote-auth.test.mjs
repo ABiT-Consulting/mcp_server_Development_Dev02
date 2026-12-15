@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -630,4 +630,68 @@ test('revoked setup approver session fails closed before account creation and ca
   assert.equal(result.status, 502); assert.equal(f.setupProvisioned.length, 0);
   assert.equal((await f.call('/setup', { method: 'POST', jar: owner, form: { csrf, password: ownerPassword, passwordConfirm: ownerPassword } })).status, 403);
   assert.equal((await f.call('/session', { jar: owner })).status, 401);
+});
+
+test('device pairing uses the real auth session and rejects approval after account switching', async t => {
+  const assets=mkdtempSync(join(tmpdir(),'abit-auth-pairing-')), agent=Buffer.alloc(1024,4);
+  const nativePath=join(assets,'agent.exe');writeFileSync(nativePath,agent);
+  t.after(()=>rmSync(assets,{recursive:true,force:true}));
+  let groupCount=0;
+  const f=await fixture(t,{
+    publicUrl:'https://mcp.example.test',
+    devicePairing:{
+      artifacts:{
+        nativeAgent:{path:nativePath,size:agent.length,sha384:createHash('sha384').update(agent).digest('hex')},
+        bootstrap:{url:'https://mcp.example.test/install/windows-bootstrap.ps1',sha256:'a'.repeat(64)},
+        nodeRuntime:{version:'24.24.0',url:'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip',sha256:'97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'}
+      },
+      backend:{
+        async provision(input){
+          groupCount++;
+          const groupId='mesh//'+Buffer.alloc(48,groupCount).toString('base64');
+          input.onGroupCreated(groupId);
+          const settings=Buffer.from('synthetic native package '+groupCount);
+          return {groupId,ownerUserId:input.userId,settingsBase64:settings.toString('base64'),settingsSha384:createHash('sha384').update(settings).digest('hex')};
+        },
+        async checkOnline(){return {online:false};}
+      }
+    }
+  });
+  const jar=new Map();
+  await login(f,jar,'alice','/pair/approve');
+  async function challenge(){
+    const response=await f.call('/pair/device/start',{method:'POST',headers:{Origin:''},json:{hostname:'TEST-SERVER',platform:'win32',architecture:'x64'}});
+    assert.equal(response.status,201,response.text);return response.data;
+  }
+  const first=await challenge(), form=await f.call('/pair/approve?code='+first.userCode,{jar});
+  assert.equal(form.status,200,form.text);
+  assert.match(form.text,/alice@example.invalid/);
+  assert.equal(form.headers.get('referrer-policy'),'same-origin');
+  const decision=await f.call('/pair/approve',{method:'POST',jar,form:{
+    csrf:hidden(form.text,'csrf'),sessionId:hidden(form.text,'sessionId'),userCode:first.userCode,decision:'approve'
+  }});
+  assert.equal(decision.status,200,decision.text);
+  const packageReply=await f.call('/pair/device/package',{method:'POST',headers:{Origin:'',Authorization:'Bearer '+first.deviceToken},json:{pairingId:first.pairingId}});
+  assert.equal(packageReply.status,200,packageReply.text);
+  assert.equal(packageReply.data.ownerUserId,'user//alice');
+  assert.doesNotMatch(packageReply.text,/synthetic-mesh-cookie|csrf|auth.key/);
+  f.restart();
+  const replay=await f.call('/pair/device/package',{method:'POST',headers:{Origin:'',Authorization:'Bearer '+first.deviceToken},json:{pairingId:first.pairingId}});
+  assert.equal(replay.status,409,replay.text);
+  const second=await challenge(), staleForm=await f.call('/pair/approve?code='+second.userCode,{jar});
+  await login(f,jar,'bob','/pair/approve');
+  const stale=await f.call('/pair/approve',{method:'POST',jar,form:{
+    csrf:hidden(staleForm.text,'csrf'),sessionId:hidden(staleForm.text,'sessionId'),userCode:second.userCode,decision:'approve'
+  }});
+  assert.equal(stale.status,403,stale.text);
+  assert.equal(groupCount,1);
+  const fresh=await f.call('/pair/approve?code='+second.userCode,{jar});
+  const secondDecision=await f.call('/pair/approve',{method:'POST',jar,form:{
+    csrf:hidden(fresh.text,'csrf'),sessionId:hidden(fresh.text,'sessionId'),userCode:second.userCode,decision:'approve'
+  }});
+  assert.equal(secondDecision.status,200,secondDecision.text);
+  await login(f,jar,'alice','/pair/approve');
+  const expiredOwner=await f.call('/pair/device/package',{method:'POST',headers:{Origin:'',Authorization:'Bearer '+second.deviceToken},json:{pairingId:second.pairingId}});
+  assert.equal(expiredOwner.status,409,expiredOwner.text);
+  assert.equal(expiredOwner.data.error.code,'PAIRING_APPROVAL_SESSION_EXPIRED');
 });

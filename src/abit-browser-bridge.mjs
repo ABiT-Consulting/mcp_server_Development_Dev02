@@ -2,7 +2,6 @@ import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
-import {nodeCommand} from './abit-remote-service.mjs';
 
 const workerSource=readFileSync(fileURLToPath(new URL('./abit-browser-worker.mjs',import.meta.url)),'utf8');
 const workerHash=createHash('sha256').update(workerSource).digest('hex');

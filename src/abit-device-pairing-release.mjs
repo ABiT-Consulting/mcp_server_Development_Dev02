@@ -1,0 +1,66 @@
+import { readFileSync, lstatSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { preflightMesh } from '../scripts/abit-mesh-start.mjs';
+
+const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const WINDOWS_AGENT_PIN = Object.freeze({
+  tag: 'legacy-1.2.6', filename: 'MeshService64.exe', size: 3444736,
+  sha384: '319d3ad514173be85838bf7ba5995e11671d8f8e6df8e51b74c8304c3caf70e754e69db74b1baec1a6430ece213ab293'
+});
+export const WINDOWS_NODE_PIN = Object.freeze({
+  version: '24.24.0', url: 'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip',
+  sha256: '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
+});
+const hash = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
+const samePath = (a, b) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+function fail() { throw new Error('Device pairing requires the reviewed Mesh admission configuration, Google sign-in and pinned installation artifacts.'); }
+function regular(filename, maximum) {
+  for (let current = path.resolve(filename); current !== path.dirname(current); current = path.dirname(current)) {
+    if (existsSync(current) && lstatSync(current).isSymbolicLink()) fail();
+  }
+  const stat = lstatSync(filename);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1 || stat.size > maximum) fail();
+  return readFileSync(filename);
+}
+function normalize(value) {
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.toLowerCase(), normalize(item)]));
+  return value;
+}
+export function renderWindowsInstaller(source, publicUrl) {
+  const origin = new URL(publicUrl);
+  if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash || /['\r\n\0]/.test(origin.origin)) fail();
+  const marker = "$script:AbitPublicOrigin='https://mcp.abit.ai'";
+  if (source.indexOf(marker) < 0 || source.indexOf(marker) !== source.lastIndexOf(marker)) fail();
+  return source.replace(marker, "$script:AbitPublicOrigin='" + origin.origin + "'");
+}
+export async function loadDevicePairingRelease({
+  publicUrl, runtimeDirectory, meshConfigPath, googleClientId, meshBaseUrl, meshAgentBaseUrl, root = repository
+}) {
+  if (typeof meshConfigPath !== 'string' || !path.isAbsolute(meshConfigPath) || typeof googleClientId !== 'string' || !runtimeDirectory) fail();
+  const plan = await preflightMesh({ configPath: meshConfigPath, root });
+  const config = normalize(JSON.parse(regular(meshConfigPath, 1048576).toString('utf8')));
+  const databasePath = path.join(path.resolve(runtimeDirectory), 'auth.sqlite');
+  if (!plan.googleOidc || plan.publicUrl !== new URL(publicUrl).origin ||
+      typeof config.settings?.abitdeviceadmissiondatabase !== 'string' || !samePath(config.settings.abitdeviceadmissiondatabase, databasePath) ||
+      config.domains?.console?.authstrategies?.oidc?.client?.client_id !== googleClientId) fail();
+  const web = new URL(meshBaseUrl), agent = new URL(meshAgentBaseUrl);
+  if (![web, agent].every(url => url.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(url.hostname) && url.pathname === '/console/' && !url.username && !url.password && !url.search && !url.hash) ||
+      Number(web.port) !== plan.meshPort || Number(agent.port) !== plan.agentPort) fail();
+  const nativePath = path.join(plan.dataPath, 'agentbuilds', WINDOWS_AGENT_PIN.tag, WINDOWS_AGENT_PIN.filename);
+  const nativeBytes = regular(nativePath, WINDOWS_AGENT_PIN.size);
+  if (nativeBytes.length !== WINDOWS_AGENT_PIN.size || hash('sha384', nativeBytes) !== WINDOWS_AGENT_PIN.sha384) fail();
+  const bootstrapBytes = regular(path.join(root, 'scripts', 'abit-device-bootstrap.ps1'), 256 * 1024);
+  const installer = renderWindowsInstaller(regular(path.join(root, 'scripts', 'abit-connect-windows.ps1'), 256 * 1024).toString('utf8'), publicUrl);
+  return Object.freeze({
+    verified: true, publicUrl: plan.publicUrl, databasePath,
+    artifacts: Object.freeze({
+      nativeAgent: Object.freeze({path: nativePath, sha384: WINDOWS_AGENT_PIN.sha384, size: WINDOWS_AGENT_PIN.size}),
+      bootstrap: Object.freeze({url: plan.publicUrl + '/install/windows-bootstrap.ps1', sha256: hash('sha256', bootstrapBytes)}),
+      nodeRuntime: WINDOWS_NODE_PIN
+    }),
+    installer, bootstrapBytes
+  });
+}

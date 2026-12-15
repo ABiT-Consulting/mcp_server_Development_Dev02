@@ -287,3 +287,73 @@ test('Google launch rechecks hardening and never starts after failed source veri
   await assert.rejects(launchMesh(plan, { ...options, oidcVerifier: async () => { throw new Error('synthetic-private-value'); } }), error => error.code === 'MESH_OIDC_PATCH_FAILED' && !error.message.includes('synthetic'));
   assert.equal(spawned, false);
 });
+
+test('device admission preparation is structural but startup requires exact source, helper and registry', async () => {
+  const { MESH_DEVICE_ADMISSION_PATCH } = await import('../scripts/abit-mesh-device-admission-patch.mjs');
+  const databasePath = path.join(directory, 'gateway', 'auth.sqlite');
+  const config = changed(value => { value.settings.abitDeviceAdmissionDatabase = databasePath; });
+  assert.equal(validateMeshConfiguration(config, directory).deviceAdmissionDatabase, databasePath);
+  for (const target of ['relative/auth.sqlite', path.join(directory, 'arbitrary.sqlite')]) {
+    const bad = structuredClone(config); bad.settings.abitDeviceAdmissionDatabase = target;
+    assert.throws(() => validateMeshConfiguration(bad, directory), { code: 'MESH_ADMISSION_CONFIG' });
+  }
+  const previous = fs.readFileSync(configPath); fs.writeFileSync(configPath, JSON.stringify(config));
+  const verified = async () => ({ ...MESH_DEVICE_ADMISSION_PATCH, state: 'patched', sourceSha256: MESH_DEVICE_ADMISSION_PATCH.patchedSha256 });
+  const base = { configPath, platform: 'linux', env: {}, privacyCheck() {}, lookup: lookup(), securityVerifier: verifiedPatch, admissionVerifier: verified, admissionRegistryVerifier: file => { assert.equal(file, databasePath); return { ready: true, schema: 1 }; } };
+  try {
+    const plan = await preflightMesh(base);
+    assert.equal(plan.deviceAdmissionDatabase, databasePath);
+    assert.equal(plan.admissionPatch.guardSha256, MESH_DEVICE_ADMISSION_PATCH.guardSha256);
+    await assert.rejects(preflightMesh({ ...base, admissionVerifier: async () => ({ ...(await verified()), guardSha256: '0'.repeat(64) }) }), { code: 'MESH_ADMISSION_PATCH_REQUIRED' });
+    await assert.rejects(preflightMesh({ ...base, admissionRegistryVerifier: () => ({ ready: false, schema: 1 }) }), { code: 'MESH_ADMISSION_REGISTRY_REQUIRED' });
+    let spawned = false;
+    await assert.rejects(launchMesh(plan, { securityVerifier: verifiedPatch, admissionVerifier: verified, admissionRegistryVerifier: () => ({ ready: false }), spawnImpl: () => { spawned = true; } }), { code: 'MESH_ADMISSION_REGISTRY_REQUIRED' });
+    assert.equal(spawned, false);
+  } finally { fs.writeFileSync(configPath, previous); }
+});
+
+test('Windows private ACL validator rejects null/empty/public descriptors and foreign owner in memory', async () => {
+  const { windowsPrivateAclVerifierSource } = await import('../scripts/abit-mesh-start.mjs');
+  const source = windowsPrivateAclVerifierSource();
+  assert.match(source, /DiscretionaryAcl/); assert.match(source, /GetOwner/);
+  if (process.platform !== 'win32') return;
+  const { execFileSync } = await import('node:child_process');
+  const script = "$ErrorActionPreference='Stop'\n" + source + String.raw`
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent().User
+function New-FixtureAcl {
+ $a=New-Object Security.AccessControl.DirectorySecurity
+ $a.SetOwner($identity)
+ $a.SetAccessRuleProtection($true,$false)
+ return $a
+}
+function Add-FixtureAllow($a,$sid) {
+ $principal=New-Object Security.Principal.SecurityIdentifier($sid)
+ $rule=New-Object Security.AccessControl.FileSystemAccessRule($principal,'FullControl','Allow')
+ $a.AddAccessRule($rule)
+}
+function Assert-Rejected($a) {
+ $rejected=$false
+ try { Assert-AbitPrivateAcl $a } catch { $rejected=$true }
+ if(-not $rejected){throw 'Synthetic unsafe ACL was accepted'}
+}
+$good=New-FixtureAcl
+Add-FixtureAllow $good $identity.Value
+Assert-AbitPrivateAcl $good
+$empty=New-FixtureAcl
+Assert-Rejected $empty
+$nullDacl=New-FixtureAcl
+$nullDacl.SetSecurityDescriptorSddlForm('O:'+$identity.Value+'D:NO_ACCESS_CONTROL')
+Assert-Rejected $nullDacl
+$public=New-FixtureAcl
+Add-FixtureAllow $public $identity.Value
+Add-FixtureAllow $public 'S-1-1-0'
+Assert-Rejected $public
+$foreign=New-FixtureAcl
+Add-FixtureAllow $foreign $identity.Value
+$foreign.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-1-0')))
+Assert-Rejected $foreign
+'private-acl-fixtures-passed'
+`;
+  const output = execFileSync('powershell.exe', ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')], { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: 'pipe' });
+  assert.match(output, /private-acl-fixtures-passed/);
+});

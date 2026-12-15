@@ -1,6 +1,6 @@
 # ABiT Remote Platform - Product, Release and Acceptance Specification
 
-Status: approved live pilot deployed and publicly verified in part on 2026-12-15; actual ChatGPT connection and owner onboarding remain pending.
+Status: approved live pilot deployed and publicly verified in part on 2026-12-15. Google sign-in and one-command Windows device pairing are a source candidate; real Google OAuth activation and actual ChatGPT connection remain pending.
 Target: ABiT-owned https://mcp.abit.ai; dashboard /, remote MCP /mcp, Mesh console /console/.
 Branch: feature/abit-remote-platform in the existing canonical checkout.
 This document records implementation and release gates; it does not authorize production release or SAP posting.
@@ -56,8 +56,8 @@ A dedicated native listener separates agent traffic from signed-in browser conso
 Device requests carry explicit device IDs; no global last-selected device may redirect concurrent chats.
 Full shell rights expose everything the selected OS identity can access; labels and path hints are not a sandbox.
 Restricted roles require structured operations plus actual OS/process/network enforcement.
-Device code pairing with expiring approval is not implemented by the present Mesh package-download flow.
-A reviewed installer scoped to an approved device group is the current enrollment mechanism.
+The deployed pilot uses a reviewed package scoped to an approved device group.
+The source candidate adds expiring browser-approved device codes, automatic private runtime installation and permanent certificate-bound service enrollment. It is not yet enabled on the public pilot; see section 17.
 
 ## 5. Generate an inactive release candidate
 
@@ -406,3 +406,70 @@ Operational receipts remain private and ignored by git:
 Keep enrollment settings, private keys, authenticator material, session cookies and screenshots out of committed reports.
 Owner account/MFA handover, the exact callback observed in the owner's ChatGPT management page, actual connection creation/consent and real ChatGPT tool invocation are still required.
 Application-specific browser/native UAT, locked/UAC/multiuser edge cases, Linux desktop capability, reboot/upgrade/restore and the remaining operational gates in section 11 remain separate acceptance items.
+
+
+## 17. Self-service Windows pairing candidate - 2026-12-15
+
+### Intended operator journey
+
+The public hub and ChatGPT connector remain central. A Windows server does not host a separate MCP project or public listener.
+
+1. Open /connect and copy the one-command Windows installer.
+2. Run it in Administrator PowerShell on the intended Windows x64 server.
+3. Follow the installer to the ABiT approval page, choose the Google account that should own the server, compare the displayed device code, and approve.
+4. The installer obtains a single-use private package, verifies the native binary and private Node runtime, installs the Automatic Windows service and its recovery actions, and binds the resulting native certificate identity.
+5. It reports Connected only after the native service accepts that certificate and the owning account's Mesh readback confirms the exact group/node online.
+6. Authorize the ChatGPT ABiT Remote connector using the same Google identity. ChatGPT's own account email may be different. Device selection remains explicit on every tool call.
+
+After successful enrollment, the server service starts with Windows and reconnects automatically. Closing PowerShell or signing out of an RDP desktop does not itself stop the installed service. The machine, service and network must remain available. Interactive desktop input still requires an appropriate available OS session. OAuth dashboard/ChatGPT grants can expire independently of persistent native enrollment.
+
+There is no ABiT monthly tool-credit counter. Short request limits, approval expiry, bounded output, job timeouts and concurrency caps protect resources and correctness; they are not purchased usage credits. Host capacity and the user's ChatGPT plan remain external limits.
+
+### Candidate implementation
+
+- src/abit-remote-connect.mjs and its small local JavaScript asset provide the /connect page. Dashboard Add server links use this page.
+- scripts/abit-connect-windows.ps1 installs the runtime and service through the existing reviewed bootstrap. The installer does not replace a different hub's agent or an unreceipted existing agent.
+- Successful installation has a protected receipt. A matching repeat invocation checks the installed identity and returns without reinstalling it. Interrupted or uncertain installation is held for reconciliation instead of silently creating a second device.
+- src/abit-device-pairing.mjs stores anonymous challenge/token hashes, encrypted one-use settings and owner-session-bound approvals in the existing private auth database. A stale browser tab cannot approve under a different account.
+- src/abit-mesh-device-provisioning.mjs creates one private native group using that authenticated owner's existing Mesh session. It grants no site-administrator rights and never adds the new account to existing server groups.
+- src/abit-device-admission.cjs and the strict pinned native patch admit only the expected certificate after native proof. Durable revocations survive gateway restart/outage and block native tombstone recovery. Existing unmanaged pilot groups retain their current ownership.
+- Native revocation closes an admitted managed agent within the bounded admission recheck/lookup interval (at most 8 seconds under the normal event-loop assumptions). It does not promise to cancel an OS command already dispatched before revocation.
+- src/abit-command-envelope.mjs resolves the private compatible Node runtime for command, status, cancellation and file/browser workers. Present but unsafe/incompatible private runtime causes a clear failure, rather than silently using a different executable.
+- src/abit-device-pairing-release.mjs enables public installation assets only after native launcher preflight, exact private database matching, Google client/origin matching and artifact hashes pass.
+
+Windows private runtime: native Program Files\ABiT Remote\runtime\node.exe.
+Pinned runtime: Node24.24.0 LTS, official node-v24.24.0-win-x64.zip.
+SHA256: 97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc.
+Pinned native package: legacy-1.2.6/MeshService64.exe, 3444736 bytes.
+SHA384: 319d3ad514173be85838bf7ba5995e11671d8f8e6df8e51b74c8304c3caf70e754e69db74b1baec1a6430ece213ab293.
+The bootstrap download hash is calculated from the exact reviewed bootstrap bytes served by the hub.
+
+This one-command candidate is Windows x64. The existing Linux pilot agent remains persistent; a matching self-service Linux installer is not included in this change.
+
+### Prepare and enable only in an approved release
+
+The release generator's explicit --device-pairing option requires --google-oidc. It points the native admission guard and gateway to the same private gateway/auth.sqlite and sets ABIT_DEVICE_PAIRING_ENABLED=1 plus ABIT_MESH_CONFIG. Defaults leave self-service pairing disabled.
+
+For an existing deployment, preserve the existing config, auth key/database, Mesh certificates, native identities and original service configuration. Apply only the reviewed additions to that existing private configuration. Do not generate a replacement auth key or a fresh identity database.
+
+Before starting the patched native service, initialize the schema using scripts/abit-device-pairing-prepare.mjs --config <absolute private config.json> --write. Its default mode is read-only preview; explicit write initializes missing auth state through the normal auth module and preserves an existing key and durable admission/revocation records. It does not create a device, Google account, group or service.
+
+After locked dependency installation, explicitly apply the reviewed native admission patch with scripts/abit-mesh-device-admission-patch.mjs --apply. Mesh startup and the gateway independently require the reviewed patch/guard hashes and a ready private registry. Stage the verified raw native package in the existing Mesh datapath's agentbuilds/legacy-1.2.6 cache. Do not substitute the separately signed/generated package, whose whole-file hash differs.
+
+A configured-but-unverified hub does not issue a working install command. Until pairing is enabled, /connect explains that setup is unavailable and installer endpoints return DEVICE_PAIRING_UNAVAILABLE.
+
+### Candidate verification
+
+The final combined gate covering pairing, native admission, Mesh provisioning/client/launcher, private runtime/envelopes, service/browser workers, auth/Google integration, platform/configuration and dashboard UI passed **202 tests**, with **0 failures** and **1 POSIX-only skip** on Windows (203 total). Background receipt: 2026-12-15T15-28-39-744Z-8e84f94e. The separate Linux candidate-only resolver/staging checks passed 4/4, and actual Linux registry replacement fencing passed with isolated temporary databases and cleanup. These are source/fixture checks, not public Google or newly paired server acceptance.
+
+The final gate includes a real auth-session pairing journey, stale-account approval rejection, one-use delivery across restart, durable key/revocation preservation, desktop/mobile onboarding layout and clipboard copy. Existing Linux live source stayed clean at 9a33df7; all four user services remained active with NRestarts=0, public health returned HTTP200 and DEV-02's existing Automatic service retained PID141536.
+
+The Windows installer has nine verified scenarios: eight passed in its final full run; the remaining IEX invocation test passed in a focused rerun after its assertion was corrected to distinguish normal PowerShell CLIXML information from error output. Interactive `irm | iex` preserves the PowerShell host and reports its result; explicit `-File` invocation retains exit codes. The real official Node archive also passed pinned SHA256, extraction/private-runtime checks (23,398ms), Node v24.24.0, npm11.21.3 and repeat runtime reuse. Its isolated fixture was removed; the private receipt is .runtime/abit-remote-release/windows-connect-runtime-acceptance.json. No native agent installation or service mutation was performed by that archive test.
+
+### Remaining external acceptance
+
+No real Google callback, public one-command installation, host reboot or actual ChatGPT connector connection has been completed by this candidate.
+
+Google MFA has been enabled by the human operator. The cloud browser still could not open Google Cloud's OAuth registration page (HTTP403); no Google project/client creation or credential delivery has been observed. Finish the normal Google web OAuth registration in the authorized operator's own Google Cloud session and place its client JSON only in the protected server location. Register the exact callback https://mcp.abit.ai/console/auth-oidc-callback with openid/profile/email scopes.
+
+The exact ChatGPT management callback is still to be observed and allowlisted. After registration and release approval, verify a real Google sign-in, a new server pairing, explicit ChatGPT consent/tool invocation, network recovery, host reboot and rollback. Existing DEV-02 and Linux pilot agents remain in their current groups throughout candidate preparation.

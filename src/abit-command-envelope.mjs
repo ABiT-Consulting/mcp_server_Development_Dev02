@@ -12,6 +12,90 @@ function invalid(message) {
   throw error;
 }
 
+// Agent workers use the installer-owned runtime without changing machine PATH.
+// Existing pilots may use a compatible application from PATH only when no private
+// runtime is present. A partial, linked, writable or unusable private runtime fails closed.
+export function renderDeviceNodeCommand({ platform, args, missingOutput, invalidOutput, unsupportedOutput } = {}) {
+  if (!['win32', 'linux', 'darwin'].includes(platform) || !Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('\0'))) invalid('Invalid device runtime invocation');
+  for (const value of [missingOutput, invalidOutput, unsupportedOutput]) if (typeof value !== 'string' || value.includes('\0')) invalid('Runtime failure output is required');
+  const psQuote = value => "'" + value.replaceAll("'", "''") + "'";
+  const shQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  if (platform === 'win32') {
+    return [
+      '& {',
+      "$ProgressPreference='SilentlyContinue'; $abitNode=$null; $abitCode='NODE_REQUIRED'; $abitProbe=$null",
+      'try {',
+      '  $abitBase=$env:ProgramW6432; if([string]::IsNullOrWhiteSpace($abitBase)){$abitBase=$env:ProgramFiles}',
+      "  if($abitBase -and $abitBase -notmatch '^[A-Za-z]:[\\\\/]'){throw 'Runtime root is not absolute'}",
+      "  $abitPrivate=if($abitBase){Join-Path $abitBase 'ABiT Remote\\runtime'}else{$null}",
+      '  $abitPrivateItem=$null; if($abitPrivate){try{$abitPrivateItem=Get-Item -LiteralPath $abitPrivate -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{}}',
+      '  if($abitPrivateItem){',
+      "    $abitNode=Join-Path $abitPrivate 'node.exe'; $abitCode='NODE_RUNTIME_INVALID'",
+      '    $abitItem=Get-Item -LiteralPath $abitNode -Force -ErrorAction Stop; if($abitItem.PSIsContainer){throw \'Runtime is not a file\'}',
+      "    for($abitPath=$abitNode; $abitPath; $abitPath=Split-Path -Parent $abitPath){if((Get-Item -LiteralPath $abitPath -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Runtime path is linked'}}",
+      "    $abitAllowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')",
+      '    foreach($abitPath in @($abitNode,$abitPrivate,(Split-Path -Parent $abitPrivate))){',
+      '      $abitAcl=Get-Acl -LiteralPath $abitPath -ErrorAction Stop; $abitAllows=0',
+      "      if($abitAllowed -notcontains $abitAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value){throw 'Runtime owner is untrusted'}",
+      "      foreach($abitRule in $abitAcl.Access){if($abitRule.AccessControlType -eq 'Allow'){$abitAllows++; if($abitAllowed -notcontains $abitRule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -and ([int]$abitRule.FileSystemRights -band 852310)){throw 'Runtime is writable by another identity'}}}",
+      "      if($abitAllows -eq 0){throw 'Empty runtime ACL'}",
+      '    }',
+      '  } else { $abitFound=Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if($abitFound){$abitNode=$abitFound.Source} }',
+      '  if($abitNode){',
+      "    $abitCode='NODE_RUNTIME_INVALID'; $abitInfo=New-Object Diagnostics.ProcessStartInfo; $abitInfo.FileName=$abitNode; $abitInfo.Arguments='--input-type=commonjs -p process.version'",
+      "    $abitInfo.UseShellExecute=$false; $abitInfo.CreateNoWindow=$true; $abitInfo.RedirectStandardOutput=$true; $abitInfo.RedirectStandardError=$true; $abitInfo.EnvironmentVariables.Remove('NODE_OPTIONS'); $abitInfo.EnvironmentVariables.Remove('NODE_PATH')",
+      '    $abitProbe=New-Object Diagnostics.Process; $abitProbe.StartInfo=$abitInfo; [void]$abitProbe.Start(); $abitOut=$abitProbe.StandardOutput.ReadToEndAsync(); $abitErr=$abitProbe.StandardError.ReadToEndAsync()',
+      "    if(-not $abitProbe.WaitForExit(5000)){try{$abitProbe.Kill()}catch{}; throw 'Runtime probe timed out'}",
+      "    if(-not $abitOut.Wait(1000) -or -not $abitErr.Wait(1000) -or $abitProbe.ExitCode -ne 0){throw 'Runtime probe failed'}",
+      "    $abitVersion=$abitOut.Result.Trim(); if($abitVersion -notmatch '^v([0-9]+)\\.([0-9]+)\\.([0-9]+)$' -or $abitErr.Result.Trim()){throw 'Runtime version is invalid'}",
+      "    if([int]$Matches[1] -lt 22 -or ([int]$Matches[1] -eq 22 -and [int]$Matches[2] -lt 13)){$abitCode='NODE_VERSION_UNSUPPORTED'}else{$abitCode=$null}",
+      '  }',
+      "} catch { $abitCode='NODE_RUNTIME_INVALID' } finally { if($abitProbe){$abitProbe.Dispose()} }",
+      'if($abitCode){',
+      "  switch($abitCode){'NODE_REQUIRED'{Write-Output " + psQuote(missingOutput) + "};'NODE_VERSION_UNSUPPORTED'{Write-Output " + psQuote(unsupportedOutput) + '};default{Write-Output ' + psQuote(invalidOutput) + '}}',
+      '} else {',
+      '  $abitOldPath=$env:Path; $abitOldOptions=$env:NODE_OPTIONS; $abitOldNodePath=$env:NODE_PATH',
+      "  try {$env:Path=(Split-Path -Parent $abitNode)+';'+$abitOldPath; $env:NODE_OPTIONS=$null; $env:NODE_PATH=$null; $abitArguments=@(" + args.map(psQuote).join(',') + '); & $abitNode @abitArguments}',
+      '  finally {$env:Path=$abitOldPath; $env:NODE_OPTIONS=$abitOldOptions; $env:NODE_PATH=$abitOldNodePath}',
+      '}',
+      '}'
+    ].join('\n');
+  }
+  const privateRoot = platform === 'linux' ? '/opt/abit-remote/runtime' : '';
+  return [
+    '(',
+    'abit_node=; abit_node_code=NODE_REQUIRED; abit_private=' + shQuote(privateRoot),
+    'if [ -n "$abit_private" ] && { [ -e "$abit_private" ] || [ -L "$abit_private" ]; }; then',
+    '  abit_node="$abit_private/bin/node"; abit_node_code=NODE_RUNTIME_INVALID; abit_secure=1; abit_check="$abit_node"',
+    '  [ -f "$abit_node" ] && [ -x "$abit_node" ] || abit_secure=0',
+    '  while [ "$abit_check" != / ] && [ -n "$abit_check" ]; do',
+    '    [ ! -L "$abit_check" ] && [ -e "$abit_check" ] || { abit_secure=0; break; }',
+    "    abit_meta=$(/usr/bin/stat -c '%a:%u' -- \"$abit_check\" 2>/dev/null) || { abit_secure=0; break; }",
+    '    [[ "$abit_meta" =~ ^([0-7]{3,4}):([0-9]+)$ ]] || { abit_secure=0; break; }',
+    '    abit_mode="${BASH_REMATCH[1]}"; abit_owner="${BASH_REMATCH[2]}"',
+    '    [ "$((8#$abit_mode & 022))" -eq 0 ] && { [ "$abit_owner" -eq 0 ] || [ "$abit_owner" -eq "$EUID" ]; } || { abit_secure=0; break; }',
+    '    abit_check="${abit_check%/*}"; [ -n "$abit_check" ] || abit_check=/',
+    '  done',
+    '  [ "$abit_secure" -ne 1 ] || abit_node_code=',
+    'else',
+    '  abit_node="$(type -P node 2>/dev/null || true)"; [ -z "$abit_node" ] || abit_node_code=',
+    'fi',
+    'if [ -n "$abit_node" ] && [ -z "$abit_node_code" ]; then',
+    '  abit_timeout="$(type -P timeout 2>/dev/null || true)"',
+    '  if [ -n "$abit_timeout" ]; then abit_version=$(NODE_OPTIONS= NODE_PATH= "$abit_timeout" 5 "$abit_node" --input-type=commonjs -p process.version 2>/dev/null); abit_status=$?; else abit_version=$(NODE_OPTIONS= NODE_PATH= "$abit_node" --input-type=commonjs -p process.version 2>/dev/null); abit_status=$?; fi',
+    '  if [ "$abit_status" -ne 0 ] || [[ ! "$abit_version" =~ ^v([0-9]+)\\.([0-9]+)\\.([0-9]+)$ ]]; then abit_node_code=NODE_RUNTIME_INVALID',
+    '  elif [ "${BASH_REMATCH[1]}" -lt 22 ] || { [ "${BASH_REMATCH[1]}" -eq 22 ] && [ "${BASH_REMATCH[2]}" -lt 13 ]; }; then abit_node_code=NODE_VERSION_UNSUPPORTED; fi',
+    'fi',
+    'case "$abit_node_code" in',
+    "  NODE_REQUIRED) printf '%s\\n' " + shQuote(missingOutput) + ';;',
+    "  NODE_VERSION_UNSUPPORTED) printf '%s\\n' " + shQuote(unsupportedOutput) + ';;',
+    "  NODE_RUNTIME_INVALID) printf '%s\\n' " + shQuote(invalidOutput) + ';;',
+    '  *) abit_node_directory="${abit_node%/*}"; PATH="$abit_node_directory${PATH:+:$PATH}" NODE_OPTIONS= NODE_PATH= "$abit_node" ' + args.map(shQuote).join(' ') + ';;',
+    'esac',
+    ')'
+  ].join('\n');
+}
+
 // This self-contained function is serialized and executes on the selected device.
 // The gateway never executes the requested command and never invents a receipt.
 async function remoteRuntime(p) {
@@ -79,7 +163,7 @@ async function remoteRuntime(p) {
     } catch { return false; }
   };
   try {
-    if (Number(process.versions.node.split('.')[0]) < 22) return emit(make('rejected', 'NODE_VERSION_UNSUPPORTED'));
+    if ((() => { const [major, minor] = process.versions.node.split('.').map(Number); return major < 22 || (major === 22 && minor < 13); })()) return emit(make('rejected', 'NODE_VERSION_UNSUPPORTED'));
     if (process.platform !== p.platform) return emit(make('rejected', 'PLATFORM_MISMATCH'));
     if (!['execute', 'launch', 'work'].includes(p.mode)) {
       let prior;
@@ -286,7 +370,7 @@ async function prepareStaging(p) {
   const { spawnSync } = require('node:child_process');
   const emit = (status, code, extra = {}) => process.stdout.write('ABIT_JOB_PREPARE_V1:' + p.frameToken + ':' + Buffer.from(JSON.stringify({ schema: 1, jobId: p.jobId, requestHash: p.requestHash, status, code, ...extra })).toString('base64') + ':END_ABIT_JOB_RESULT\n');
   try {
-    if (Number(process.versions.node.split('.')[0]) < 22) return emit('rejected', 'NODE_VERSION_UNSUPPORTED');
+    if ((() => { const [major, minor] = process.versions.node.split('.').map(Number); return major < 22 || (major === 22 && minor < 13); })()) return emit('rejected', 'NODE_VERSION_UNSUPPORTED');
     if (process.platform !== p.platform) return emit('rejected', 'PLATFORM_MISMATCH');
     const directory = /^~[\\/]/.test(p.directory) ? path.join(os.homedir(), ...p.directory.slice(2).split(/[\\/]/).filter(Boolean)) : path.normalize(p.directory);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -327,7 +411,7 @@ async function stagedBootstrap(p) {
   const receiptPath = path.join(expand(p.journalDirectory), p.jobId + '.json');
   const fail = (code) => process.stdout.write('ABIT_JOB_RESULT_V1:' + p.frameToken + ':' + Buffer.from(JSON.stringify({ schema: 1, jobId: p.jobId, requestHash: p.requestHash, status: ['status', 'cancel', 'work'].includes(p.mode) ? 'outcome_unknown' : 'rejected', code, exitCode: null, output: '', outputTruncated: false, startedAt: null, finishedAt: null, receiptPath, replayed: false })).toString('base64') + ':END_ABIT_JOB_RESULT\n');
   try {
-    if (Number(process.versions.node.split('.')[0]) < 22) return fail('NODE_VERSION_UNSUPPORTED');
+    if ((() => { const [major, minor] = process.versions.node.split('.').map(Number); return major < 22 || (major === 22 && minor < 13); })()) return fail('NODE_VERSION_UNSUPPORTED');
     if (process.platform !== p.platform) return fail('PLATFORM_MISMATCH');
     const info = fs.lstatSync(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) return fail('STAGING_DIRECTORY_INVALID');
@@ -360,7 +444,7 @@ async function journalControl(p) {
   const make = (status, code, extra = {}) => ({ schema: 1, jobId: p.jobId, requestHash: p.requestHash, status, code, exitCode: null, output: '', outputTruncated: false, startedAt: null, finishedAt: null, receiptPath, replayed: false, ...extra });
   const emit = (result) => process.stdout.write('ABIT_JOB_RESULT_V1:' + p.frameToken + ':' + Buffer.from(JSON.stringify(result)).toString('base64') + ':END_ABIT_JOB_RESULT\n');
   try {
-    if (Number(process.versions.node.split('.')[0]) < 22) return emit(make('rejected', 'NODE_VERSION_UNSUPPORTED'));
+    if ((() => { const [major, minor] = process.versions.node.split('.').map(Number); return major < 22 || (major === 22 && minor < 13); })()) return emit(make('rejected', 'NODE_VERSION_UNSUPPORTED'));
     if (process.platform !== p.platform) return emit(make('rejected', 'PLATFORM_MISMATCH'));
     let prior;
     try {
@@ -421,16 +505,16 @@ export function buildCommandEnvelope({ jobId, command, shell = 'auto', platform,
   const serialized = (fn) => Buffer.from('(' + fn.toString() + ')(JSON.parse(Buffer.from(process.argv[2],\'base64\').toString(\'utf8\')))', 'utf8').toString('base64');
   const runtime = serialized(remoteRuntime);
   const unknown = (code) => ({ schema: 1, jobId, requestHash, status: 'outcome_unknown', code, exitCode: null, output: '', outputTruncated: false, startedAt: null, finishedAt: null, receiptPath, replayed: false });
-  const nodeMissing = { ...unknown('NODE_REQUIRED'), status: 'rejected' };
   const render = (source, payload, prepare = false) => {
-    const missingFrame = (prepare ? PREPARE_PREFIX : PREFIX) + frameToken + ':' + Buffer.from(JSON.stringify(nodeMissing)).toString('base64') + SUFFIX;
+    const failureFrame = code => (prepare ? PREPARE_PREFIX : PREFIX) + frameToken + ':' + Buffer.from(JSON.stringify({ ...unknown(code), status: 'rejected' })).toString('base64') + SUFFIX;
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
     const boot = 'eval(Buffer.from(process.argv[1],\'base64\').toString(\'utf8\'))';
-    const invocation = (platform === 'win32' ? 'node.exe' : 'node') + ' --input-type=commonjs -e "' + boot + '" ' + source + ' ' + encoded;
-    const rendered = platform === 'win32'
-      ? 'if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) { Write-Output \'' + missingFrame + '\' } else { & ' + invocation + ' }'
-      : 'if command -v node >/dev/null 2>&1; then ' + invocation + '; else printf \'%s\\n\' \'' + missingFrame + '\'; fi';
-    return rendered;
+    return renderDeviceNodeCommand({
+      platform, args: ['--input-type=commonjs', '-e', boot, source, encoded],
+      missingOutput: failureFrame('NODE_REQUIRED'),
+      invalidOutput: failureFrame('NODE_RUNTIME_INVALID'),
+      unsupportedOutput: failureFrame('NODE_VERSION_UNSUPPORTED')
+    });
   };
   const build = (mode) => {
     const payload = { ...base, mode };

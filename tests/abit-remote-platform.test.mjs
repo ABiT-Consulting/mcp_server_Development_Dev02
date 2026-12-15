@@ -142,3 +142,22 @@ test('forwarded client IP is ignored by default and bounded to explicit loopback
     assert.equal(proxy.observedIps.at(-1),'198.51.100.10','distinct proxy-attested clients keep independent IP keys');
   }finally{await proxy.close();}
 });
+
+test('server setup stays unavailable until a verified pairing release is enabled',async()=>{
+  const f=await fixture();try{
+    const page=await fetch(f.publicUrl+'/connect');
+    assert.equal(page.status,200);
+    assert.equal(page.headers.get('referrer-policy'),'same-origin');
+    const html=await page.text();
+    assert.match(html,/Device setup has not been enabled/);
+    assert.doesNotMatch(html,/id="installCommand"/);
+    for(const route of ['/install/windows.ps1','/install/windows-bootstrap.ps1']){
+      const result=await fetch(f.publicUrl+route);
+      assert.equal(result.status,404);
+      assert.equal((await result.json()).error.code,'DEVICE_PAIRING_UNAVAILABLE');
+    }
+    const signed=await fetch(f.publicUrl+'/connect',{headers:{'x-test-account':'alice'}}).then(response=>response.text());
+    assert.match(signed,/alice@example\.test/);
+    assert.doesNotMatch(signed,/private-alice-cookie/);
+  }finally{await f.close();}
+});

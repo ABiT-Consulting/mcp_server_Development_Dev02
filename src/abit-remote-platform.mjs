@@ -14,6 +14,8 @@ import {createAgentProxy} from './abit-agent-proxy.mjs';
 import {BrowserBridge} from './abit-browser-bridge.mjs';
 import {NativeDesktopBridge} from './abit-native-desktop.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
+import {renderDeviceConnect} from './abit-remote-connect.mjs';
+import {loadDevicePairingRelease} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
 function validatePublicUrl(value){
@@ -36,6 +38,8 @@ export function createRemotePlatform(options={}){
   const publicUrl=validatePublicUrl(options.publicUrl||'http://127.0.0.1:3895');
   const meshBaseUrl=options.meshBaseUrl||'http://127.0.0.1:3896/console/';
   const runtimeDirectory=path.resolve(options.runtimeDirectory||path.join(process.cwd(),'.runtime','abit-remote'));
+  const pairingRelease=options.devicePairingRelease;
+  if(pairingRelease&&(!pairingRelease.verified||pairingRelease.publicUrl!==publicUrl||path.resolve(pairingRelease.databasePath)!==path.join(runtimeDirectory,'auth.sqlite')))throw new Error('Device pairing release does not match this gateway');
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
   let auth,jobs,proxy,agentProxy;
@@ -43,7 +47,8 @@ export function createRemotePlatform(options={}){
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId)
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
     });
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
     const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
@@ -116,6 +121,19 @@ export function createRemotePlatform(options={}){
     });
     app.all('/mcp',(_req,res)=>res.set('Allow','POST').status(405).json({error:{code:'METHOD_NOT_ALLOWED'}}));
     app.get('/assets/app.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-ui.js')));
+    app.get('/assets/connect.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-connect.js')));
+    app.get('/connect',async(req,res)=>{
+      const principal=await auth.authenticateDashboard(req);
+      res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
+      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),googleEnabled:Boolean(options.googleClientId)}));
+    });
+    for(const [route,filename,key] of [
+      ['/install/windows.ps1','abit-connect-windows.ps1','installer'],
+      ['/install/windows-bootstrap.ps1','abit-device-bootstrap.ps1','bootstrapBytes']
+    ])app.get(route,(_req,res)=>{
+      if(!pairingRelease||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
+      res.set('Content-Disposition','attachment; filename="'+filename+'"').type('text/plain').send(pairingRelease[key]);
+    });
     app.get('/',async(req,res)=>{
       if(!await auth.authenticateDashboard(req))return res.redirect(303,'/login');
       res.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -155,8 +173,13 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
   const host=process.env.ABIT_BIND_HOST||'127.0.0.1',port=Number(process.env.ABIT_PORT||3895);
   if(!['127.0.0.1','::1','localhost'].includes(host)&&process.env.ABIT_ALLOW_EXTERNAL_BIND!=='true')throw new Error('Use a loopback reverse proxy or explicitly configure ABIT_ALLOW_EXTERNAL_BIND');
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid ABIT_PORT');
+  const publicUrl=process.env.ABIT_PUBLIC_URL||'http://127.0.0.1:'+port;
+  const devicePairingRelease=process.env.ABIT_DEVICE_PAIRING_ENABLED==='1'?await loadDevicePairingRelease({
+    publicUrl,runtimeDirectory:process.env.ABIT_RUNTIME_DIR,meshConfigPath:process.env.ABIT_MESH_CONFIG,
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
+  }):undefined;
   const platform=createRemotePlatform({
-    publicUrl:process.env.ABIT_PUBLIC_URL||'http://127.0.0.1:'+port,
+    publicUrl,devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',

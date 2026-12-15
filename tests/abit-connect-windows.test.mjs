@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+import { ensurePrivateDirectory } from '../src/abit-private-runtime.mjs';
+import { WINDOWS_AGENT_PIN, WINDOWS_NODE_PIN, renderWindowsInstaller } from '../src/abit-device-pairing-release.mjs';
+
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const filename=path.join(root,'scripts','abit-connect-windows.ps1');
+const source=readFileSync(filename,'utf8');
+const windows={skip:process.platform!=='win32'};
+function quoted(value){return "'"+value.replaceAll("'","''")+"'";}
+function run(t,body){
+  const fixture=ensurePrivateDirectory(mkdtempSync(path.join(root,'.runtime','abit-connect-test-')));
+  t.after(()=>rmSync(fixture,{recursive:true,force:true}));
+  const script=path.join(fixture,'case.ps1');
+  const content="$ErrorActionPreference='Stop'\n. "+quoted(filename)+"\n$Fixture="+quoted(fixture)+"\n"+common+"\n"+body+"\nWrite-Output 'ABIT_TEST_PASS'\n";
+  writeFileSync(script,content);
+  const result=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],{cwd:root,encoding:'utf8',windowsHide:true,timeout:90000,maxBuffer:1048576});
+  assert.equal(result.status,0,String(result.error||'')+result.stdout+result.stderr);
+  assert.match(result.stdout,/ABIT_TEST_PASS/);
+}
+
+const common = String.raw`
+function Assert-True([bool]$Value,[string]$Message) { if (-not $Value) { throw $Message } }
+function Assert-Code([string]$Expected,[scriptblock]$Action) {
+  try { $null=& $Action; throw ('Expected '+$Expected) }
+  catch { if ($_.Exception.Data['AbitCode'] -cne $Expected) { throw ('Expected '+$Expected+'; received '+$_.Exception.Data['AbitCode']) } }
+}
+function Hash-Bytes([byte[]]$Bytes,[string]$Name='SHA384') {
+  $algorithm=[Security.Cryptography.HashAlgorithm]::Create($Name)
+  try { return ([BitConverter]::ToString($algorithm.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant() } finally { $algorithm.Dispose() }
+}
+function New-TestPair {
+  $hex='ab'*48
+  $bytes=New-Object byte[] 48
+  for($i=0;$i -lt 48;$i++){$bytes[$i]=0xab}
+  $group='mesh/console/'+[Convert]::ToBase64String($bytes).Replace('+','@').Replace('/','$')
+  $settings=[Text.Encoding]::UTF8.GetBytes(('MeshName=Fixture','MeshType=2',('MeshID=0x'+$hex),('ServerID='+('cd'*48)),'MeshServer=wss://mcp.abit.ai:443/console/agent.ashx','webSocketMaskOverride=1','translation={"en":{"label":"Synthetic"}}') -join [Environment]::NewLine)
+  $start=[pscustomobject]@{protocolVersion=1;pairingId='0b6c0aa8-a692-4d5a-9d03-ce6c6dd414ad';userCode='ABCD-EFGH';deviceToken=('t'*43);verificationUri=$script:AbitPublicOrigin+'/pair/approve';expiresAt=(Get-AbitNow)+600;intervalSeconds=5}
+  $package=[pscustomobject]@{
+    protocolVersion=1;pairingId=$start.pairingId;publicOrigin=$script:AbitPublicOrigin;expiresAt=$start.expiresAt;platform='win32';architecture='x64'
+    ownerUserId='user/console/~oidc:synthetic-subject';groupId=$group
+    nativeAgent=[pscustomobject]@{url=($script:AbitPublicOrigin+'/pair/device/agent?pairingId='+$start.pairingId);sha384=$script:AbitAgentSHA384;size=$script:AbitAgentBytes}
+    settingsBase64=[Convert]::ToBase64String($settings);settingsSha384=(Hash-Bytes $settings)
+    bootstrap=[pscustomobject]@{url=($script:AbitPublicOrigin+'/install/windows-bootstrap.ps1');sha256=('a'*64)}
+    nodeRuntime=[pscustomobject]@{version=$script:AbitNodeVersion;url=$script:AbitNodeUrl;sha256=$script:AbitNodeSHA256}
+  }
+  return [pscustomobject]@{Start=$start;Package=$package;Settings=$settings}
+}
+`;
+
+const manifest = String.raw`
+$pair=New-TestPair
+$received=Assert-AbitManifest $pair.Package $pair.Start
+Assert-True ([Convert]::ToBase64String($received) -ceq $pair.Package.settingsBase64) 'Valid settings bytes were changed'
+$pair.Package.publicOrigin='https://another.invalid'
+Assert-Code 'PACKAGE_IDENTITY_INVALID' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair;$pair.Package.nodeRuntime.sha256='0'*64
+Assert-Code 'NODE_PACKAGE_NOT_APPROVED' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair;$pair.Package.nativeAgent.url='https://another.invalid/agent'
+Assert-Code 'NATIVE_PACKAGE_NOT_APPROVED' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair;$pair.Package.groupId='mesh/console/'+('A'*64)
+Assert-Code 'SETTINGS_GROUP_MISMATCH' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair;$pair.Package.settingsSha384='f'*96
+Assert-Code 'SETTINGS_HASH_MISMATCH' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair;$pair.Start.expiresAt=(Get-AbitNow)-1;$pair.Package.expiresAt=$pair.Start.expiresAt
+Assert-Code 'PAIRING_EXPIRED' {Assert-AbitManifest $pair.Package $pair.Start}
+$pair=New-TestPair
+foreach($suffix in @('meshServiceName=Other service','fileName=..\another.exe',('MeshID=0x'+('aa'*48)))){
+  $bytes=[Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($pair.Settings)+[Environment]::NewLine+$suffix)
+  Assert-Code 'SETTINGS_OVERRIDE_DENIED' {Read-AbitSettings $bytes}
+}
+$bytes=[Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($pair.Settings).Replace('MeshName=Fixture',('MeshName=Fixture'+[char]0)))
+Assert-Code 'SETTINGS_CONTROL_DENIED' {Read-AbitSettings $bytes}
+$pair=New-TestPair
+$poll=[pscustomobject]@{pairingId=$pair.Start.pairingId;expiresAt=$pair.Start.expiresAt;state='approved';intervalSeconds=5;ownerUserId=$pair.Package.ownerUserId;groupId=$pair.Package.groupId}
+Assert-AbitPoll $poll $pair.Start
+$poll.state='revoked';Assert-Code 'PAIRING_REVOKED' {Assert-AbitPoll $poll $pair.Start}
+$poll.state='approved';$poll.intervalSeconds=1;Assert-Code 'POLL_INTERVAL_INVALID' {Assert-AbitPoll $poll $pair.Start}
+$proxyBytes=[Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($pair.Settings)+[Environment]::NewLine+'ignoreProxyFile=1')
+$null=Read-AbitSettings $proxyBytes
+$proxyBytes=[Text.Encoding]::UTF8.GetBytes([Text.Encoding]::UTF8.GetString($pair.Settings)+[Environment]::NewLine+'ignoreProxyFile=0')
+Assert-Code 'SETTINGS_OVERRIDE_DENIED' {Read-AbitSettings $proxyBytes}
+Assert-Code 'ARTIFACT_ORIGIN_DENIED' {Assert-AbitHubUri 'https://mcp.abit.ai.evil.invalid/install/windows.ps1'}
+Assert-Code 'NODE_ORIGIN_DENIED' {Invoke-AbitHttp -Uri 'https://nodejs.org/dist/another.zip' -OfficialNode}
+`;
+
+const privacy = String.raw`
+$private=Join-Path $Fixture 'private'
+New-AbitPrivateDirectory $private
+$file=Join-Path $private 'receipt.json'
+Write-AbitPrivateJson $file @{phase='first';value='synthetic-private'}
+Write-AbitPrivateJson $file @{phase='second';value='synthetic-private'}
+Assert-True ((Read-AbitPrivateJson $file).phase -ceq 'second') 'Atomic private receipt replacement failed'
+Assert-AbitPrivatePath $file
+$acl=Get-Acl -LiteralPath $file
+$users=New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users,'Read','Allow')))
+Set-Acl -LiteralPath $file -AclObject $acl
+Assert-Code 'PRIVATE_ACL_REQUIRED' {Read-AbitPrivateJson $file}
+$unsafe=Join-Path $Fixture 'unsafe'
+$null=New-Item -ItemType Directory -Path $unsafe
+$acl=Get-Acl -LiteralPath $unsafe
+$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')))
+Set-Acl -LiteralPath $unsafe -AclObject $acl
+$newFile=Join-Path $unsafe 'must-not-write.json'
+Assert-Code 'PRIVATE_ACL_REQUIRED' {Write-AbitPrivateBytes $newFile ([Text.Encoding]::UTF8.GetBytes('never-written'))}
+Assert-True (-not (Test-Path -LiteralPath $newFile)) 'Private bytes were written to unsafe directory'
+$nullDacl=Join-Path $Fixture 'null-dacl.txt'
+Write-AbitPrivateBytes $nullDacl ([Text.Encoding]::UTF8.GetBytes('synthetic'))
+$before=(Get-Acl -LiteralPath $nullDacl).Sddl
+try {
+  $acl=Get-Acl -LiteralPath $nullDacl
+  $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:NO_ACCESS_CONTROL',[Security.AccessControl.AccessControlSections]::Access)
+  Set-Acl -LiteralPath $nullDacl -AclObject $acl
+  Assert-Code 'PRIVATE_ACL_REQUIRED' {Read-AbitPrivateJson $nullDacl}
+} finally {
+  $restore=Get-Acl -LiteralPath $nullDacl
+  $restore.SetSecurityDescriptorSddlForm($before)
+  Set-Acl -LiteralPath $nullDacl -AclObject $restore
+}
+`;
+
+const archive = String.raw`
+$programFiles=Join-Path $Fixture 'Program Files'
+New-AbitPrivateDirectory $programFiles
+function Get-AbitNativeProgramFiles {return $programFiles}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function New-Zip([string]$Name,[string[]]$Entries){
+  $archive=Join-Path $Fixture $Name
+  $zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
+  try {
+    foreach($entryName in $Entries){
+      $entry=$zip.CreateEntry($entryName)
+      $stream=$entry.Open();$bytes=[Text.Encoding]::UTF8.GetBytes('synthetic')
+      try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+    }
+  }finally{$zip.Dispose()}
+  return $archive
+}
+$prefix='node-v24.24.0-win-x64/'
+$archive=New-Zip 'wrong-root.zip' @('untrusted/node.exe','untrusted/a','untrusted/b')
+$script:AbitNodeSHA256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-Code 'NODE_ARCHIVE_LAYOUT_INVALID' {Install-AbitNodeRuntime $archive}
+$archive=New-Zip 'traversal.zip' @(($prefix+'node.exe'),($prefix+'../outside'),($prefix+'a'))
+$script:AbitNodeSHA256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-Code 'NODE_ARCHIVE_PATH_INVALID' {Install-AbitNodeRuntime $archive}
+$archive=New-Zip 'case-collision.zip' @(($prefix+'node.exe'),($prefix+'NODE.EXE'),($prefix+'a'))
+$script:AbitNodeSHA256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-Code 'NODE_ARCHIVE_DUPLICATE' {Install-AbitNodeRuntime $archive}
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $programFiles 'ABiT Remote\runtime'))) 'Rejected archive was installed'
+Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $programFiles 'ABiT Remote') -Force).Count -eq 0) 'Owned archive staging leaked'
+`;
+
+const flow = String.raw`
+$programData=Join-Path $Fixture 'ProgramData'
+$programFiles=Join-Path $Fixture 'Program Files'
+New-AbitPrivateDirectory $programData;New-AbitPrivateDirectory $programFiles
+$env:ProgramData=$programData
+$script:Installed=$false;$script:PackageCalls=0;$script:BootstrapCalls=0;$script:BindCalls=0;$script:HttpCalls=0
+$script:PackageUncertain=$false;$script:WrongConnectedId=$false
+$nativeBytes=New-Object byte[] $script:AbitAgentBytes
+$script:AbitAgentSHA384=Hash-Bytes $nativeBytes
+$script:Pair=New-TestPair
+$script:Pair.Package.bootstrap.sha256=Hash-Bytes ([Text.Encoding]::UTF8.GetBytes('synthetic-bootstrap')) 'SHA256'
+$script:Native=[pscustomobject]@{Hex=('11'*48);NodeId=('node/console/'+[Convert]::ToBase64String((New-Object byte[] 48)).Replace('+','@').Replace('/','$'))}
+$runtime=Join-Path $programFiles 'ABiT Remote\runtime'
+$binary=Join-Path $programFiles 'Mesh Agent\MeshAgent.exe'
+$node=Join-Path $runtime 'node.exe'
+$script:FakeService=[pscustomobject]@{Name='Mesh Agent';State='Running';StartMode='Auto';StartName='LocalSystem';PathName=('"'+$binary+'"')}
+function Get-AbitNativeProgramFiles {return $programFiles}
+function Get-AbitMeshServices {if($script:Installed){return @($script:FakeService)};return @()}
+function Get-CimInstance {param($ClassName,$Filter) if($ClassName -eq 'Win32_Processor'){return [pscustomobject]@{Architecture=9}};if($ClassName -eq 'Win32_Service'){return $script:FakeService};throw 'Unexpected CIM call'}
+function Start-Process {param($FilePath) if($FilePath -cne $script:Pair.Start.verificationUri){throw 'Unexpected browser launch'}}
+function Start-Sleep {param($Seconds) Assert-True ($Seconds -ge 5) 'Polling too fast'}
+function Install-AbitNodeRuntime {
+  param($Archive)
+  New-AbitPrivateDirectory (Join-Path $programFiles 'ABiT Remote');New-AbitPrivateDirectory $runtime
+  Write-AbitPrivateBytes $node ([Text.Encoding]::UTF8.GetBytes('synthetic-node'))
+  return $node
+}
+function Assert-AbitNodeRuntime {param($Directory) Assert-True ($Directory -ceq $runtime) 'Unexpected runtime path';return $node}
+function Get-AbitServiceExecutable {param($Service) Assert-True ($Service.Name -ceq 'Mesh Agent') 'Wrong service';return $binary}
+function Get-AbitNodeIdentity {param($Binary) Assert-True ($Binary -ceq $binary) 'Wrong binary identity query';return $script:Native}
+function Get-AbitRecoveryPolicy {param($ServiceName) return [pscustomobject]@{ResetSeconds=7200;Types=@(1,1,1);Delays=@(5000,5000,5000);NonCrashFailures=$true}}
+function Set-AbitNewServiceRecovery {param($Service) return $script:FakeService}
+function Invoke-AbitProcess {
+  param($Executable,$Arguments,$Directory,$TimeoutSeconds)
+  Assert-True ($Executable.EndsWith('powershell.exe')) 'Unexpected executable'
+  Assert-True ($Arguments -contains '-Install') 'Bootstrap not explicitly activated'
+  $script:BootstrapCalls++
+  New-AbitPrivateDirectory (Join-Path $programFiles 'Mesh Agent')
+  Write-AbitPrivateBytes $binary $nativeBytes
+  Write-AbitPrivateBytes ([IO.Path]::ChangeExtension($binary,'.msh')) $script:Pair.Settings
+  $script:Installed=$true
+  return [pscustomobject]@{ExitCode=0;Stdout='';Stderr=''}
+}
+function Invoke-AbitHttp {
+  param($Uri,$Method='GET',$Body,$Token,$Destination,$MaximumBytes,[switch]$OfficialNode)
+  $script:HttpCalls++
+  if($Uri.EndsWith('/pair/device/start')){return $script:Pair.Start}
+  if($Uri.EndsWith('/pair/device/poll')){
+    $state=if($script:BindCalls){'connected'}else{'approved'}
+    $value=[ordered]@{pairingId=$script:Pair.Start.pairingId;expiresAt=$script:Pair.Start.expiresAt;intervalSeconds=5;state=$state;ownerUserId=$script:Pair.Package.ownerUserId;groupId=$script:Pair.Package.groupId}
+    if($script:BindCalls){$value.nodeId=if($script:WrongConnectedId){'node/console/'+('B'*64)}else{$script:Native.NodeId};$value.online=$true}
+    return [pscustomobject]$value
+  }
+  if($Uri.EndsWith('/pair/device/package')){
+    $script:PackageCalls++
+    if($script:PackageUncertain){throw 'Synthetic uncertain network result'}
+    return $script:Pair.Package
+  }
+  if($Uri.EndsWith('/pair/device/bind')){
+    $script:BindCalls++
+    Assert-True ($Body.nodeIdHex -ceq $script:Native.Hex) 'Wrong bind field/value'
+    return [pscustomobject]@{pairingId=$script:Pair.Start.pairingId;state='bound';nodeId=$script:Native.NodeId}
+  }
+  if($Destination){
+    if($Uri -ceq $script:Pair.Package.nativeAgent.url){Assert-True ($Token -ceq $script:Pair.Start.deviceToken) 'Missing artifact token';Write-AbitPrivateBytes $Destination $nativeBytes;return}
+    if($Uri -ceq $script:Pair.Package.bootstrap.url){Write-AbitPrivateBytes $Destination ([Text.Encoding]::UTF8.GetBytes('synthetic-bootstrap'));return}
+    if($Uri -ceq $script:AbitNodeUrl -and $OfficialNode){Assert-True (-not $Token) 'Device token sent to Node';Write-AbitPrivateBytes $Destination ([Text.Encoding]::UTF8.GetBytes('synthetic-zip'));return}
+  }
+  throw 'Unexpected network operation'
+}
+`;
+
+const success = String.raw`
+$result=Invoke-AbitConnect
+Assert-True ($result.status -ceq 'connected') 'Successful identity proof not returned'
+Assert-True ($script:PackageCalls -eq 1 -and $script:BootstrapCalls -eq 1 -and $script:BindCalls -eq 1) 'Mutation duplicated'
+$receiptPath=Join-Path $programData 'ABiT Remote\installation.json'
+$receipt=Read-AbitPrivateJson $receiptPath
+Assert-True ($receipt.ownerUserId -ceq $script:Pair.Package.ownerUserId -and $receipt.groupId -ceq $script:Pair.Package.groupId -and $receipt.nodeId -ceq $script:Native.NodeId) 'Receipt identity mismatch'
+$receiptBytes=[IO.File]::ReadAllText($receiptPath)
+Assert-True (-not $receiptBytes.Contains($script:Pair.Start.deviceToken) -and -not $receiptBytes.Contains($script:Pair.Package.settingsBase64)) 'Transient secret retained in ownership receipt'
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $programData 'ABiT Remote\pending-installation.json'))) 'Transient package journal retained'
+$beforeCalls=$script:HttpCalls
+$again=Invoke-AbitConnect
+Assert-True ($again.status -ceq 'already-installed' -and $script:HttpCalls -eq $beforeCalls -and $script:BootstrapCalls -eq 1) 'Repeat install changed identity or reapproved'
+Assert-True ([IO.File]::ReadAllText($receiptPath) -ceq $receiptBytes) 'Repeat install rewrote ownership receipt'
+`;
+
+const uncertain = String.raw`
+$script:PackageUncertain=$true
+try{$null=Invoke-AbitConnect;throw 'Expected uncertain package failure'}catch{if($_.Exception.Message -eq 'Expected uncertain package failure'){throw}}
+$pending=Read-AbitPrivateJson (Join-Path $programData 'ABiT Remote\pending-installation.json')
+Assert-True ($pending.phase -ceq 'package-requesting' -and $pending.reviewRequired) 'Uncertain one-use boundary not retained'
+Assert-True ($script:PackageCalls -eq 1 -and $script:BootstrapCalls -eq 0) 'Unknown redemption was replayed/installed'
+Assert-Code 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' {Invoke-AbitConnect}
+Assert-True ($script:PackageCalls -eq 1) 'Retry redeemed an uncertain package'
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $programData 'ABiT Remote\installation.json'))) 'Uncertain result claimed success'
+`;
+
+const wrongNode = String.raw`
+$script:WrongConnectedId=$true
+Assert-Code 'NATIVE_IDENTITY_CHANGED' {Invoke-AbitConnect}
+Assert-True ($script:BootstrapCalls -eq 1 -and $script:BindCalls -eq 1) 'Expected isolated install/bind not exercised'
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $programData 'ABiT Remote\installation.json'))) 'Wrong native device claimed connected'
+$pending=Read-AbitPrivateJson (Join-Path $programData 'ABiT Remote\pending-installation.json')
+Assert-True ($pending.phase -ceq 'bound-awaiting-connection' -and $pending.reviewRequired) 'Installed-but-unconfirmed state was lost'
+`;
+
+const foreign = String.raw`
+$script:Installed=$true
+Assert-Code 'EXISTING_AGENT_REQUIRES_REVIEW' {Invoke-AbitConnect}
+Assert-True ($script:HttpCalls -eq 0 -and $script:BootstrapCalls -eq 0) 'Existing unowned agent was changed or paired'
+`;
+
+
+test('public Windows script and gateway release pins agree, with one fixed-origin marker',()=>{
+  assert.equal(source.split("$script:AbitPublicOrigin='https://mcp.abit.ai'").length,2);
+  for(const value of [WINDOWS_AGENT_PIN.sha384,WINDOWS_NODE_PIN.version,WINDOWS_NODE_PIN.url,WINDOWS_NODE_PIN.sha256]) assert.ok(source.includes(value));
+  const rendered=renderWindowsInstaller(source,'https://fixture.example.invalid');
+  assert.ok(rendered.includes("$script:AbitPublicOrigin='https://fixture.example.invalid'"));
+  assert.equal(rendered.includes('https://mcp.abit.ai'),false);
+});
+
+test('Windows manifest binds origin, owner group, exact packages, expiry and safe settings',windows,t=>run(t,manifest));
+test('Windows private records reject unsafe read/write ACLs and replace only owned records',windows,t=>run(t,privacy));
+test('Windows Node extraction rejects wrong roots, traversal and case collisions before runtime commit',windows,t=>run(t,archive));
+test('Windows orchestrator records only exact online identity and repeats as a read-only no-op',windows,t=>run(t,flow+success));
+test('Windows orchestrator retains uncertain package redemption and never replays it',windows,t=>run(t,flow+uncertain));
+test('Windows orchestrator refuses a different final native node and preserves waiting state',windows,t=>run(t,flow+wrongNode));
+test('Windows orchestrator refuses unowned existing agents before any pairing or installation',windows,t=>run(t,flow+foreign));
+
+
+test('Windows IEX preserves the interactive host while file invocation returns sanitized status codes',windows,t=>{
+  const fixture=ensurePrivateDirectory(mkdtempSync(path.join(root,'.runtime','abit-connect-entrypoint-')));
+  t.after(()=>rmSync(fixture,{recursive:true,force:true}));
+  const anchor='$result=Invoke-AbitConnect';
+  assert.equal(source.split(anchor).length,2);
+  for(const [label,replacement,expected] of [
+    ['failure',"Stop-AbitInstall 'SYNTHETIC_FAILURE'; $result=$null",1],
+    ['stopped',"$result=[pscustomobject]@{status='already-installed';serviceRunning=$false}",2],
+    ['connected',"$result=[pscustomobject]@{status='connected';serviceRunning=$true}",0]
+  ]){
+    const script=path.join(fixture,label+'.ps1');
+    writeFileSync(script,source.replace(anchor,replacement));
+    const file=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],{encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:1048576});
+    assert.equal(file.status,expected,file.stdout+file.stderr);
+    const command="$ErrorActionPreference='Stop'; $global:LASTEXITCODE=123; Invoke-Expression ([IO.File]::ReadAllText("+quoted(script)+")); if($global:LASTEXITCODE -ne "+expected+"){throw 'Exit status was lost'}; Write-Output 'INTERACTIVE_HOST_REMAINED_OPEN'";
+    const inline=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(command,'utf16le').toString('base64')],{encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:1048576});
+    assert.equal(inline.status,0,inline.stdout+inline.stderr);
+    assert.match(inline.stdout,/INTERACTIVE_HOST_REMAINED_OPEN/);
+    if(inline.stderr){
+      // EncodedCommand serializes normal host/progress messages on stderr as CLIXML.
+      assert.match(inline.stderr,/^#< CLIXML/);
+      const streams=[...inline.stderr.matchAll(/\bS="([^"]+)"/g)].map(match=>match[1].toLowerCase());
+      assert.ok(streams.length>0&&streams.every(stream=>['information','progress'].includes(stream)),inline.stderr);
+    }
+  }
+});

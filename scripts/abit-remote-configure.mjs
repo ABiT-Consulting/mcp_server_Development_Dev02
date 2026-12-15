@@ -71,6 +71,8 @@ export function buildReleasePlan(options = {}, environment = process.env) {
   const publicUrl = httpsOrigin(options.publicUrl || 'https://mcp.abit.ai');
   if (options.googleOidc !== undefined && typeof options.googleOidc !== 'boolean') fail('Google OIDC requires an explicit boolean opt-in.');
   const google = options.googleOidc === true ? googleStrategy(publicUrl, environment) : null;
+  if (options.devicePairing !== undefined && typeof options.devicePairing !== 'boolean') fail('Device pairing requires an explicit boolean opt-in.');
+  if (options.devicePairing === true && !google) fail('Self-service device pairing requires the Google OIDC sign-in configuration.');
   const runtimeBase = path.join(repository, '.runtime');
   const output = safePath(options.output || path.join(runtimeBase, 'abit-remote-release'));
   const relative = path.relative(runtimeBase, output);
@@ -120,12 +122,18 @@ export function buildReleasePlan(options = {}, environment = process.env) {
     meshConfig.domains.console.authStrategies = { oidc: google };
     gatewayEnv.ABIT_GOOGLE_CLIENT_ID = google.client.client_id;
   }
+  if (options.devicePairing === true) {
+    meshConfig.settings.abitDeviceAdmissionDatabase = path.join(output, 'gateway', 'auth.sqlite');
+    gatewayEnv.ABIT_DEVICE_PAIRING_ENABLED = '1';
+    gatewayEnv.ABIT_MESH_CONFIG = path.join(output, 'config.json');
+  }
   return {
     schema: 'abit-remote-release-plan/v1', output, repository, publicUrl: publicUrl.origin,
     gatewayPort, meshPort, agentPort, gatewayEnv, meshConfig,
     callbacksConfigured: redirects.length, requiresObservedCallback: redirects.length === 0,
     meshVersion: pinnedMeshVersion,
     googleOidcConfigured: google !== null,
+    devicePairingConfigured: options.devicePairing === true,
     googleOidc: google ? { issuer: googleIssuer, redirectUri: google.client.redirect_uri, scopes: ['openid', 'profile', 'email'] } : null,
     publicNativeRoutes: { websocket: nativeWebSockets.map(p => '/console/' + p), get: nativeHttp.map(p => '/console/' + p) },
     activation: 'not-performed'
@@ -235,9 +243,19 @@ function operatorNotes(plan) {
     'These downloads require the operator session. Transfer files and independent SHA-384 records through an approved channel.',
     'Run the matching scripts/abit-device-bootstrap helper without Install first; inspect its validation result.',
     'Only the explicit Install switch invokes the upstream -fullinstall --copy-msh=1 command.',
-    'Node22.13+ (Node24 is the tested family) must be available to the eventual device service identity for ABiT tools.',
-    'Verify hostname, group/account, Node service PATH and selected native session in the dashboard after installation.',
+    'The one-command Windows installer supplies a managed private Node runtime. Legacy Windows/Linux devices still require a compatible Node22.13+ executable accessible to the service identity.',
+    'Verify hostname, owning account/group, selected runtime and native session after installation. New Windows pairing must confirm its exact certificate identity online.',
     'Do not replace an existing Mesh agent using these helpers; use a separately reviewed migration/upgrade.',
+    '',
+    '## One-command Windows pairing',
+    'Pairing opt-in: ' + (plan.devicePairingConfigured ? 'configured; not activated' : 'disabled'),
+    'The --device-pairing option requires --google-oidc and adds the exact same private gateway auth.sqlite admission database to the native service.',
+    'Before native startup, use scripts/abit-device-pairing-prepare.mjs --config PATH --write to initialize the auth key/database and durable admission schema without creating any device or group.',
+    'Apply the reviewed scripts/abit-mesh-device-admission-patch.mjs explicitly after npm ci. Both native launcher and gateway verify the patch and private registry before enabling pairing.',
+    'The verified raw Windows agent must exist at agentbuilds/legacy-1.2.6/MeshService64.exe beneath this Mesh datapath. The pinned release gateway rehashes it before serving installation.',
+    'The /connect page serves the one-command Windows installer only after Google configuration, native admission, exact database binding and pinned artifacts pass preflight.',
+    'The command installs a private Node runtime and Automatic background service, binds the native certificate identity to the approved account, and reports Connected only after exact account/group/node readback.',
+    'Run the actual Google callback and new Windows server pairing acceptance before declaring rollout complete. Existing pilot agent ownership is preserved.',
     '',
     '## Release/rollback',
     'No public release is approved by this generated file. Confirm hostname ownership, exact proxy routing and all pending gates.',
@@ -259,7 +277,7 @@ export function writeReleasePlan(plan) {
   const files = {
     'config.json': JSON.stringify(meshConfig, null, 2) + '\n',
     'gateway.env': '# Inactive ABiT release candidate. Load with node --env-file; do not source as shell code.\n' + Object.entries(plan.gatewayEnv).map(([key, value]) => key + '=' + envValue(value)).join('\n') + '\n',
-    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
+    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, devicePairingConfigured: plan.devicePairingConfigured, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
     'OPERATIONS.md': operatorNotes(plan)
   };
   for (const [name, value] of Object.entries(files)) writeFileSync(path.join(privateRoot, name), value, { flag: 'wx', mode: 0o600 });
@@ -273,6 +291,7 @@ function parseArgs(args) {
     const arg = args[i];
     if (arg === '--write') options.write = true;
     else if (arg === '--google-oidc') options.googleOidc = true;
+    else if (arg === '--device-pairing') options.devicePairing = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--oauth-redirect') { if (!args[i + 1] || args[i + 1].startsWith('--')) fail('Missing --oauth-redirect value.'); options.oauthRedirects.push(args[++i]); }
     else if (names[arg]) { if (!args[i + 1] || args[i + 1].startsWith('--')) fail('Missing ' + arg + ' value.'); options[names[arg]] = args[++i]; }
@@ -285,7 +304,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     assertHubNodeVersion();
     const options = parseArgs(process.argv.slice(2));
     if (options.help) {
-      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--google-oidc] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing ChatGPT callback remains deny-all. Google opt-in requires ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET from the environment or a private Node --env-file; never pass credential values as command-line arguments.');
+      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--google-oidc] [--device-pairing] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing ChatGPT callback remains deny-all. Google opt-in requires ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET from the environment or a private Node --env-file; never pass credential values as command-line arguments.');
     } else {
       const plan = buildReleasePlan(options);
       console.log(JSON.stringify(options.write ? writeReleasePlan(plan) : { valid: true, writesPerformed: false, activation: plan.activation, directory: plan.output, publicUrl: plan.publicUrl, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ports: { gateway: plan.gatewayPort, meshWeb: plan.meshPort, meshAgent: plan.agentPort } }, null, 2));

@@ -444,7 +444,8 @@ async function claimBrokerLock(root) {
 }
 
 export async function runBrowserWorkerCli(argv = process.argv.slice(2)) {
-  if (Number(process.versions.node.split('.')[0]) < 22) fail('NODE_VERSION_UNSUPPORTED', 'Node.js 22 or newer is required');
+  const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+  if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 13)) fail('NODE_VERSION_UNSUPPORTED', 'Node.js 22.13 or newer is required');
   const options = cliOptions(argv);
   const root = expandTargetPath(options.root || '~/.abit-remote/browser');
   const tokenFile = expandTargetPath(options['token-file'] || '~/.abit-remote/browser.key');

@@ -32,7 +32,7 @@ Current checkpoint: approved live pilot on 2026-12-15. Public protocol tests are
 | Capability | Recorded evidence | Still required |
 | --- | --- | --- |
 | Gateway/public route | ABIT-DEV-LINUX deployment; exact public /health returned service abit-remote/version0.1.0-preview; public authenticated console HTTP and WebSocket control passed | Longer-running edge/TLS renewal and general production recovery coverage. |
-| Account/OAuth/MFA | Real password+TOTP login; restricted /mfa/setup; approved browser-bound owner setup; SDK discovery, DCR, exact QA callback, explicit consent and PKCE passed | Human owner password/MFA handover and actual ChatGPT callback/connection acceptance. |
+| Account/OAuth/MFA | Synthetic public browser owner setup, TOTP enrollment and fresh login passed after the auth-form origin fix; SDK discovery/DCR, explicit consent and PKCE passed | Human owner password/MFA handover and actual ChatGPT callback/connection acceptance. |
 | Dashboard | Devices/Jobs/Audit component tests; real delegated-account dashboard/console; public login page visually checked | Owner browser journeys and client application UAT. |
 | Persistent device agents | DEV-02 Windows x64 LocalSystem service and Linux x64 jimran user service installed, online and reconnected with the same identities after individual idle service restarts | Host reboot, controlled upgrade and full rollback tests. |
 | Device rights/commands/files | Real public MCP identity, permitted DEV-02 shell, wrong-device denial, file create/read/edit, original backup, metadata preservation and stale-hash rejection passed; public MCP selection/identity verified on Linux as well | Full OS/version and client workload coverage. |
@@ -261,7 +261,7 @@ The user approved this pilot's public activation and permanent device enrollment
 
 ### Hub and public route
 
-Initial public protocol acceptance used d01170fb49ee1ab3390b3a89712cf0a704a22bda (public proxy/MFA/session work and Windows bootstrap privacy). The subsequent live core activation 196d460 includes approved owner setup, command pipe-drain handling and native socket coercion. Public health, /setup and OAuth S256 metadata were verified after that activation; native feature activation is recorded separately below.
+Initial public protocol acceptance used d01170fb49ee1ab3390b3a89712cf0a704a22bda (public proxy/MFA/session work and Windows bootstrap privacy). The subsequent live core activation 196d460 includes approved owner setup, command pipe-drain handling and native socket coercion. Public health, /setup and OAuth S256 metadata were verified after that activation; native feature activation is recorded separately below. The later live auth-form correction 9f38a78 and its real public browser verification are recorded in their own subsection.
 The existing Linux checkout is /srv/abit-dev-linux/mcp_server_Development_Dev02.
 The enabled jimran user units are abit-remote-mesh.service, abit-remote-gateway.service and abit-remote-tunnel.service; lingering is enabled.
 They run as UID722237112 without sudo/root. Gateway and Mesh listeners remain loopback; the dedicated public tunnel serves https://mcp.abit.ai.
@@ -304,6 +304,18 @@ These checks are additional evidence sets; their counts are not added to the his
 The public MCP run verified explicit selection of both DEV-02 and abit-dev-linux. Final cleanup stopped the owned fixture, removed four owned fixture/proof/backup files and closed the browser. The QA OAuth grant was revoked; a subsequent request with its revoked access returned HTTP401. Protected acceptance receipts and the screenshot proof were retained.
 The QA client is an acceptance fixture. This did not create a connection in the owner's ChatGPT account and did not finish owner account onboarding.
 
+### Browser form correction and public onboarding verification
+
+A real human owner form submission failed with ORIGIN_DENIED before account provisioning. The earlier API/SDK acceptance had verified backend account creation, MFA and OAuth, but it had not exercised the browser-generated Origin on native HTML form submissions.
+The auth form pages used Referrer-Policy:no-referrer, which made Chromium serialize their native form POST Origin as null. The existing strict origin check rejected that request.
+
+Live fix 9f38a78 changes Referrer-Policy to same-origin only on auth-form responses. The global no-referrer policy and Host, Origin, CSRF and CSP guards remain unchanged. After a gateway-only restart, public header checks passed, null and foreign Origin requests still returned HTTP403, and all four platform/agent user services remained active.
+
+The actual Chromium regression in tests/abit-remote-auth-browser.test.mjs passed 6/6 with zero skipped tests; the existing auth suite passed 25/25. These are separate verification sets and are not added to earlier totals.
+At 05:52:43 UTC, an actual public synthetic browser journey passed setup/account creation, real TOTP enrollment and fresh login; DEV-02 and abit-dev-linux were both online. Form POSTs carried the exact browser-generated Origin, and dashboard access was denied until MFA completion. The synthetic account was deleted, its two test sessions were logged out, and the browser closed.
+The protected public-origin-browser-acceptance.json receipt records phase metadata and allowlisted POST path/origin observations. It also confirms the human imran account was still absent at that checkpoint. Human password/MFA handover and actual ChatGPT connection therefore remain separate, unfinished steps.
+The temporary QA callback remains removed and the live exact redirect allowlist remains empty pending the callback displayed by ChatGPT.
+
 ### Native desktop acceptance
 
 Native session selection and numeric socket compatibility passed 20/20 focused tests.
@@ -335,6 +347,7 @@ Operational receipts remain private and ignored by git:
 - Windows: .runtime/abit-remote-release/dev02-pilot-acceptance.json, dev02-agent-acl-verification.json, dev02-native-file-proof.json and dev02-native-pointer-proof.json.
 - Linux agent: .runtime/abit-linux-agent/installation-record.json and acceptance-report.json.
 - Public SDK: .runtime/abit-remote-release/public-sdk-acceptance.json and public-sdk-browser-proof.jpg.
+- Public browser forms: .runtime/abit-remote-release/public-origin-browser-acceptance.json.
 - Linux native: .runtime/abit-remote-release/native-loopback-acceptance.json and native-loopback-current.jpg; native-pointer-retry-acceptance.json; public-native-sdk-acceptance.json and public-native-proof.jpg.
 
 Keep enrollment settings, private keys, authenticator material, session cookies and screenshots out of committed reports.

@@ -335,7 +335,8 @@ export function createRemoteAuth({
     installed = true;
     const forms = express.Router();
     forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel', '/setup', '/api/setup/approve'], (req, res, next) => {
-      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
+      // Native form POSTs serialize Origin as null under no-referrer; preserve it for same-origin CSRF checks.
+      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
     enrollment.install(forms);

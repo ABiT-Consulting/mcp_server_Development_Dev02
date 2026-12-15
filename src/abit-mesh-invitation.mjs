@@ -38,7 +38,7 @@ export function createMeshInvitationBackend({baseUrl,tlsCa,meshFactory,login=log
       try{
         const {userId}=await authority(client,input);
         await available(client,userId);
-        if(typeof input.password!=='string'||input.password.length<16||input.password.length>128)throw fault('INVITATION_PASSWORD_INVALID','Use a password between 16 and 128 characters.');
+        if(typeof input.password!=='string'||input.password.length<12||input.password.length>128)throw fault('INVITATION_PASSWORD_INVALID','Use a password between 12 and 128 characters.');
         await client.createAccount({username:input.username,password:input.password,displayName:input.displayName,email:input.email});
         // New accounts must remain under mandatory MFA before receiving device rights.
         const pending=await login({baseUrl,username:input.username,password:input.password,tlsCa});

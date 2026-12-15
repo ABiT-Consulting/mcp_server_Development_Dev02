@@ -93,7 +93,7 @@ export function buildReleasePlan(options = {}) {
         title: 'ABiT Remote Console', newAccounts: false, certUrl: publicUrl.origin + '/',
         allowedOrigin: [publicUrl.hostname, '127.0.0.1'], lockAgentDownload: true,
         agentConfig: ['webSocketMaskOverride=1'],
-        passwordRequirements: { min: 16, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1, force2factor: true },
+        passwordRequirements: { min: 12, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1, force2factor: true },
         twoFactorCookieDurationDays: 0
       }
     }
@@ -132,7 +132,7 @@ function operatorNotes(plan) {
     'After setup, sign in again with password plus TOTP before dashboard access or explicit AI-client consent. Ordinary MFA enrollment does not require a private Mesh-console tunnel.',
     'Never enable skip2factor for the private proxy address or publish authenticator setup material in logs/source.',
     'For a new named owner, use /setup to create a browser-bound request. A fresh MFA-authenticated full administrator approves that exact non-secret request ID, account and group through /api/setup/approve.',
-    'The same browser privately chooses a 16..128-character password with uppercase, lowercase, digit and symbol. Approval is expiring and single-use; existing accounts are not reset.',
+    'The same browser privately chooses a 12..128-character password with uppercase, lowercase, digit and symbol. Approval is expiring and single-use; existing accounts are not reset.',
     'Owner provisioning grants only its approved group profile (pilot rights131087), with siteadmin0 and no automatic dashboard/OAuth login. Complete password login, /mfa/setup and a fresh password+TOTP login before normal access.',
     'Create other named operator accounts and device-group permissions deliberately; do not share the administrator account.',
     'Grant command/file/desktop rights deliberately. Installer possession is enrollment authority, not an expiring pairing code.',

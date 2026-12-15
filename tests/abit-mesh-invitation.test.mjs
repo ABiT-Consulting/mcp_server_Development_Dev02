@@ -159,7 +159,7 @@ test('provision rechecks authority and account availability after approval',asyn
 });
 
 test('invalid password input cannot create an account',async t=>{
-  for(const value of [undefined,null,123,'','x'.repeat(13),'x'.repeat(14),'x'.repeat(15),'x'.repeat(129),'x'.repeat(257)])await t.test(String(value).slice(0,25),async()=>{
+  for(const value of [undefined,null,123,'','x'.repeat(9),'x'.repeat(10),'Aa1!'+'x'.repeat(7),'x'.repeat(129),'x'.repeat(257)])await t.test(String(value).slice(0,25),async()=>{
     const {state,backend}=harness();
     await assert.rejects(backend.provision({...target(),password:value}),hasCode('INVITATION_PASSWORD_INVALID'));
     assert.equal(count(state,'createAccount'),0);
@@ -168,8 +168,8 @@ test('invalid password input cannot create an account',async t=>{
   });
 });
 
-test('password lengths at the live policy boundaries16 and128 are accepted',async t=>{
-  for(const length of [16,128])await t.test('length '+length,async()=>{
+test('password lengths at the live policy boundaries12 and128 are accepted',async t=>{
+  for(const length of [12,128])await t.test('length '+length,async()=>{
     const {state,backend}=harness();const boundedPassword='Aa1!'+'x'.repeat(length-4);
     assert.deepEqual(await backend.provision({...target(),password:boundedPassword}),{userId:invitedUserId});
     assert.equal(state.calls.find(call=>call.method==='createAccount').args.password.length,length);

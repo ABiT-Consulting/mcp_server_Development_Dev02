@@ -102,7 +102,7 @@ The required MFA policy has no skip2factor exception for the adapter/proxy loopb
 
 Named owner accounts can be requested at /setup. The request is bound to an HttpOnly browser cookie and exposes only a non-secret request ID for administrative approval.
 A currently MFA-authenticated full Mesh administrator approves the exact request, account name and device group through /api/setup/approve. The same requesting browser then chooses the account password privately; approval is expiring, CSRF-protected and single-use.
-The live password policy is 16 to 128 characters, including uppercase, lowercase, digit and symbol. Existing accounts are refused rather than overwritten or reset.
+The live password policy is 12 to 128 characters, including uppercase, lowercase, digit and symbol. Existing accounts are refused rather than overwritten or reset.
 Provisioning grants siteadmin=0 and exactly the approved group rights; the owner pilot profile uses rights 131087. It does not set emailVerified, send a secret invitation link or automatically create a dashboard/OAuth session.
 The new owner must complete password login, the limited /mfa/setup flow, and a fresh password+TOTP login before normal account access.
 The live administrator/operator and a nonhuman owner-flow fixture passed real MFA and OAuth verification. The human owner handover remains pending.

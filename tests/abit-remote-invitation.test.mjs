@@ -251,15 +251,24 @@ test('rate limit and a failed password policy check do not consume approval or e
   assert.equal(g.calls.length, 0);
 });
 
-test('the displayed and enforced password minimum is sixteen characters', async t => {
+test('the displayed and enforced password minimum is twelve characters', async t => {
   const f = await fixture(t), request = await f.ready();
-  assert.match(request.response.text, /at least 16 characters/);
-  const tooShort = 'Aa1!' + 'a'.repeat(11);
+  assert.match(request.response.text, /at least 12 characters/);
+  assert.equal((request.response.text.match(/minlength="12"/g) || []).length, 2);
+  const { buildReleasePlan } = await import('../scripts/abit-remote-configure.mjs');
+  const { default: upstream } = await import('meshcentral/common.js');
+  const policy = buildReleasePlan().meshConfig.domains.console.passwordRequirements;
+  assert.deepEqual(policy, { min: 12, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1, force2factor: true });
+  const tooShort = 'Aa1!' + 'a'.repeat(7);
+  assert.equal(tooShort.length, 11);
+  assert.equal(upstream.checkPasswordRequirements(tooShort, policy), false);
   const rejected = await f.call('/setup', { jar: request.jar, fields: { csrf: request.csrf, password: tooShort, passwordConfirm: tooShort } });
   assert.equal(rejected.status, 400);
   assert.equal(f.calls.length, 0);
   assert.equal(f.invitation.status(request.requestId).state, 'approved');
-  const accepted = 'Aa1!' + 'a'.repeat(12);
+  const accepted = 'Aa1!' + 'a'.repeat(8);
+  assert.equal(accepted.length, 12);
+  assert.equal(upstream.checkPasswordRequirements(accepted, policy), true);
   assert.equal((await f.call('/setup', { jar: request.jar, fields: { csrf: request.csrf, password: accepted, passwordConfirm: accepted } })).status, 303);
   assert.equal(f.calls.length, 1);
 });
@@ -315,15 +324,15 @@ test('passwords above the live upstream 128-character maximum are rejected befor
 
 test('underscore alone fails the pinned Mesh symbol requirement before invitation consumption', async t => {
   const { default: upstream } = await import('meshcentral/common.js');
-  const policy = { min: 16, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1 };
+  const policy = { min: 12, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1 };
   const f = await fixture(t), request = await f.ready();
-  const underscoreOnly = 'Aa1_' + 'a'.repeat(12);
+  const underscoreOnly = 'Aa1_' + 'a'.repeat(8);
   assert.equal(upstream.checkPasswordRequirements(underscoreOnly, policy), false);
   const rejected = await f.call('/setup', { jar: request.jar, fields: { csrf: request.csrf, password: underscoreOnly, passwordConfirm: underscoreOnly } });
   assert.equal(rejected.status, 400);
   assert.equal(f.calls.length, 0);
   assert.equal(f.invitation.status(request.requestId).state, 'approved');
-  const accepted = 'Aa1!' + 'a'.repeat(12);
+  const accepted = 'Aa1!' + 'a'.repeat(8);
   assert.equal(upstream.checkPasswordRequirements(accepted, policy), true);
   assert.equal((await f.call('/setup', { jar: request.jar, fields: { csrf: request.csrf, password: accepted, passwordConfirm: accepted } })).status, 303);
   assert.equal(f.calls.length, 1);

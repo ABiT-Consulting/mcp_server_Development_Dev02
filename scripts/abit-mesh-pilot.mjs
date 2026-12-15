@@ -209,7 +209,7 @@ export async function runMeshPilot({ progress = () => {}, onReady, watchdogMs = 
         '': { newAccounts: false, title: 'Isolated pilot' },
         console: { title: 'ABiT isolated pilot', allowedOrigin: ['127.0.0.1', 'abit-pilot.invalid'], newAccounts: true, newAccountsCaptcha: false,
           agentNoProxy: true, agentConfig: ['nocertstore=1', 'disableUpdate=1', 'ignoreProxyFile=1', 'agentName=ABiT ephemeral pilot'],
-          passwordRequirements: { min: 16, upper: 1, lower: 1, numeric: 1, nonalpha: 1 } }
+          passwordRequirements: { min: 12, max: 128, upper: 1, lower: 1, numeric: 1, nonalpha: 1 } }
       }
     };
     await fs.writeFile(path.join(dataPath, 'config.json'), JSON.stringify(config, null, 2), { mode: 0o600 });

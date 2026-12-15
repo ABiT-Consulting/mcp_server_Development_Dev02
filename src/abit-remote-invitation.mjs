@@ -6,9 +6,9 @@ const fault = (code, message) => Object.assign(new Error(message), { code });
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' &&
   Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const validReference = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
-const defaultPasswordCheck = value => value.length >= 16 && value.length <= 128 && /[A-Z]/.test(value) && /[a-z]/.test(value) &&
+const defaultPasswordCheck = value => value.length >= 12 && value.length <= 128 && /[A-Z]/.test(value) && /[a-z]/.test(value) &&
   /[0-9]/.test(value) && /\W/.test(value) ? null :
-  'Use at least 16 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.';
+  'Use at least 12 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.';
 
 /**
  * A public reference identifies a setup request; only its HttpOnly browser cookie
@@ -91,9 +91,9 @@ export function createOwnerInvitation({
       '<p>Choose a password privately. You will then sign in, set up your authenticator, and sign in again with your password and verification code.</p>' +
       (message ? '<p role="alert">' + escape(message) + '</p>' : '') +
       '<form method="post" action="/setup"><input type="hidden" name="csrf" value="' + escape(csrf(req)) + '">' +
-      '<label for="setup-password">New password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" maxlength="128" required>' +
-      '<label for="setup-password-confirm">Confirm new password</label><input id="setup-password-confirm" name="passwordConfirm" type="password" autocomplete="new-password" maxlength="128" required>' +
-      '<p>Use at least 16 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.</p>' +
+      '<label for="setup-password">New password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>' +
+      '<label for="setup-password-confirm">Confirm new password</label><input id="setup-password-confirm" name="passwordConfirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>' +
+      '<p>Use at least 12 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.</p>' +
       '<button type="submit">Create account</button></form>'));
   }
   function install(router) {
@@ -137,7 +137,7 @@ export function createOwnerInvitation({
         let policyError;
         try { policyError = validatePassword(password); }
         catch { return problem(res, 503, 'The password policy could not be checked. Please try again later.'); }
-        if (policyError) return form(req, res, row, 'The password does not meet the account policy. Use at least 16 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.', 400);
+        if (policyError) return form(req, res, row, 'The password does not meet the account policy. Use at least 12 characters (maximum 128) with uppercase and lowercase letters, a number, and a symbol.', 400);
 
         const consumed = db.prepare("UPDATE auth_setup_requests SET state='consuming', consumed_at=? WHERE request_id=? AND token_hash=? AND state='approved' AND expires_at>?")
           .run(time(), row.request_id, sha(rawCookie(req)), time());

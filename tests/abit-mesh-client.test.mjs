@@ -90,6 +90,7 @@ async function fakeMesh(t, options = {}) {
       send(ws, { action: 'userinfo', userinfo: { _id: 'user//' + user, name: 'Verified ' + user } });
       ws.on('message', raw => {
         const message = JSON.parse(raw.toString());
+        if (message.action === 'adduser' && options.onAccount) { options.onAccount({ws,message,send,counts,user}); return; }
         if (message.action.startsWith('otpauth-') && options.onSecurity) { options.onSecurity({ws,message,send,counts,user}); return; }
         if (message.action === 'nodes' && options.onNodes) { options.onNodes({ws,message,send,counts,user}); return; }
         if (message.action === 'nodes') {
@@ -308,4 +309,22 @@ test('MFA setup disconnect after dispatch is an unknown outcome and is never rep
   const client = mesh.client();
   await assert.rejects(client.finishTotpEnrollment({ secret: 'JBSWY3DPEHPK3PXP', token: '123456' }), error => error.code === 'OUTCOME_UNKNOWN');
   assert.equal(attempts, 1); assert.equal(mesh.counts.controls, 1);
+});
+
+test('invited account creation accepts twelve characters and rejects eleven before dispatch', async t => {
+  const created = [];
+  const mesh = await fakeMesh(t, { onAccount({ ws, message, send }) {
+    created.push({ length: message.pass.length, siteadmin: message.siteadmin });
+    send(ws, { action: 'adduser', responseid: message.responseid, result: 'ok' });
+  } });
+  const client = mesh.client(), details = { username: 'fixture-owner' };
+  await assert.rejects(client.createAccount({ ...details, password: 'Aa1!' + 'x'.repeat(7) }), error => error.code === 'INVALID_ARGUMENT');
+  assert.equal(created.length, 0);
+  assert.equal(mesh.counts.controls, 0);
+  for (const length of [12, 128]) {
+    assert.deepEqual(await client.createAccount({ ...details, password: 'Aa1!' + 'x'.repeat(length - 4) }), { created: true });
+  }
+  assert.deepEqual(created, [{ length: 12, siteadmin: 0 }, { length: 128, siteadmin: 0 }]);
+  await assert.rejects(client.createAccount({ ...details, password: 'Aa1!' + 'x'.repeat(125) }), error => error.code === 'INVALID_ARGUMENT');
+  assert.equal(created.length, 2);
 });

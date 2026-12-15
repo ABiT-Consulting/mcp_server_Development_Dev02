@@ -250,7 +250,7 @@ export class MeshClient {
     return result.users.map(user => structuredClone(user));
   }
   async createAccount({ username, password, displayName, email }) {
-    if (typeof username !== 'string' || !/^[a-z0-9][a-z0-9_.@-]{0,63}$/.test(username) || typeof password !== 'string' || password.length < 16 || password.length > 128 ||
+    if (typeof username !== 'string' || !/^[a-z0-9][a-z0-9_.@-]{0,63}$/.test(username) || typeof password !== 'string' || password.length < 12 || password.length > 128 ||
         (displayName !== undefined && (typeof displayName !== 'string' || displayName.length > 256)) ||
         (email !== undefined && email !== '' && (typeof email !== 'string' || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))) throw fail('INVALID_ARGUMENT', 'Invalid invited account details.');
     const result = await this.#request({ action: 'adduser', username, pass: password, siteadmin: 0,

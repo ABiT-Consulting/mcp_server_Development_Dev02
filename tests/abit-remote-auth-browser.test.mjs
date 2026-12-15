@@ -9,7 +9,7 @@ import { chromium } from 'playwright';
 import { createRemoteAuth } from '../src/abit-remote-auth.mjs';
 import { createRemotePlatform } from '../src/abit-remote-platform.mjs';
 
-const PASSWORD = 'Synthetic-Browser-Password-93!';
+const PASSWORD = 'Aa1!' + 'b'.repeat(8); // Exact new-account minimum: 12 characters.
 const TOTP = '123456';
 const SETUP_SECRET = 'JBSWY3DPEHPK3PXP';
 const browserAvailable = existsSync(chromium.executablePath());

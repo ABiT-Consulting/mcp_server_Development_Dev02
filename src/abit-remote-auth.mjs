@@ -5,6 +5,7 @@ import { createOwnerInvitation } from './abit-remote-invitation.mjs';
 import { createDevicePairing } from './abit-device-pairing.mjs';
 import { createMeshInvitationBackend, INVITED_GROUP_RIGHTS } from './abit-mesh-invitation.mjs';
 import { DatabaseSync } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -232,6 +233,7 @@ export function createRemoteAuth({
     add.run(sha(refresh), 'refresh', grant.gid, grant.client_id, grant.scope, resource, Math.min(t + ttl.refresh, grant.expires_at));
     return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: accessExpiry - t, scope: grant.scope };
   }
+  const registrationRedirects = new AsyncLocalStorage();
   const clientsStore = {
     getClient(clientId) {
       const row = db.prepare('SELECT * FROM auth_clients WHERE client_id=?').get(clientId);
@@ -241,7 +243,21 @@ export function createRemoteAuth({
       return client;
     },
     registerClient(input) {
-      if (!Array.isArray(input.redirect_uris) || !input.redirect_uris.length || input.redirect_uris.length > 8 || !input.redirect_uris.every(redirectAllowed)) throw new InvalidClientMetadataError('Redirect URI is not allowed');
+      if (!Array.isArray(input.redirect_uris) || !input.redirect_uris.length || input.redirect_uris.length > 8 || !input.redirect_uris.every(redirectAllowed)) {
+        // Diagnose only public ChatGPT callbacks; never record request metadata or accept a redirect here.
+        const redirects = registrationRedirects.getStore()?.();
+        if (Array.isArray(redirects) && redirects.length === 1 && typeof redirects[0] === 'string' && redirects[0].length <= 256) {
+          const value = redirects[0];
+          try {
+            const url = new URL(value);
+            if (url.href === value && input.redirect_uris?.length === 1 && input.redirect_uris[0] === value &&
+                /^https:\/\/chatgpt\.com\/(?:connector\/oauth\/[A-Za-z0-9_-]{1,128}|connector_platform_oauth_redirect)$/.test(value)) {
+              console.warn(JSON.stringify({ event: 'abit_oauth_redirect_denied', redirectUri: value }));
+            }
+          } catch { /* Malformed URLs and diagnostic failures must retain the original denial. */ }
+        }
+        throw new InvalidClientMetadataError('Redirect URI is not allowed');
+      }
       if (input.token_endpoint_auth_method && !['none', 'client_secret_post'].includes(input.token_endpoint_auth_method)) throw new InvalidClientMetadataError('Unsupported client authentication method');
       if (input.grant_types?.some(x => !['authorization_code', 'refresh_token'].includes(x)) || input.response_types?.some(x => x !== 'code')) throw new InvalidClientMetadataError('Unsupported OAuth flow');
       if (input.scope && input.scope !== SCOPE) throw new InvalidClientMetadataError('Unsupported scope');
@@ -511,6 +527,8 @@ export function createRemoteAuth({
     });
     app.use(forms);
     if (pairing) app.use(pairing.router);
+    // Keep request-local access to the original redirect field; SDK schema parsing can normalize URLs.
+    app.use('/register', (req, _res, next) => registrationRedirects.run(() => req.body?.redirect_uris, next));
     app.use(mcpAuthRouter({
       provider, issuerUrl: issuer, resourceServerUrl: new URL(resource),
       scopesSupported: [SCOPE], resourceName: 'ABiT Remote Platform',
@@ -520,6 +538,6 @@ export function createRemoteAuth({
   cleanup();
   return {
     install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing,
-    close() { if (!closed) { closed = true; pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
+    close() { if (!closed) { closed = true; registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
   };
 }

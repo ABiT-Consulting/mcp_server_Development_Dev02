@@ -94,6 +94,11 @@ async function login(f, jar, username = 'alice', returnTo = '/', token) {
   assert.equal(result.location, returnTo);
   return result;
 }
+function registeredClientCount(f) {
+  const database = new DatabaseSync(f.options.dbPath, { readOnly: true });
+  try { return database.prepare('SELECT COUNT(*) AS count FROM auth_clients').get().count; }
+  finally { database.close(); }
+}
 async function register(f, options = {}) {
   const result = await f.call('/register', { method: 'POST', json: { client_name: 'ABiT test client', redirect_uris: ['http://127.0.0.1:48999/callback'], token_endpoint_auth_method: 'none', ...options } });
   assert.equal(result.status, 201, result.text);
@@ -316,6 +321,108 @@ test('public registration denies all redirects until an allowlist is configured'
   const result = await f.call('/register', { method: 'POST', json: { redirect_uris: ['https://client.example.invalid/callback'], token_endpoint_auth_method: 'none' } });
   assert.equal(result.status, 400);
   assert.throws(() => createRemoteAuth({ ...f.options, publicUrl: 'http://mcp.example.invalid' }), /HTTPS/);
+});
+
+test('denied public ChatGPT callbacks have a private diagnostic without registration or public reflection', async t => {
+  const events = [];
+  const warning = t.mock.method(console, 'warn', (...args) => events.push(args));
+  const redirects = ['https://chatgpt.com/connector/oauth/fixture_Abit-123', 'https://chatgpt.com/connector_platform_oauth_redirect'];
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid' });
+  for (const redirect of redirects) {
+    const result = await f.call('/register', { method: 'POST', json: { redirect_uris: [redirect], client_name: 'private-fixture-name', token_endpoint_auth_method: 'client_secret_post' } });
+    assert.equal(result.status, 400);
+    assert.deepEqual(result.data, { error: 'invalid_client_metadata', error_description: 'Redirect URI is not allowed' });
+    assert.equal(registeredClientCount(f), 0);
+  }
+  assert.deepEqual(events, redirects.map(redirectUri => [JSON.stringify({ event: 'abit_oauth_redirect_denied', redirectUri })]));
+
+  const allowed = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [redirects[0]] });
+  const registered = await register(allowed, { redirect_uris: [redirects[0]] });
+  assert.deepEqual(registered.redirect_uris, [redirects[0]]);
+  assert.equal(registeredClientCount(allowed), 1);
+  assert.equal(events.length, 2, 'Allowed callbacks must not produce denial diagnostics');
+
+  warning.mock.restore();
+  t.mock.method(console, 'warn', () => { throw new Error('Synthetic diagnostic sink failure'); });
+  const denied = await f.call('/register', { method: 'POST', json: { redirect_uris: [redirects[0]], token_endpoint_auth_method: 'none' } });
+  assert.equal(denied.status, 400);
+  assert.deepEqual(denied.data, { error: 'invalid_client_metadata', error_description: 'Redirect URI is not allowed' });
+  assert.equal(registeredClientCount(f), 0);
+});
+
+test('redirect diagnostics exclude unsafe, ambiguous and noncanonical values', async t => {
+  const events = [];
+  t.mock.method(console, 'warn', (...args) => events.push(args));
+  const safe = 'https://chatgpt.com/connector/oauth/fixture_Abit-123';
+  const cases = [
+    ['foreign host', ['https://example.invalid/connector/oauth/fixture']],
+    ['suffix host', ['https://chatgpt.com.example.invalid/connector/oauth/fixture']],
+    ['userinfo', ['https://private-user@chatgpt.com/connector/oauth/fixture']],
+    ['password', ['https://private-user:private-secret@chatgpt.com/connector/oauth/fixture']],
+    ['HTTP', [safe.replace('https:', 'http:')]],
+    ['custom port', [safe.replace('chatgpt.com', 'chatgpt.com:8443')]],
+    ['explicit default port', [safe.replace('chatgpt.com', 'chatgpt.com:443')]],
+    ['query', [safe + '?state=private-secret']],
+    ['empty query', [safe + '?']],
+    ['fragment', [safe + '#private-secret']],
+    ['empty fragment', [safe + '#']],
+    ['uppercase scheme', [safe.replace('https:', 'HTTPS:')]],
+    ['uppercase host', [safe.replace('chatgpt.com', 'CHATGPT.COM')]],
+    ['path normalization', ['https://chatgpt.com/unused/../connector/oauth/fixture']],
+    ['backslash', ['https://chatgpt.com/connector\\oauth/fixture']],
+    ['embedded control', [safe.replace('chatgpt', 'chat\tgpt')]],
+    ['trailing newline', [safe + '\n']],
+    ['surrounding whitespace', [' ' + safe + ' ']],
+    ['encoded identifier', ['https://chatgpt.com/connector/oauth/%66ixture']],
+    ['encoded slash', ['https://chatgpt.com/connector%2Foauth/fixture']],
+    ['unapproved path', ['https://chatgpt.com/oauth/callback']],
+    ['extra segment', [safe + '/extra']],
+    ['empty callback identifier', ['https://chatgpt.com/connector/oauth/']],
+    ['long identifier', ['https://chatgpt.com/connector/oauth/' + 'a'.repeat(129)]],
+    ['overlong URI', ['https://chatgpt.com/connector/oauth/' + 'a'.repeat(300)]],
+    ['two safe values', [safe, 'https://chatgpt.com/connector_platform_oauth_redirect']],
+    ['mixed values', [safe, 'https://example.invalid/callback']],
+    ['duplicate values', [safe, safe]],
+    ['too many values', Array(9).fill(safe)],
+    ['empty array', []],
+    ['non-string value', [null]],
+    ['not an array', safe],
+    ['malformed URL', ['not-a-url']],
+    ['missing redirects', undefined]
+  ];
+  for (const [name, redirect_uris] of cases) {
+    await t.test(name, async t => {
+      const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid' });
+      events.length = 0;
+      const result = await f.call('/register', { method: 'POST', json: { redirect_uris, token_endpoint_auth_method: 'none' } });
+      assert.equal(result.status, 400, result.text);
+      assert.equal(result.data.error, 'invalid_client_metadata');
+      assert.equal(events.length, 0, 'Unsafe callback metadata must not be logged');
+      assert.equal(registeredClientCount(f), 0);
+      for (const value of Array.isArray(redirect_uris) ? redirect_uris : [redirect_uris]) {
+        if (typeof value === 'string' && value.length) assert.ok(!result.text.includes(value), 'Input must not be reflected in the error');
+      }
+    });
+  }
+});
+
+test('concurrent registrations keep diagnostic redirect fields isolated per request', async t => {
+  const events = [];
+  t.mock.method(console, 'warn', (...args) => events.push(args));
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid' });
+  const first = 'https://chatgpt.com/connector/oauth/concurrent_first';
+  const second = 'https://chatgpt.com/connector/oauth/concurrent_second';
+  const requests = [[first], [first + '\n'], [second], [second + '?state=private-secret'], [first, second]];
+  const responses = await Promise.all(requests.map(redirect_uris => f.call('/register', {
+    method: 'POST', json: { redirect_uris, token_endpoint_auth_method: 'none' }
+  })));
+  for (const response of responses) {
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.data, { error: 'invalid_client_metadata', error_description: 'Redirect URI is not allowed' });
+  }
+  assert.deepEqual(events.map(([event]) => JSON.parse(event)).sort((a, b) => a.redirectUri.localeCompare(b.redirectUri)),
+    [first, second].map(redirectUri => ({ event: 'abit_oauth_redirect_denied', redirectUri })));
+  assert.equal(registeredClientCount(f), 0);
 });
 
 test('confidential clients require their issued secret; secret is encrypted on disk', async t => {

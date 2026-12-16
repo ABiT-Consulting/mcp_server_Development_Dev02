@@ -498,6 +498,7 @@ test('unsafe existing diagnostic targets stay untouched and registration remains
 test('confidential clients require their issued secret; secret is encrypted on disk', async t => {
   const f = await fixture(t), jar = new Map(), client = await register(f, { token_endpoint_auth_method: 'client_secret_post' });
   assert.ok(client.client_secret);
+  assert.equal(client.client_secret_expires_at, 0);
   await login(f, jar);
   const p = await pending(f, jar, client), { code } = await approve(f, jar, p);
   const denied = await exchange(f, p, code, { client_secret: 'incorrect-secret' });
@@ -506,6 +507,54 @@ test('confidential clients require their issued secret; secret is encrypted on d
   const result = await exchange(f, p, code);
   assert.equal(result.status, 200, result.text);
   for (const file of readdirSync(f.folder).filter(name => name !== 'auth.key')) assert.ok(!readFileSync(join(f.folder, file)).includes(Buffer.from(client.client_secret)), 'Client secret was persisted unencrypted');
+});
+
+test('registered clients survive 31 days while user tokens still expire and revoke', async t => {
+  const f = await fixture(t), alice = await grant(f, 'alice', { token_endpoint_auth_method: 'client_secret_post' });
+  assert.equal(alice.client.client_secret_expires_at, 0);
+  const future = Date.now() + 31 * 86400 * 1000;
+  f.advance(31 * 86400);
+  t.mock.method(Date, 'now', () => future);
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  const expired = await f.call('/token', { method: 'POST', form: {
+    grant_type: 'refresh_token', client_id: alice.client.client_id, client_secret: alice.client.client_secret,
+    refresh_token: alice.tokens.refresh_token, resource: f.resource
+  } });
+  assert.equal(expired.status, 400);
+  assert.equal(expired.data.error, 'invalid_grant');
+
+  const jar = new Map();
+  await login(f, jar);
+  const p = await pending(f, jar, alice.client), { code } = await approve(f, jar, p);
+  for (const client_secret of [undefined, 'incorrect-secret']) {
+    const denied = await exchange(f, p, code, { client_secret });
+    assert.equal(denied.status, 400);
+    assert.equal(denied.data.error, 'invalid_client');
+  }
+  const result = await exchange(f, p, code);
+  assert.equal(result.status, 200, result.text);
+  assert.equal((await f.call('/who', { headers: bearer(result.data.access_token) })).status, 200);
+  const revoked = await f.call('/revoke', { method: 'POST', form: {
+    client_id: alice.client.client_id, client_secret: alice.client.client_secret, token: result.data.refresh_token
+  } });
+  assert.equal(revoked.status, 200);
+  assert.equal((await f.call('/who', { headers: bearer(result.data.access_token) })).status, 401);
+
+  const database = new DatabaseSync(f.options.dbPath);
+  try {
+    const stored = database.prepare('SELECT metadata FROM auth_clients WHERE client_id=?').get(alice.client.client_id);
+    assert.equal(JSON.parse(stored.metadata).client_secret_expires_at, 0);
+    database.prepare('DELETE FROM auth_clients WHERE client_id=?').run(alice.client.client_id);
+  } finally { database.close(); }
+  const deleted = await exchange(f, p, code);
+  assert.equal(deleted.status, 400);
+  assert.equal(deleted.data.error, 'invalid_client');
+
+  const bob = await grant(f, 'bob');
+  assert.equal(Object.hasOwn(bob.client, 'client_secret'), false);
+  assert.equal(Object.hasOwn(bob.client, 'client_secret_expires_at'), false);
+  assert.equal((await f.call('/who', { headers: bearer(bob.tokens.access_token) })).data.userId, 'user//bob');
 });
 
 test('restart restores clients, dashboard sessions and OAuth grants from encrypted storage', async t => {

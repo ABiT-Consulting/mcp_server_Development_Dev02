@@ -556,7 +556,7 @@ export function createRemoteAuth({
     app.use(mcpAuthRouter({
       provider, issuerUrl: issuer, resourceServerUrl: new URL(resource),
       scopesSupported: [SCOPE], resourceName: 'ABiT Remote Platform',
-      clientRegistrationOptions: { clientSecretExpirySeconds: 30 * 86400 }
+      clientRegistrationOptions: { clientSecretExpirySeconds: 0 }
     }));
   }
   cleanup();

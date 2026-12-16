@@ -11,7 +11,26 @@ import admission from '../src/abit-device-admission.cjs';
 import { MESH_DEVICE_ADMISSION_PATCH, reviewedAdmissionGuardSource, patchMeshDeviceAdmissionSource, applyDeviceAdmissionPatch, verifyDeviceAdmissionPatch } from '../scripts/abit-mesh-device-admission-patch.mjs';
 
 const require = createRequire(import.meta.url), originalPath = path.join(path.dirname(require.resolve('meshcentral/package.json')), 'meshagent.js');
-const original = fs.readFileSync(originalPath), hash = data => createHash('sha256').update(data).digest('hex');
+const installed = fs.readFileSync(originalPath), hash = data => createHash('sha256').update(data).digest('hex');
+const installedHash = hash(installed);
+// Reconstruct only isolated fixture bytes when the reviewed patch is already installed.
+const patchModule = fs.readFileSync(new URL('../scripts/abit-mesh-device-admission-patch.mjs', import.meta.url), 'utf8');
+const snippets = new Script(patchModule.slice(patchModule.indexOf('const HEADER ='), patchModule.indexOf('function replaceOnce(')) +
+  ';({HEADER,RECOVERY_BEFORE,RECOVERY_AFTER,NODE_BEFORE,NODE_AFTER,CLEANUP_BEFORE,CLEANUP_AFTER})').runInNewContext();
+function originalFixtureSource(input) {
+  const bytes = Buffer.from(input), digest = hash(bytes);
+  assert.ok([MESH_DEVICE_ADMISSION_PATCH.originalSha256, MESH_DEVICE_ADMISSION_PATCH.patchedSha256].includes(digest), 'unknown native admission fixture source');
+  if (digest === MESH_DEVICE_ADMISSION_PATCH.originalSha256) return bytes;
+  const source = bytes.toString('utf8'), nl = source.includes('\r\n') ? '\r\n' : '\n', lines = value => value.replace(/\r?\n/g, nl);
+  const restored = Buffer.from(source
+    .replace('"use strict";' + lines(snippets.HEADER), '"use strict";')
+    .replace(lines(snippets.RECOVERY_AFTER), lines(snippets.RECOVERY_BEFORE))
+    .replace(lines(snippets.NODE_AFTER), snippets.NODE_BEFORE)
+    .replace(lines(snippets.CLEANUP_AFTER), snippets.CLEANUP_BEFORE));
+  assert.equal(hash(restored), MESH_DEVICE_ADMISSION_PATCH.originalSha256);
+  return restored;
+}
+const original = originalFixtureSource(installed);
 const groupId = 'mesh/console/' + 'A'.repeat(64), nodeId = 'node/console/' + 'B'.repeat(64), otherGroup = 'mesh/console/' + 'C'.repeat(64);
 const patched = patchMeshDeviceAdmissionSource(original).toString();
 function fixture(t, { schema = true } = {}) {
@@ -94,6 +113,9 @@ test('path disappearance fails closed, including unmanaged agents while registry
 });
 test('reviewed patch is byte deterministic, idempotent and rejects unknown source', () => {
   assert.equal(hash(original), MESH_DEVICE_ADMISSION_PATCH.originalSha256);
+  assert.deepEqual(originalFixtureSource(original), original);
+  assert.deepEqual(originalFixtureSource(Buffer.from(patched)), original);
+  assert.throws(() => originalFixtureSource(Buffer.concat([Buffer.from(patched), Buffer.from('\n')])));
   assert.equal(hash(Buffer.from(patched)), MESH_DEVICE_ADMISSION_PATCH.patchedSha256);
   assert.deepEqual(patchMeshDeviceAdmissionSource(Buffer.from(patched)), Buffer.from(patched));
   assert.throws(() => patchMeshDeviceAdmissionSource(Buffer.concat([original, Buffer.from('\n')])), { code: 'MESH_ADMISSION_PATCH_HASH' });
@@ -109,7 +131,7 @@ test('explicit patch application writes only an isolated fixture and verifies it
   assert.equal((await verifyDeviceAdmissionPatch({ meshRoot: root })).guardSha256, MESH_DEVICE_ADMISSION_PATCH.guardSha256);
   fs.appendFileSync(path.join(root, 'abit-device-admission.cjs'), '\n');
   await assert.rejects(verifyDeviceAdmissionPatch({ meshRoot: root }), { code: 'MESH_ADMISSION_GUARD_HASH' });
-  assert.equal(hash(fs.readFileSync(originalPath)), MESH_DEVICE_ADMISSION_PATCH.originalSha256);
+  assert.equal(hash(fs.readFileSync(originalPath)), installedHash);
 });
 
 const header = patched.slice(patched.indexOf('// ABiT pairing admission'), patched.indexOf('// Return true if the source IP'));

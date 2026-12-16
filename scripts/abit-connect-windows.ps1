@@ -1,7 +1,7 @@
 <#
 ABiT Remote Windows connection installer.
 Run the delivered script from an elevated Windows PowerShell session.
-The browser approval uses the same ABiT/Google identity as the ChatGPT connector.
+The browser approval uses the same ABiT account as the ChatGPT connector.
 No project checkout, MCP server setup, machine PATH change or reboot is performed.
 #>
 [CmdletBinding()]
@@ -14,6 +14,19 @@ $script:AbitNodeUrl='https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip'
 $script:AbitNodeSHA256='97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
 $script:AbitAgentSHA384='319d3ad514173be85838bf7ba5995e11671d8f8e6df8e51b74c8304c3caf70e754e69db74b1baec1a6430ece213ab293'
 $script:AbitAgentBytes=3444736
+
+function Show-AbitConnectBrand {
+  Write-Host ''
+  Write-Host '       AA      RRRRR' -ForegroundColor Cyan
+  Write-Host '      A  A     R    R' -ForegroundColor Cyan
+  Write-Host '     AAAAAA    RRRRR' -ForegroundColor Cyan
+  Write-Host '    A      A   R   R' -ForegroundColor Cyan
+  Write-Host '   A        A  R    R' -ForegroundColor Cyan
+  Write-Host ''
+  Write-Host '   ABiT Remote | Connect a server'
+  Write-Host ('   '+$script:AbitPublicOrigin)
+  Write-Host ''
+}
 
 function Stop-AbitInstall([string]$Code) {
   $exception=New-Object System.InvalidOperationException('ABiT installation stopped; inspect the private installation record.')
@@ -620,7 +633,7 @@ function Invoke-AbitConnect {
       expiresAt=$started.expiresAt; createdAt=[DateTimeOffset]::UtcNow.ToString('o')
     }
     Write-AbitPrivateJson $pendingPath $transaction
-    Write-Host ('Open '+$started.verificationUri+' and sign in with the Google account you will use in ChatGPT.')
+    Write-Host ('Open '+$started.verificationUri+' and sign in with the ABiT account you will use in ChatGPT.')
     Write-Host ('Approval code: '+$started.userCode)
     Write-Host ('Approve this server: '+$env:COMPUTERNAME)
     try { Start-Process -FilePath $started.verificationUri | Out-Null } catch { Write-Host 'Open the approval address on another browser if this server has no browser.' }
@@ -761,6 +774,7 @@ function Invoke-AbitConnect {
 
 # Dot sourcing is for the repository's isolated tests; it performs no installation.
 if ($MyInvocation.InvocationName -ne '.') {
+  Show-AbitConnectBrand
   try {
     $result=Invoke-AbitConnect
     $global:LASTEXITCODE=0

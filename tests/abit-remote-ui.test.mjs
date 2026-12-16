@@ -19,15 +19,18 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const fixtureJob = (overrides = {}) => ({ jobId: 'job-fixture-1', deviceId: devices[0].deviceId, requestId: 'fixture-request-1', kind: 'command', label: 'Fixture connectivity check', state: 'running', createdAt: at, startedAt: at, finishedAt: null, updatedAt: at, expiresAt: '2026-12-14T09:41:00.000Z', terminal: false, reconciliationRequired: false, ...overrides });
 let browser, server, base;
 before(async () => {
-  const [html, js, connectJs] = await Promise.all([
+  const [html, js, connectJs, logo] = await Promise.all([
     readFile(path.join(root, 'src/abit-remote-ui.html')),
     readFile(path.join(root, 'src/abit-remote-ui.js')),
-    readFile(path.join(root, 'src/abit-remote-connect.js'))
+    readFile(path.join(root, 'src/abit-remote-connect.js')),
+    readFile(path.join(root, 'src/abit-remote-ar.png'))
   ]);
   server = createServer((req, res) => {
     if (req.url === '/connect') {
       res.setHeader('Content-Type','text/html; charset=utf-8');
       res.end(renderDeviceConnect({publicUrl:'https://mcp.example.test',principal:me,enabled:true,googleEnabled:true}));
+    } else if (req.url === '/assets/ar-logo.png') {
+      res.setHeader('Content-Type','image/png');res.end(logo);
     } else if (req.url === '/assets/connect.js') {
       res.setHeader('Content-Type','text/javascript; charset=utf-8');res.end(connectJs);
     } else if (req.url === '/' || req.url === '/assets/app.js') {
@@ -92,6 +95,7 @@ async function assertFits(page) {
 test('desktop inventory, truthful counts, filters and local theme render without external requests', async t => {
   const { page, fixture } = await scenario(t);
   assert.equal(await page.locator('#metricTotal').textContent(), '3');
+  assert.equal(await page.locator('.brand-mark').evaluate(image => image.complete && image.naturalWidth > 0), true, 'The AR mark must load from the local asset route');
   assert.equal(await page.locator('#metricOnline').textContent(), '2');
   assert.equal(await page.locator('#metricOffline').textContent(), '1');
   assert.equal(await page.locator('#accountEmail').textContent(), me.email);
@@ -289,6 +293,7 @@ test('server onboarding command copies correctly and remains usable on a narrow 
   });
   await page.goto(base+'/connect');
   assert.equal(await page.locator('h1').textContent(),'Connect a server');
+  assert.equal(await page.locator('.ar-brand-mark').evaluate(image => image.complete && image.naturalWidth > 0),true,'The connection page must load the AR mark');
   const command="irm -ErrorAction Stop 'https://mcp.example.test/install/windows.ps1' | iex";
   assert.equal(await page.locator('#installCommand').inputValue(),command);
   assert.equal(await page.locator('#installCommand').getAttribute('readonly'),'');

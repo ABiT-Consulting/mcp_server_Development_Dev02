@@ -24,6 +24,12 @@ const NATIVE_FILES = [
 const CORE_TEST_FILES = Object.freeze([
   'tests/abit-remote-ui.test.mjs',
   'tests/abit-remote-auth-browser.test.mjs',
+  'tests/abit-agent-proxy.test.mjs',
+  'tests/abit-console-proxy.test.mjs',
+  'tests/abit-native-desktop.test.mjs',
+  'tests/abit-mesh-client.test.mjs',
+  'tests/abit-device-admission.test.mjs',
+  'tests/abit-mesh-security-patch.test.mjs',
   'tests/abit-remote-platform.test.mjs',
   'tests/abit-remote-auth.test.mjs',
   'tests/abit-google-signin.test.mjs',
@@ -36,7 +42,17 @@ const CORE_TEST_FILES = Object.freeze([
   'tests/abit-remote-jobs.test.mjs',
   'tests/abit-remote-service.test.mjs'
 ]);
-const OPTIONAL_TEST_FILES = Object.freeze(['tests/abit-entra-signin.test.mjs', 'tests/abit-entra-oidc.test.mjs', 'tests/abit-ad-auth.test.mjs']);
+const OPTIONAL_TEST_FILES = Object.freeze([
+  'tests/abit-entra-oidc.test.mjs',
+  'tests/abit-ad-auth.test.mjs',
+  'tests/abit-ad-authorization.test.mjs',
+  'tests/abit-ad-native.test.mjs',
+  'tests/abit-ad-signin.test.mjs',
+  'tests/abit-ad-verifier.test.mjs',
+  'tests/abit-ad-login-budget.test.mjs',
+  'tests/abit-ad-install.test.mjs',
+  'tests/abit-ad-activation.test.mjs',
+]);
 const terminalStates = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'rejected', 'expired']);
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
@@ -365,6 +381,15 @@ export async function activateBranding({ expectedCommit, runId }) {
     } catch {}
   }
 }
+
+// Shared local release guards. No caller input selects paths, units or providers.
+export const releaseGuards = Object.freeze({
+  repository: REPOSITORY, runtime: RUNTIME, publicOrigin: PUBLIC_ORIGIN,
+  assertSource, regularFile, noLinks, hashFile, protectedHashes, nativeHashes, envFile,
+  servicesState, assertActive, assertNoUnfinishedJobs, serviceDefinition, managerProviderHash,
+  fetchPublic, health, writeRecord, systemctl,
+});
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const result = await activateBranding(parseActivationArguments(process.argv.slice(2)));

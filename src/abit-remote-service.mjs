@@ -9,6 +9,14 @@ export const MAX_FILE_BYTES = 1024 * 1024;
 export function publicError(error) {
   return { code: /^[A-Z_0-9]+$/.test(error?.code || '') ? error.code : 'OPERATION_FAILED', message: redactOutput(String(error?.message || 'The operation did not complete')).slice(0, 600) };
 }
+function isUncertain(error) { return error?.code === 'OUTCOME_UNKNOWN' || error?.outcome === 'unknown'; }
+function dispatchEvidence(phase, attempted) {
+  return { phase, ...(typeof attempted === 'boolean' ? { originalCommandDispatchAttempted: attempted } : {}) };
+}
+function inspectionResult(result, phase, attempted) {
+  // A rejected status/cancel helper has not proved the original command's outcome.
+  return { ...result, ...(result.status === 'rejected' ? { status: 'outcome_unknown', inspectionStatus: 'rejected' } : {}), ...dispatchEvidence(phase, attempted) };
+}
 export function inferPlatform(device) {
   const description = String(device.osdesc || device.os || '').toLowerCase();
   if (description.includes('windows') || [3, 4, 43, 44].includes(device.agent?.id)) return 'win32';
@@ -57,6 +65,7 @@ export class RemoteService {
   }
   async executeJob(ctx, job) {
     let dispatched = false;
+    let phase = 'validation';
     let cancellationSent = false;
     this.executingJobs.add(job.jobId);
     try {
@@ -68,19 +77,22 @@ export class RemoteService {
         const parameters = this.jobs.parameters(ctx.userId, job.jobId);
         if (inferPlatform(device) !== parameters.platform) throw Object.assign(new Error('Device OS changed after submission'), { code: 'PLATFORM_CHANGED' });
         const envelope = this.envelopeFor(job, parameters);
-        if (this.jobs.transition(ctx.userId, job.jobId, 'running', {code:'PREPARING',message:'Preparing the private target job; original command has not been launched.'}).state !== 'running') return;
+        phase = 'staging';
+        if (this.jobs.transition(ctx.userId, job.jobId, 'running', {code:'PREPARING',message:'Preparing the private target job; original command has not been launched.',...dispatchEvidence(phase,false)}).state !== 'running') return;
         if (envelope.staged) await this.stageEnvelope(client, job, parameters, envelope);
         if (this.jobs.get(ctx.userId, job.jobId).state === 'cancel_requested') { this.jobs.transition(ctx.userId, job.jobId, 'cancelled', {code:'CANCELLED_BEFORE_DISPATCH'}); return; }
         if (this.stopping) throw Object.assign(new Error('Gateway stopped before command dispatch'), {code:'GATEWAY_STOPPING'});
-        this.jobs.transition(ctx.userId, job.jobId, 'running', {code:'DISPATCHING',message:'The original command is being dispatched; wait for its target receipt.'});
+        phase = 'launch';
+        this.jobs.transition(ctx.userId, job.jobId, 'running', {code:'DISPATCHING',message:'The original command is being dispatched; wait for its target receipt.',...dispatchEvidence(phase,true)});
         dispatched = true;
         let response = await client.runCommand({ deviceId: job.deviceId, command: envelope.command, shell: parameters.platform === 'win32' ? 'powershell' : 'bash', runAsUser: 0, timeoutMs: 30000 });
         const deadline = Date.now() + parameters.timeoutMs + 45000;
         while (true) {
           const current = this.jobs.get(ctx.userId, job.jobId);
           if (current.terminal) return;
-          if (this.stopping) { this.jobs.transition(ctx.userId, job.jobId, 'outcome_unknown', {code:'GATEWAY_STOPPING',message:'Inspect the target receipt after restart; the command may still be running.'}); return; }
-          const result = envelope.parse(response.output);
+          if (this.stopping) { this.jobs.transition(ctx.userId, job.jobId, 'outcome_unknown', {code:'GATEWAY_STOPPING',message:'Inspect the target receipt after restart; the command may still be running.',...dispatchEvidence(phase,true)}); return; }
+          const parsed = envelope.parse(response.output);
+          const result = phase === 'launch' ? { ...parsed, ...dispatchEvidence(phase,true) } : inspectionResult(parsed,phase,true);
           let state = ['completed','failed','timed_out','cancelled','rejected','outcome_unknown','running','cancel_requested'].includes(result.status) ? result.status : 'outcome_unknown';
           if (current.state === 'cancel_requested' && state === 'running') state = 'cancel_requested';
           this.jobs.transition(ctx.userId, job.jobId, state, result);
@@ -89,22 +101,26 @@ export class RemoteService {
             // The launcher has now returned a live receipt. Keep control commands
             // on this execution loop so they cannot overlap the MeshAgent slot.
             cancellationSent = true;
+            phase = 'cancel';
             response = await client.runCommand({deviceId:job.deviceId,command:envelope.cancelCommand,shell:parameters.platform==='win32'?'powershell':'bash',runAsUser:0,timeoutMs:20000});
             continue;
           }
           if (Date.now() >= deadline) {
-            this.jobs.transition(ctx.userId, job.jobId, 'outcome_unknown', {code:'RECEIPT_NOT_FINAL',message:'The target receipt is unfinished. Inspect it with reconcile_job; do not resubmit the command.'});
+            this.jobs.transition(ctx.userId, job.jobId, 'outcome_unknown', {code:'RECEIPT_NOT_FINAL',message:'The target receipt is unfinished. Inspect it with reconcile_job; do not resubmit the command.',...dispatchEvidence(phase,true)});
             return;
           }
           await new Promise(resolve => setTimeout(resolve, this.pollIntervalMs || 1000));
           if (this.jobs.get(ctx.userId, job.jobId).terminal) return;
+          phase = 'status';
           response = await client.runCommand({ deviceId:job.deviceId, command:envelope.statusCommand, shell:parameters.platform==='win32'?'powershell':'bash', runAsUser:0, timeoutMs:20000 });
         }
       });
     } catch (error) {
       if (this.jobs.get(ctx.userId, job.jobId).terminal) return;
-      if (!dispatched && this.jobs.get(ctx.userId, job.jobId).state === 'cancel_requested') this.jobs.transition(ctx.userId, job.jobId, 'cancelled', {code:'CANCELLED_BEFORE_DISPATCH'});
-      else this.jobs.transition(ctx.userId, job.jobId, dispatched ? 'outcome_unknown' : 'rejected', publicError(error));
+      const evidence = { ...publicError(error), ...dispatchEvidence(phase,dispatched) };
+      if (isUncertain(error)) this.jobs.transition(ctx.userId, job.jobId, 'outcome_unknown', evidence);
+      else if (!dispatched && this.jobs.get(ctx.userId, job.jobId).state === 'cancel_requested') this.jobs.transition(ctx.userId, job.jobId, 'cancelled', {code:'CANCELLED_BEFORE_DISPATCH',...dispatchEvidence(phase,false)});
+      else this.jobs.transition(ctx.userId, job.jobId, dispatched ? 'outcome_unknown' : 'rejected', evidence);
     } finally {
       this.executingJobs.delete(job.jobId);
     }
@@ -113,7 +129,7 @@ export class RemoteService {
     const inspect=async()=>{
       const response=await client.runCommand({deviceId:job.deviceId,command:envelope.prepareCommand,shell:parameters.platform==='win32'?'powershell':'bash',runAsUser:0,timeoutMs:30000});
       const prepared=envelope.parsePrepare(response.output);
-      if(prepared.status!=='prepared')throw Object.assign(new Error('Private job preparation failed before command execution'),{code:prepared.code||'STAGING_FAILED'});
+      if(prepared.status!=='prepared')throw Object.assign(new Error('Private job preparation failed before command execution'),{code:prepared.code||'STAGING_FAILED',...(prepared.status==='outcome_unknown'?{outcome:'unknown'}:{})});
       return prepared;
     };
     const prepared=await inspect(),targetPath=parameters.platform==='win32'?path.win32:path.posix;
@@ -161,14 +177,14 @@ export class RemoteService {
       return await this.permittedDevice(ctx, job.deviceId, async (client, device) => {
         if (!safeDevice(device).online) return job;
         const response = await client.runCommand({deviceId:job.deviceId,command:envelope.statusCommand,shell:parameters.platform==='win32'?'powershell':'bash',timeoutMs:20000});
-        const result = envelope.parse(response.output);
         const current=this.jobs.get(ctx.userId,jobId);
         if(current.terminal)return current;
-        let state = ['completed','failed','timed_out','cancelled','rejected','running','cancel_requested'].includes(result.status)?result.status:'outcome_unknown';
+        const result = inspectionResult(envelope.parse(response.output),'status',current.result?.originalCommandDispatchAttempted);
+        let state = ['completed','failed','timed_out','cancelled','running','cancel_requested'].includes(result.status)?result.status:'outcome_unknown';
         if(current.state==='cancel_requested'&&state==='running')state='cancel_requested';
         return this.jobs.transition(ctx.userId,jobId,state,result);
       });
-    } catch(error) { const current=this.jobs.get(ctx.userId,jobId);return current.terminal?current:this.jobs.transition(ctx.userId,jobId,'outcome_unknown',publicError(error)); }
+    } catch(error) { const current=this.jobs.get(ctx.userId,jobId);return current.terminal?current:this.jobs.transition(ctx.userId,jobId,'outcome_unknown',{...publicError(error),...dispatchEvidence('status',current.result?.originalCommandDispatchAttempted)}); }
   }
   async cancelJob(ctx,jobId) {
     await this.jobStatus(ctx,jobId);
@@ -183,8 +199,12 @@ export class RemoteService {
     // phase can change while permission checks await; never trust a stale phase.
     if(this.executingJobs.has(jobId))return this.jobs.get(ctx.userId,jobId);
     try {
-      await this.permittedDevice(ctx,job.deviceId,client=>client.runCommand({deviceId:job.deviceId,command:envelope.cancelCommand,shell:parameters.platform==='win32'?'powershell':'bash',timeoutMs:20000}));
-    } catch(error) { return this.jobs.transition(ctx.userId,jobId,'outcome_unknown',{...publicError(error),cancellationConfirmed:false}); }
+      const response = await this.permittedDevice(ctx,job.deviceId,client=>client.runCommand({deviceId:job.deviceId,command:envelope.cancelCommand,shell:parameters.platform==='win32'?'powershell':'bash',timeoutMs:20000}));
+      const current=this.jobs.get(ctx.userId,jobId);
+      if(current.terminal)return current;
+      const result=inspectionResult(envelope.parse(response.output),'cancel',current.result?.originalCommandDispatchAttempted);
+      if(result.status==='outcome_unknown')return this.jobs.transition(ctx.userId,jobId,'outcome_unknown',{...result,cancellationConfirmed:false});
+    } catch(error) { const current=this.jobs.get(ctx.userId,jobId);return current.terminal?current:this.jobs.transition(ctx.userId,jobId,'outcome_unknown',{...publicError(error),...dispatchEvidence('cancel',current.result?.originalCommandDispatchAttempted),cancellationConfirmed:false}); }
     return this.jobs.get(ctx.userId,jobId);
   }
   async listFiles(ctx,input){return this.permittedDevice(ctx,input.device_id,client=>client.listFiles({deviceId:input.device_id,path:input.path}));}

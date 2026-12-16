@@ -3,20 +3,31 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {createHash} from 'node:crypto';
 import {RemoteJobStore} from '../src/abit-remote-jobs.mjs';
 import {RemoteService} from '../src/abit-remote-service.mjs';
 
 async function until(fn,timeout=3000){const until=Date.now()+timeout;while(Date.now()<until){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,10));}throw new Error('Timed out waiting for fixture');}
-function fixture(){
+function fixture({staged=false}={}){
   const directory=mkdtempSync(path.join(os.tmpdir(),'abit-service-')),ctx={userId:'user/console/alice',meshCookie:'fixture'};
   const jobs=new RemoteJobStore({dbPath:path.join(directory,'jobs.sqlite'),keyFile:path.join(directory,'jobs.key')});
   const records=new Map(),launches=[],operations=[],devices=[{_id:'node/console/one',osdesc:'Windows',conn:1}];
-  let onLaunch,onCancel;
-  const envelopeFactory=p=>({command:'launch:'+p.jobId,statusCommand:'status:'+p.jobId,cancelCommand:'cancel:'+p.jobId,parse:JSON.parse});
+  let onLaunch,onCancel,onPrepare,onWrite;
+  const prepareCalls=[],fileWrites=[],uploads=new Map();
+  const stagedFiles=[{kind:'runtime',name:'runtime.cjs',content:'fixture runtime'},{kind:'request',name:'request.json',content:'fixture request'}]
+    .map(file=>({...file,sha256:createHash('sha256').update(file.content).digest('hex')}));
+  const envelopeFactory=p=>({command:'launch:'+p.jobId,statusCommand:'status:'+p.jobId,cancelCommand:'cancel:'+p.jobId,parse:JSON.parse,
+    ...(staged?{staged:true,prepareCommand:'prepare:'+p.jobId,parsePrepare:JSON.parse,stagedFiles}:{} )});
   const meshFactory=()=>({
     async connect(){return {_id:ctx.userId};},async listDevices(){return devices;},close(){},
     async runCommand({command}){
       operations.push(command);const [action,id]=command.split(':');
+      if(action==='prepare'){
+        prepareCalls.push(id);
+        const directory=path.win32.join('C:\\private',id);
+        const prepared={status:'prepared',code:'PREPARED',directory,files:stagedFiles.map(file=>({...file,path:path.win32.join(directory,file.name),currentSha256:uploads.get(path.win32.join(directory,file.name))??null}))};
+        return {output:JSON.stringify(onPrepare?await onPrepare(prepared,id,prepareCalls.filter(value=>value===id).length):prepared)};
+      }
       if(action==='launch'){
         launches.push(id);const record={status:'running',code:'ACCEPTED',output:'',exitCode:null};records.set(id,record);
         if(onLaunch)return {output:JSON.stringify(await onLaunch(record,id))};
@@ -26,11 +37,16 @@ function fixture(){
         records.set(id,{status:'cancelled',code:'CANCELLED',output:'',exitCode:null});
       }
       return {output:JSON.stringify(records.get(id)||{status:'outcome_unknown',code:'NOT_FOUND',output:''})};
+    },
+    async writeFile(input){
+      fileWrites.push(input);
+      if(onWrite)await onWrite(input);
+      uploads.set(path.win32.join(input.path.directory,input.path.name),createHash('sha256').update(input.data).digest('hex'));
     }
   });
   const service=new RemoteService({jobs,meshFactory,envelopeFactory});service.pollIntervalMs=5;
   const submit=(request,command='fixture')=>service.submitShell(ctx,{device_id:devices[0]._id,request_id:request,command,timeout_ms:1000});
-  return {ctx,jobs,service,records,launches,operations,devices,submit,set onLaunch(value){onLaunch=value;},set onCancel(value){onCancel=value;},
+  return {ctx,jobs,service,records,launches,operations,devices,submit,prepareCalls,fileWrites,set onLaunch(value){onLaunch=value;},set onCancel(value){onCancel=value;},set onPrepare(value){onPrepare=value;},set onWrite(value){onWrite=value;},
     async close(){await service.stop();jobs.close();rmSync(directory,{recursive:true,force:true});}};
 }
 test('duplicate client retry dispatches only once and preserves terminal result',async()=>{
@@ -136,5 +152,137 @@ test('gateway shutdown does not rerun or invent completion of a running target',
     await f.service.stop();const job=f.jobs.get(f.ctx.userId,a.jobId);
     assert.equal(job.state,'outcome_unknown');assert.equal(job.result.code,'GATEWAY_STOPPING');
     assert.equal(f.launches.length,1);
+  }finally{await f.close();}
+});
+
+
+for(const scenario of [
+  {name:'prepare transport',code:'OUTCOME_UNKNOWN',prepare:()=>{throw Object.assign(new Error('Preparation response lost'),{code:'OUTCOME_UNKNOWN',outcome:'unknown'});}},
+  {name:'prepare receipt',code:'NO_RESULT',prepare:()=>({status:'outcome_unknown',code:'NO_RESULT'})},
+  {name:'upload transport',code:'OUTCOME_UNKNOWN',write:()=>{throw Object.assign(new Error('Upload acknowledgement lost'),{code:'OUTCOME_UNKNOWN',outcome:'unknown'});}},
+  {name:'verification transport',code:'OUTCOME_UNKNOWN',prepare:(prepared,_id,count)=>{if(count===2)throw Object.assign(new Error('Verification response lost'),{code:'OUTCOME_UNKNOWN',outcome:'unknown'});return prepared;}},
+  {name:'verification receipt',code:'INVALID_PREPARE_RESULT',prepare:(prepared,_id,count)=>count===2?{status:'outcome_unknown',code:'INVALID_PREPARE_RESULT'}:prepared},
+]){
+  test(scenario.name+' uncertainty stays fenced without launching the original command',async()=>{
+    const f=fixture({staged:true});try{
+      f.onPrepare=scenario.prepare;f.onWrite=scenario.write;
+      const job=await f.submit('staging-uncertain-001');await f.service.waitForIdle();
+      const result=f.jobs.get(f.ctx.userId,job.jobId);
+      assert.equal(result.state,'outcome_unknown');assert.equal(result.terminal,false);assert.equal(result.reconciliationRequired,true);
+      assert.equal(result.finishedAt,null);assert.equal(result.result.code,scenario.code);
+      assert.equal(result.result.phase,'staging');assert.equal(result.result.originalCommandDispatchAttempted,false);
+      assert.equal(f.launches.length,0);
+      const operationCount=f.operations.length,writeCount=f.fileWrites.length;
+      assert.equal((await f.submit('staging-uncertain-001')).jobId,job.jobId);
+      const blocked=await f.submit('staging-uncertain-002');await f.service.waitForIdle();
+      assert.equal(f.jobs.get(f.ctx.userId,blocked.jobId).result.code,'DEVICE_UNCERTAIN');
+      assert.equal(f.operations.length,operationCount);assert.equal(f.fileWrites.length,writeCount);
+      const reconciled=await f.service.reconcileJob(f.ctx,job.jobId);
+      assert.equal(reconciled.state,'outcome_unknown');assert.equal(reconciled.result.code,'NOT_FOUND');
+      assert.equal(reconciled.result.originalCommandDispatchAttempted,false);
+      assert.equal(f.operations.at(-1),'status:'+job.jobId);
+      assert.equal(f.launches.length,0);assert.equal(f.fileWrites.length,writeCount);
+    }finally{await f.close();}
+  });
+}
+test('uncertain staging takes precedence over pending pre-launch cancellation',async()=>{
+  const f=fixture({staged:true});let release;
+  const pending=new Promise(resolve=>{release=resolve;});
+  f.onPrepare=async()=>{await pending;throw Object.assign(new Error('Lost prepare response'),{code:'OUTCOME_UNKNOWN',outcome:'unknown'});};
+  try{
+    const job=await f.submit('uncertain-stage-cancel');
+    await until(()=>f.prepareCalls.length===1);
+    assert.equal((await f.service.cancelJob(f.ctx,job.jobId)).state,'cancel_requested');
+    release();await f.service.waitForIdle();
+    const result=f.jobs.get(f.ctx.userId,job.jobId);
+    assert.equal(result.state,'outcome_unknown');assert.equal(result.terminal,false);
+    assert.equal(result.result.originalCommandDispatchAttempted,false);
+    assert.equal(f.launches.length,0);assert.equal(f.operations.filter(command=>command.startsWith('cancel:')).length,0);
+  }finally{release();await f.close();}
+});
+test('known preflight and preparation failures remain terminal rejections',async()=>{
+  for(const phase of ['validation','staging']){
+    const f=fixture({staged:true});try{
+      if(phase==='validation')f.devices[0].conn=0;
+      else f.onPrepare=()=>({status:'rejected',code:'STAGING_PERMISSIONS'});
+      const job=await f.submit('known-rejection-'+phase);await f.service.waitForIdle();
+      const result=f.jobs.get(f.ctx.userId,job.jobId);
+      assert.equal(result.state,'rejected');assert.equal(result.terminal,true);assert.equal(result.reconciliationRequired,false);
+      assert.equal(result.result.phase,phase);assert.equal(result.result.originalCommandDispatchAttempted,false);
+      assert.equal(f.launches.length,0);assert.equal(f.jobs.hasUnresolvedJob(job.deviceId,'other-job'),false);
+    }finally{await f.close();}
+  }
+});
+test('an initial launcher rejection remains terminal and is never relaunched',async()=>{
+  const f=fixture();try{
+    f.onLaunch=()=>({status:'rejected',code:'NODE_RUNTIME_INVALID',output:''});
+    const job=await f.submit('known-launch-rejection');await f.service.waitForIdle();
+    const result=f.jobs.get(f.ctx.userId,job.jobId);
+    assert.equal(result.state,'rejected');assert.equal(result.result.phase,'launch');
+    assert.equal(result.result.originalCommandDispatchAttempted,true);
+    const operations=f.operations.length;
+    assert.equal((await f.service.reconcileJob(f.ctx,job.jobId)).state,'rejected');
+    assert.equal(f.operations.length,operations);assert.equal(f.launches.length,1);
+  }finally{await f.close();}
+});
+test('a live status helper rejection cannot finalize the original command',async()=>{
+  const f=fixture();try{
+    f.onLaunch=(record,id)=>{f.records.set(id,{status:'rejected',code:'NODE_REQUIRED',output:''});return record;};
+    const job=await f.submit('live-status-rejection');await f.service.waitForIdle();
+    const result=f.jobs.get(f.ctx.userId,job.jobId);
+    assert.equal(result.state,'outcome_unknown');assert.equal(result.terminal,false);
+    assert.equal(result.result.status,'outcome_unknown');assert.equal(result.result.inspectionStatus,'rejected');
+    assert.equal(result.result.code,'NODE_REQUIRED');assert.equal(result.result.phase,'status');
+    assert.equal(result.result.originalCommandDispatchAttempted,true);
+    assert.equal(f.jobs.hasUnresolvedJob(job.deviceId,'other-job'),true);assert.equal(f.launches.length,1);
+  }finally{await f.close();}
+});
+test('a live cancellation helper rejection remains unresolved',async()=>{
+  const f=fixture();try{
+    f.onCancel=()=>({status:'rejected',code:'JOB_CONFLICT',output:''});
+    const job=await f.submit('live-cancel-rejection');await until(()=>f.launches.length===1);
+    await f.service.cancelJob(f.ctx,job.jobId);await f.service.waitForIdle();
+    const result=f.jobs.get(f.ctx.userId,job.jobId);
+    assert.equal(result.state,'outcome_unknown');assert.equal(result.terminal,false);
+    assert.equal(result.result.code,'JOB_CONFLICT');assert.equal(result.result.phase,'cancel');
+    assert.equal(result.result.inspectionStatus,'rejected');assert.equal(f.launches.length,1);
+    assert.equal(f.operations.filter(command=>command==='cancel:'+job.jobId).length,1);
+  }finally{await f.close();}
+});
+test('reconciliation and detached cancellation helper rejections retain the fence',async()=>{
+  const f=fixture();try{
+    f.onLaunch=()=>{throw Object.assign(new Error('Lost launcher response'),{code:'OUTCOME_UNKNOWN',outcome:'unknown'});};
+    const job=await f.submit('inspection-rejections');await f.service.waitForIdle();
+    f.records.set(job.jobId,{status:'rejected',code:'NODE_RUNTIME_INVALID',output:''});
+    const status=await f.service.reconcileJob(f.ctx,job.jobId);
+    assert.equal(status.state,'outcome_unknown');assert.equal(status.result.inspectionStatus,'rejected');
+    assert.equal(status.result.originalCommandDispatchAttempted,true);
+    f.onCancel=()=>({status:'rejected',code:'JOB_CONFLICT',output:''});
+    const cancelled=await f.service.cancelJob(f.ctx,job.jobId);
+    assert.equal(cancelled.state,'outcome_unknown');assert.equal(cancelled.result.cancellationConfirmed,false);
+    assert.equal(cancelled.result.phase,'cancel');assert.equal(cancelled.result.inspectionStatus,'rejected');
+    assert.equal(f.jobs.hasUnresolvedJob(job.deviceId,'other-job'),true);assert.equal(f.launches.length,1);
+    f.records.set(job.jobId,{status:'completed',code:'OK',exitCode:0,output:'verified completion'});
+    assert.equal((await f.service.reconcileJob(f.ctx,job.jobId)).state,'completed');
+    assert.equal(f.launches.length,1);
+  }finally{await f.close();}
+});
+test('legacy rejection normalization permits only receipt inspection and never requeues',async()=>{
+  const f=fixture();try{
+    const job=f.jobs.create({ownerId:f.ctx.userId,deviceId:f.devices[0]._id,requestId:'legacy-unknown-001',kind:'shell',
+      parameters:{command:'legacy command',shell:'powershell',platform:'win32',timeoutMs:1000,maxOutputBytes:131072,journalDirectory:f.service.journalDirectory}}).job;
+    f.jobs.transition(f.ctx.userId,job.jobId,'running');
+    f.jobs.transition(f.ctx.userId,job.jobId,'rejected',{code:'OUTCOME_UNKNOWN',message:'Legacy transport response lost'});
+    f.jobs.restoreLegacyUncertainty();
+    const pending=await f.service.reconcileJob(f.ctx,job.jobId);
+    assert.equal(pending.state,'outcome_unknown');assert.equal(pending.result.code,'NOT_FOUND');
+    assert.equal(Object.hasOwn(pending.result,'originalCommandDispatchAttempted'),false,'Legacy records must not invent dispatch evidence');
+    assert.deepEqual(f.operations,['status:'+job.jobId]);assert.equal(f.launches.length,0);
+    const blocked=await f.submit('legacy-blocked-001');await f.service.waitForIdle();
+    assert.equal(f.jobs.get(f.ctx.userId,blocked.jobId).result.code,'DEVICE_UNCERTAIN');
+    assert.deepEqual(f.operations,['status:'+job.jobId]);
+    f.records.set(job.jobId,{status:'completed',code:'OK',exitCode:0,output:'existing target receipt'});
+    assert.equal((await f.service.reconcileJob(f.ctx,job.jobId)).state,'completed');
+    assert.equal(f.launches.length,0);
   }finally{await f.close();}
 });

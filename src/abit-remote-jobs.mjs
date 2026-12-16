@@ -81,6 +81,45 @@ function safeResult(value, depth = 0) {
   }
   return value;
 }
+
+function unsealJobValue(key, value) {
+  if (!value) return null;
+  const data = Buffer.from(value, 'base64');
+  if (data.length < 28) throw new JobError('CORRUPT_STORE', 'Encrypted job record is invalid');
+  const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+  decipher.setAuthTag(data.subarray(12, 28));
+  return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
+}
+function legacyUnknownCandidates(db, key) {
+  const rows = db.prepare("SELECT id,owner_id,device_id,result,finished_at FROM remote_jobs WHERE state='rejected' AND result IS NOT NULL").all();
+  const candidates = [], invalid = [];
+  for (const row of rows) {
+    try {
+      if (unsealJobValue(key, row.result)?.code === 'OUTCOME_UNKNOWN') candidates.push(row);
+    } catch { invalid.push({ jobId: row.id }); }
+  }
+  return { scanned: rows.length, candidates, invalid };
+}
+// This preview deliberately avoids the store constructor and its restart recovery.
+export function previewLegacyUnknownJobs({ dbPath, keyFile }) {
+  const key = readFileSync(keyFile);
+  let db;
+  try {
+    if (key.length !== 32) throw new JobError('CORRUPT_STORE', 'Invalid private job encryption key');
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA query_only=ON');
+    const { scanned, candidates, invalid } = legacyUnknownCandidates(db, key);
+    return {
+      rejectedResultsScanned: scanned, candidateCount: candidates.length,
+      targets: candidates.map(row => ({
+        jobId: row.id, ownerId: row.owner_id, deviceId: row.device_id,
+        finishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null
+      })),
+      invalidResultCount: invalid.length, invalidResults: invalid
+    };
+  } finally { try { db?.close(); } finally { key.fill(0); } }
+}
+
 export class RemoteJobStore {
   constructor({ dbPath, keyFile, now = Date.now, maxResultBytes = 8 * 1024 * 1024 }) {
     if (!dbPath || !keyFile) throw new Error('Private job database and encryption-key paths are required');
@@ -114,6 +153,8 @@ export class RemoteJobStore {
         device_id TEXT, job_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL
       );
     `);
+    try { this.restoreLegacyUncertainty(); }
+    catch (error) { this.db.close(); this.key.fill(0); throw error; }
     const nowValue = this.now();
     this.db.prepare("UPDATE remote_jobs SET state='outcome_unknown', updated_at=? WHERE state IN ('running','cancel_requested')").run(nowValue);
     this.db.prepare("UPDATE remote_jobs SET state='expired', finished_at=?, updated_at=? WHERE state='queued'").run(nowValue, nowValue);
@@ -124,13 +165,23 @@ export class RemoteJobStore {
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
     return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64');
   }
-  unseal(value) {
-    if (!value) return null;
-    const data = Buffer.from(value, 'base64');
-    if (data.length < 28) throw new JobError('CORRUPT_STORE', 'Encrypted job record is invalid');
-    const decipher = createDecipheriv('aes-256-gcm', this.key, data.subarray(0, 12));
-    decipher.setAuthTag(data.subarray(12, 28));
-    return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
+  unseal(value) { return unsealJobValue(this.key, value); }
+  restoreLegacyUncertainty() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const { candidates, invalid } = legacyUnknownCandidates(this.db, this.key);
+      if (invalid.length) throw new JobError('CORRUPT_STORE', 'Rejected job results require review before uncertainty recovery');
+      const update = this.db.prepare("UPDATE remote_jobs SET state='outcome_unknown', finished_at=NULL, updated_at=? WHERE id=? AND owner_id=? AND state='rejected' AND result=?");
+      for (const row of candidates) {
+        const changed = update.run(this.now(), row.id, row.owner_id, row.result);
+        if (changed.changes !== 1) throw new JobError('CONCURRENT_STORE_CHANGE', 'Legacy job changed during uncertainty recovery');
+        this.audit(row.owner_id, row.device_id, row.id, 'job.uncertainty_restored', {
+          previousState: 'rejected', code: 'OUTCOME_UNKNOWN',
+          previousFinishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null
+        });
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   audit(ownerId, deviceId, jobId, event, detail = {}) {
     this.db.prepare('INSERT INTO remote_audit(at,owner_id,device_id,job_id,event,detail) VALUES(?,?,?,?,?,?)')
@@ -188,7 +239,7 @@ export class RemoteJobStore {
       return this.transition(ownerId, id, 'expired', { code: 'QUEUE_EXPIRED', message: 'The queued job expired without being dispatched' });
     }
     const valid = {
-      queued: ['running', 'cancelled', 'expired', 'rejected'],
+      queued: ['running', 'cancelled', 'expired', 'rejected', 'outcome_unknown'],
       running: ['completed', 'failed', 'timed_out', 'cancel_requested', 'cancelled', 'outcome_unknown', 'rejected'],
       cancel_requested: ['completed', 'failed', 'timed_out', 'cancel_requested', 'cancelled', 'outcome_unknown'],
       outcome_unknown: ['completed', 'failed', 'timed_out', 'cancel_requested', 'cancelled', 'outcome_unknown', 'running', 'rejected']

@@ -233,7 +233,8 @@ class InstallerFixtures(unittest.TestCase):
     def test_live_rollback_requires_pinned_private_receipt_and_current_google_health(self):
         arguments = module.approved_arguments(command_arguments("remove"))
         value = {"phase": "rolled_back", "sourceCommit": COMMIT, "provider": "google",
-                 "protectedFilesUnchanged": True, "identityRecordsUnchanged": True}
+                 "protectedFilesUnchanged": True, "identityKeysUnchanged": True,
+                 "identityAuthorizationUnchanged": True}
         data = encoded(value)
         arguments.rollback_evidence_sha256 = module.sha256(data)
         class Response:
@@ -246,7 +247,7 @@ class InstallerFixtures(unittest.TestCase):
             def read(self, count): return self.body[:count]
         health = encoded({"status": "ok", "service": "abit-remote"})
         login = b'<form action="/login/google"></form>'
-        for mode in ["good", "ad", "unhealthy", "redirected", "oversized", "wrong-receipt"]:
+        for mode in ["good", "ad", "unhealthy", "redirected", "oversized", "wrong-receipt", "changed-keys", "changed-authorization"]:
             with self.subTest(mode=mode):
                 def open_response(request, timeout):
                     self.assertEqual(timeout, 10)
@@ -261,6 +262,12 @@ class InstallerFixtures(unittest.TestCase):
                     return Response("https://other.example/login" if mode == "redirected" else request.full_url, body)
                 opener = types.SimpleNamespace(open=open_response)
                 read_data = data if mode != "wrong-receipt" else data + b" "
+                arguments.rollback_evidence_sha256 = module.sha256(data)
+                if mode in ["changed-keys", "changed-authorization"]:
+                    changed = dict(value)
+                    changed["identityKeysUnchanged" if mode == "changed-keys" else "identityAuthorizationUnchanged"] = False
+                    read_data = encoded(changed)
+                    arguments.rollback_evidence_sha256 = module.sha256(read_data)
                 with mock.patch.object(module, "safe_read", return_value=read_data) as reader, \
                      mock.patch.object(module.urllib.request, "build_opener", return_value=opener):
                     if mode == "good":

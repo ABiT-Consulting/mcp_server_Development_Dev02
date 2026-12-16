@@ -13,6 +13,27 @@ parameters:
   type: boolean
   default: false
 
+- name: activateAd
+  displayName: Activate the explicitly approved direct AD transition
+  type: boolean
+  default: false
+- name: rollbackAd
+  displayName: Restore the reviewed configuration from an AD activation receipt
+  type: boolean
+  default: false
+- name: adApprovalReference
+  displayName: Explicit approval reference for AD activation or rollback
+  type: string
+  default: ''
+- name: adReviewedPlanSha256
+  displayName: SHA256 of the exact previously reviewed private AD plan
+  type: string
+  default: ''
+- name: adActivationRunId
+  displayName: Original AD activation build ID (rollback only)
+  type: string
+  default: ''
+
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
   demands:
@@ -20,7 +41,7 @@ pool:
 
 jobs:
 - job: VerifyABiTRemote
-  displayName: Verify exact source and optionally publish AR branding
+  displayName: Verify exact source and apply only an explicitly selected release
   timeoutInMinutes: 30
   cancelTimeoutInMinutes: 2
   steps:
@@ -39,11 +60,17 @@ jobs:
       expected = os.environ.get('EXPECTED_COMMIT', '')
       run_id = os.environ.get('CI_RUN_ID', '')
       deploy = os.environ.get('DEPLOY_BRANDING', '').lower()
+      activate_ad = os.environ.get('ACTIVATE_AD', '').lower()
+      rollback_ad = os.environ.get('ROLLBACK_AD', '').lower()
+      ad_approval = os.environ.get('AD_APPROVAL_REFERENCE', '')
+      ad_plan_hash = os.environ.get('AD_REVIEWED_PLAN_SHA256', '')
+      ad_activation_run = os.environ.get('AD_ACTIVATION_RUN_ID', '')
       node = '/usr/local/bin/node'
       origin = 'https://github.com/ABiT-Consulting/mcp_server_Development_Dev02.git'
       record = None
       record_path = None
       activated = False
+      ad_activated = False
 
       class GateError(Exception):
           pass
@@ -90,11 +117,38 @@ jobs:
                   result[name] = {'sha256': file_hash(target)}
           return result
 
+      def ad_action(mode, *, original_run=None):
+          args = [node, 'scripts/abit-ad-activate.mjs', '--' + mode,
+                  '--expected-commit', expected, '--run-id', run_id]
+          if mode != 'prepare':
+              args += ['--approval-reference', ad_approval, '--reviewed-plan-sha256', ad_plan_hash]
+          if original_run is not None:
+              args += ['--activation-run-id', original_run]
+          result = run(args, check=False, timeout=240)
+          require(result.returncode == 0, 'AD_' + mode.upper() + '_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
+          value = json.loads(result.stdout)
+          expected_phase = {'prepare': 'prepared', 'activate': 'activated', 'rollback': 'rolled_back'}[mode]
+          require(isinstance(value, dict) and value.get('phase') == expected_phase, 'AD_RESULT_NOT_CONFIRMED')
+          public_fields = {'phase', 'receiptPath', 'provider', 'health', 'sourceCommit', 'planPath',
+                           'planSha256', 'administratorCommandPath', 'activationRunId', 'runId'}
+          print(json.dumps({key: item for key, item in value.items() if key in public_fields}), flush=True)
+          return value
       os.umask(0o077)
       try:
           require(re.fullmatch('[a-f0-9]{40}', expected) is not None, 'EXACT_REVIEWED_COMMIT_REQUIRED')
           require(re.fullmatch('[0-9]{1,16}', run_id) is not None, 'BUILD_ID_REQUIRED')
           require(deploy in ('true', 'false'), 'DEPLOY_PARAMETER_INVALID')
+          require(activate_ad in ('true', 'false') and rollback_ad in ('true', 'false'), 'AD_PARAMETER_INVALID')
+          require(sum(value == 'true' for value in (deploy, activate_ad, rollback_ad)) <= 1, 'RELEASE_MODES_CONFLICT')
+          if activate_ad == 'true' or rollback_ad == 'true':
+              require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}', ad_approval) is not None, 'EXPLICIT_AD_APPROVAL_REQUIRED')
+              require(re.fullmatch('[a-f0-9]{64}', ad_plan_hash) is not None, 'REVIEWED_AD_PLAN_HASH_REQUIRED')
+          else:
+              require(ad_approval == '' and ad_plan_hash == '', 'UNUSED_AD_APPROVAL_FIELDS')
+          if rollback_ad == 'true':
+              require(re.fullmatch('[0-9]{1,16}', ad_activation_run) is not None, 'ORIGINAL_ACTIVATION_ID_REQUIRED')
+          else:
+              require(ad_activation_run == '', 'UNUSED_ACTIVATION_ID')
           require(run(['id', '-un']).stdout.strip() == 'jimran@abitcons.com', 'EXECUTION_IDENTITY_MISMATCH')
           require(repo.resolve() == repo and runtime.resolve() == runtime, 'CANONICAL_PATH_REQUIRED')
           info = runtime.lstat()
@@ -110,6 +164,8 @@ jobs:
           require(git('branch', '--show-current') == branch, 'BRANCH_MISMATCH')
           require(git('status', '--porcelain', '--untracked-files=no') == '', 'TRACKED_SOURCE_DIRTY')
           source_before = git('rev-parse', 'HEAD')
+          if rollback_ad == 'true':
+              require(source_before == expected, 'ROLLBACK_MUST_NOT_PROMOTE_SOURCE')
           lock_hash = file_hash(repo / 'package-lock.json')
           unrelated_before = untracked_fingerprints()
           require(git('ls-files', '--', '.runtime', 'node_modules') == '', 'RUNTIME_OR_DEPENDENCIES_TRACKED')
@@ -117,6 +173,17 @@ jobs:
           # Fetch only this repository/branch. No reset, clean, checkout or package installation.
           git('fetch', '--no-tags', 'origin', 'refs/heads/' + branch + ':refs/remotes/origin/' + branch)
           remote_head = git('rev-parse', 'refs/remotes/origin/' + branch)
+          if rollback_ad == 'true':
+              # The original same-commit verified CI and activation receipt are the rollback authority.
+              # A partially changed runtime cannot pass the normal Google-only baseline.
+              require(run(['git', 'merge-base', '--is-ancestor', expected, remote_head], check=False).returncode == 0,
+                      'ROLLBACK_SOURCE_NOT_RETAINED_IN_REMOTE_HISTORY')
+              ad_action('rollback', original_run=ad_activation_run)
+              require(git('rev-parse', 'HEAD') == expected and git('status', '--porcelain', '--untracked-files=no') == '',
+                      'ROLLBACK_SOURCE_CHANGED')
+              require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+              print(json.dumps({'status': 'completed', 'commit': expected, 'adRolledBack': True}), flush=True)
+              sys.exit(0)
           require(remote_head == expected, 'REQUESTED_COMMIT_IS_NOT_REMOTE_HEAD')
           require(run(['git', 'merge-base', '--is-ancestor', source_before, expected], check=False).returncode == 0, 'NON_FAST_FORWARD_SOURCE')
           require(git('ls-tree', '-r', '--name-only', expected, '--', '.runtime', 'node_modules') == '', 'TARGET_TRACKS_PRIVATE_RUNTIME')
@@ -143,6 +210,7 @@ jobs:
               'rollbackCommitRetainedInRemoteHistory': True,
               'startedAt': datetime.now(timezone.utc).isoformat(),
               'testFiles': tests, 'baseline': baseline, 'deployBrandingRequested': deploy == 'true',
+              'activateAdRequested': activate_ad == 'true',
               'unrelatedUntrackedFilesPreserved': True
           }
           descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -239,6 +307,11 @@ jobs:
           atomic_record()
           print(json.dumps({'stage': 'verified', 'commit': expected, 'summary': summary, 'privateEvidence': str(record_path)}), flush=True)
 
+          # Preparation writes only a private plan and administrator command, without root or service changes.
+          ad_action('prepare')
+          if activate_ad == 'true':
+              ad_action('activate')
+              ad_activated = True
           if deploy == 'true':
               # The helper has its own one-attempt activation receipt and never retries a restart.
               result = run([node, 'scripts/abit-remote-activate.mjs', '--expected-commit', expected, '--run-id', run_id], check=False, timeout=180)
@@ -246,7 +319,8 @@ jobs:
                   print(result.stdout.strip(), flush=True)
               require(result.returncode == 0, 'ACTIVATION_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
               activated = True
-          print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated, 'googleProviderRetained': True}), flush=True)
+          print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated,
+                            'adActivated': ad_activated, 'provider': 'ad-with-existing-google-transition' if ad_activated else 'google'}), flush=True)
       except Exception as error:
           code = str(error) if isinstance(error, GateError) else type(error).__name__
           if record is not None:
@@ -258,12 +332,17 @@ jobs:
                   atomic_record()
               except Exception:
                   pass
-          print(json.dumps({'status': 'not_verified', 'code': code, 'note': 'Inspect private CI/activation evidence. No source reset, authentication change or automatic activation retry was performed.'}), file=sys.stderr)
+          print(json.dumps({'status': 'not_verified', 'code': code, 'note': 'Inspect private CI/activation evidence. No source reset or automatic activation retry was performed; inspect the receipt for any attempted runtime changes.'}), file=sys.stderr)
           sys.exit(1)
       PY
     env:
       EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
       DEPLOY_BRANDING: ${{ parameters.deployBranding }}
+      ACTIVATE_AD: ${{ parameters.activateAd }}
+      ROLLBACK_AD: ${{ parameters.rollbackAd }}
+      AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
+      AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
+      AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}
       CI_RUN_ID: $(Build.BuildId)
       GIT_TERMINAL_PROMPT: '0'
       PLAYWRIGHT_BROWSERS_PATH: /srv/abit-dev-linux/.cache/ms-playwright

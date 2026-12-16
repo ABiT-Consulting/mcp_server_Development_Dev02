@@ -147,6 +147,70 @@ export function summarizeAdIdentityState(raw) {
 function identities() {
   return summarizeAdIdentityState(bytes(path.join(g.runtime,'meshcentral.db'),128*1024*1024).toString('utf8'));
 }
+export const AD_RECOVERY_IDENTITY = 'user/console/imran';
+const RECOVERY_CREDENTIAL_FIELDS = Object.freeze([
+  'hash','salt','passtype','passtag','passchange','otpsecret','otphkeys','otpduo','otpkeys','otpdev',
+  'phone','msghandle','email','emailVerified',
+]);
+const lowerKeys=value=>Object.fromEntries(Object.entries(value||{}).map(([key,item])=>[key.toLowerCase(),item]));
+// This is a private deployment snapshot, never an authentication proof. Native
+// password verification and mandatory MFA/enrollment keep their original flow.
+export function reviewAdRecoveryIdentity(raw,configuration,{requireEligible=true}={}) {
+  requireValue(typeof raw==='string' && Buffer.byteLength(raw)<=128*1024*1024,'RECOVERY_SNAPSHOT_INVALID');
+  let user;
+  for(const line of raw.split(/\r?\n/)){
+    if(!line.trim())continue;
+    const item=JSON.parse(line);
+    if(item?._id===AD_RECOVERY_IDENTITY)user=item.$$deleted?undefined:item;
+  }
+  const settings=lowerKeys(configuration?.settings),domain=lowerKeys(configuration?.domains?.console);
+  const requirements=lowerKeys(domain.passwordrequirements);
+  const present=!!user,rights=user?.siteadmin??0;
+  const rightsValid=Number.isInteger(rights) && rights>=0 && rights<=0xffffffff;
+  const disabled=!present || user.deleted===true || user.disabled===true ||
+    !rightsValid || (rights!==0xffffffff && (rights&32)!==0);
+  const settingsLocked=!rightsValid || (rights!==0xffffffff && (rights&1024)!==0);
+  const localCredentialPresent=typeof user?.hash==='string' && user.hash.length>0 && user.hash.length<=8192 &&
+    typeof user?.salt==='string' && user.salt.length>0 && user.salt.length<=8192 && !user._CRYPT;
+  const mandatoryMfaPolicy=settings.no2factorauth!==true && requirements.force2factor===true;
+  const mfaEnrollment={
+    totp:typeof user?.otpsecret==='string' && user.otpsecret.length>0,
+    hardwareKeys:Array.isArray(user?.otphkeys)?user.otphkeys.length:0,
+    duo:user?.otpduo!=null,
+    push:user?.otpdev!=null,
+    email:user?.otpekey!=null,
+    sms:user?.phone!=null,
+    messaging:user?.msghandle!=null,
+  };
+  // Email/SMS/message challenge codes and timestamps are intentionally excluded.
+  // Their registration presence is bound separately from stable secret material.
+  // Hardware counters and consumed backup-code flags are authentication activity.
+  const credential=present?Object.fromEntries(RECOVERY_CREDENTIAL_FIELDS.filter(key=>Object.hasOwn(user,key)).map(key=>[key,user[key]])):null;
+  if(Array.isArray(credential?.otphkeys))credential.otphkeys=credential.otphkeys.map(key=>
+    key && typeof key==='object'?Object.fromEntries(Object.entries(key).filter(([name])=>name!=='counter')):key);
+  if(credential?.otpkeys && Array.isArray(credential.otpkeys.keys))credential.otpkeys={
+    ...credential.otpkeys,keys:credential.otpkeys.keys.map(key=>
+      key && typeof key==='object'?Object.fromEntries(Object.entries(key).filter(([name])=>name!=='u')):key)};
+  const material=present?{credential,enrollment:mfaEnrollment}:null;
+  const recoveryEligible=present && user.type==='user' && user.domain==='console' &&
+    localCredentialPresent && !disabled && !settingsLocked && mandatoryMfaPolicy;
+  const result={
+    schema:1,userId:AD_RECOVERY_IDENTITY,present,localCredentialPresent,disabled,settingsLocked,
+    mandatoryMfaPolicy,recoveryEligible,mfaEnrollment,
+    mfaEnrollmentRecorded:mfaEnrollment.totp || mfaEnrollment.hardwareKeys>0 ||
+      mfaEnrollment.duo || mfaEnrollment.push || mfaEnrollment.email || mfaEnrollment.sms || mfaEnrollment.messaging,
+    stableCredentialMfaSHA256:sha(JSON.stringify(canonicalIdentityValue(material))),
+    realUserRecoverySignInVerified:false,
+  };
+  if(requireEligible)requireValue(recoveryEligible,'EXISTING_RECOVERY_IDENTITY_NOT_ELIGIBLE');
+  return result;
+}
+function recoveryIdentity(options) {
+  return reviewAdRecoveryIdentity(
+    bytes(path.join(g.runtime,'meshcentral.db'),128*1024*1024).toString('utf8'),
+    JSON.parse(bytes(path.join(g.runtime,'config.json'))),options);
+}
+
 function meshDefinition() {
   const unit=g.systemctl(['cat',MESH]).stdout;
   const effective=g.systemctl(['show',MESH,'--property=WorkingDirectory,Environment,EnvironmentFiles,FragmentPath,DropInPaths,Type,User,Group,NeedDaemonReload']).stdout;
@@ -202,22 +266,24 @@ export async function prepareAdRelease({expectedCommit,runId}) {
     checked.entraOidc!==true && equal(checked.ad,AD_RELEASE_POLICY),'AD_PROFILE_MISMATCH');
   const web=fs.readFileSync(path.join(g.repository,WEB)),user=fs.readFileSync(path.join(g.repository,USER));
   const expectedWeb=sha(patchMeshAdSource(web)),expectedUser=sha(patchMeshAdUserSource(user));
-  const before=frozenState(),services=g.servicesState();g.assertActive(services);
+  const before=frozenState(),recoveryIdentityBefore=recoveryIdentity(),services=g.servicesState();g.assertActive(services);
   const installer=path.join(g.repository,'scripts/abit-ad-install.py'),installerHash=g.hashFile(installer);
   const plan={schema:1,phase:'prepared',sourceCommit:expectedCommit,runId,createdAt:new Date().toISOString(),
     ciEvidence:{path:evidence.path,sha256:evidence.sha256,testSummary:evidence.ci.testSummary},
-    policy:AD_RELEASE_POLICY,before,servicesBefore:services,paths,identityAuthorizationFields:AD_IDENTITY_AUTHORIZATION_FIELDS,
+    policy:AD_RELEASE_POLICY,before,recoveryIdentityBefore,servicesBefore:services,paths,identityAuthorizationFields:AD_IDENTITY_AUTHORIZATION_FIELDS,
     expected:{configSHA256:sha(change.configurationBytes),envSHA256:sha(change.environmentBytes),
       nativeWebSHA256:expectedWeb,nativeUserSHA256:expectedUser},
     protectedHelper:{helper:AD_VERIFIER.helper,sha256:AD_VERIFIER.sha256,files:AD_VERIFIER_FILES},
     installerSHA256:installerHash,
     mutations:['Prepare only the durable AD attempt table in the existing auth.sqlite; retain all other rows and keys.',
       'Patch only the reviewed native webserver.js and meshuser.js bytes.',
+      'Preserve only existing imran management recovery with original password proof, mandatory MFA/enrollment, unchanged rights and no plugin authority.',
       'Replace only the explicit AD fields in config.json and append the approved ABIT_AD_ metadata to gateway.env.',
       'Stop/start only Mesh and gateway once; retain tunnel/agent processes and existing device IDs.'],
-    pending:['Production/security approval','Exact administrator helper installation','Private user AD sign-in acceptance'],
+    pending:['Production/security approval reference supplied at activation','Exact administrator helper installation','Private user AD sign-in acceptance',
+      'Existing imran recovery MFA enrollment, if needed, and fresh password-plus-MFA sign-in acceptance'],
     rollback:'Restore the exact private config/env and reviewed Google native pins; retain auth/jobs databases, budgets, grants, keys and identities. Root helper removal is a separately approved post-rollback action.',
-    realADPasswordSignInVerified:false};
+    realADPasswordSignInVerified:false,realUserRecoverySignInVerified:false};
   writePrivate(paths.configBefore,beforeConfig);writePrivate(paths.envBefore,beforeEnv);
   writePrivate(paths.configAfter,change.configurationBytes);writePrivate(paths.envAfter,change.environmentBytes);
   writePrivate(paths.administrator,administratorCommand(expectedCommit,runId,evidence.sha256,installerHash));
@@ -234,7 +300,9 @@ function reviewedPlan(expectedCommit,expectedHash) {
   const plan=JSON.parse(bytes(matches[0]));
   requireValue(plan.schema===1 && plan.phase==='prepared' && plan.sourceCommit===expectedCommit &&
     canonicalRun(plan.runId) && equal(plan.paths,names(plan.runId,expectedCommit)) &&
-    equal(plan.policy,AD_RELEASE_POLICY) && equal(plan.identityAuthorizationFields,AD_IDENTITY_AUTHORIZATION_FIELDS),'REVIEWED_PLAN_INVALID');
+    equal(plan.policy,AD_RELEASE_POLICY) && equal(plan.identityAuthorizationFields,AD_IDENTITY_AUTHORIZATION_FIELDS) &&
+    plan.recoveryIdentityBefore?.schema===1 && plan.recoveryIdentityBefore.userId===AD_RECOVERY_IDENTITY &&
+    plan.recoveryIdentityBefore.recoveryEligible===true && plan.recoveryIdentityBefore.realUserRecoverySignInVerified===false,'REVIEWED_PLAN_INVALID');
   const prior=readCi(expectedCommit,plan.runId);
   requireValue(prior.sha256===plan.ciEvidence.sha256,'REVIEWED_CI_EVIDENCE_CHANGED');
   for(const [key,expected] of [['configBefore',plan.before.protectedHashes['config.json']],['envBefore',plan.before.protectedHashes['gateway.env']],
@@ -296,19 +364,20 @@ export async function activateAdRelease({expectedCommit,runId,approvalReference,
   requireValue(approval(approvalReference),'PRODUCTION_SECURITY_APPROVAL_REQUIRED');
   const fresh=readCi(expectedCommit,runId),plan=reviewedPlan(expectedCommit,reviewedPlanSha256);
   requireValue(plan.runId!==runId,'PRIOR_REVIEWED_PLAN_REQUIRED');
-  requireValue(equal(captureCIBaseline(expectedCommit),fresh.ci.baseline) && equal(frozenState(),plan.before),'REVIEWED_STATE_CHANGED');
+  requireValue(equal(captureCIBaseline(expectedCommit),fresh.ci.baseline) && equal(frozenState(),plan.before) &&
+    equal(recoveryIdentity(),plan.recoveryIdentityBefore),'REVIEWED_STATE_CHANGED');
   const release=lockActivation(),receipt=recordPath('activation',runId,expectedCommit);
   let attempt;
   const ciSnapshotPath=recordPath('tested-ci',runId,expectedCommit);
   let record={schema:1,phase:'preflight',sourceCommit:expectedCommit,runId,planRunId:plan.runId,planSha256:reviewedPlanSha256,
     approvalReference,ciEvidence:{path:ciSnapshotPath,originalPath:fresh.path,sha256:fresh.sha256},startedAt:new Date().toISOString(),mutationAttempted:false,
-    realADPasswordSignInVerified:false,originalCommandsReplayed:false};
+    realADPasswordSignInVerified:false,realUserRecoverySignInVerified:false,originalCommandsReplayed:false};
   try {
     attempt=createAdAttemptReceipt(receipt,record);
     writePrivate(ciSnapshotPath,fresh.raw);
     const before=g.servicesState();g.assertActive(before);g.assertNoUnfinishedJobs();
     const readiness=await directoryReadiness();
-    requireValue(equal(frozenState(),plan.before),'REVIEWED_STATE_CHANGED');
+    requireValue(equal(frozenState(),plan.before) && equal(recoveryIdentity(),plan.recoveryIdentityBefore),'REVIEWED_STATE_CHANGED');
     g.assertNoUnfinishedJobs();
     record={...record,servicesBefore:before,readiness,phase:'preparing_budget',mutationAttempted:true};attempt.update(record);
     // Explicit order avoids a gateway/Mesh startup cycle. Only the new budget
@@ -316,7 +385,7 @@ export async function activateAdRelease({expectedCommit,runId,approvalReference,
     const db=new DatabaseSync(path.join(g.runtime,'gateway/auth.sqlite'));
     try{prepareAdLoginBudget(db);}finally{db.close();}
     assertAdLoginBudget(path.join(g.runtime,'gateway/auth.sqlite'));
-    requireValue(equal(frozenState(),plan.before),'STATE_CHANGED_DURING_BUDGET_PREPARATION');
+    requireValue(equal(frozenState(),plan.before) && equal(recoveryIdentity(),plan.recoveryIdentityBefore),'STATE_CHANGED_DURING_BUDGET_PREPARATION');
     g.assertNoUnfinishedJobs();
     record.phase='stopping_application_services';attempt.update(record);
     for(const unit of [GATEWAY,MESH])g.systemctl(['stop',unit],{timeout:30000});
@@ -326,16 +395,20 @@ export async function activateAdRelease({expectedCommit,runId,approvalReference,
     replacePrivate(path.join(g.runtime,'gateway.env'),bytes(plan.paths.envAfter),plan.before.protectedHashes['gateway.env']);
     await preflightMesh({configPath:path.join(g.runtime,'config.json')});
     const afterConfiguration=frozenState();
-    requireValue(expectedProtected(plan,afterConfiguration,'ad') && equal(afterConfiguration.identities,plan.before.identities),'AD_STATE_NOT_VERIFIED');
+    requireValue(expectedProtected(plan,afterConfiguration,'ad') && equal(afterConfiguration.identities,plan.before.identities) &&
+      equal(recoveryIdentity(),plan.recoveryIdentityBefore),'AD_STATE_NOT_VERIFIED');
     record.phase='starting_application_services';attempt.update(record);
     const result=await startAndVerify(before,'ad',fresh.ci.baseline.logoSHA256);
     const after=frozenState();
-    requireValue(expectedProtected(plan,after,'ad') && equal(after.identities,plan.before.identities),'AD_POSTCONDITIONS_FAILED');
+    requireValue(expectedProtected(plan,after,'ad') && equal(after.identities,plan.before.identities) &&
+      equal(recoveryIdentity(),plan.recoveryIdentityBefore),'AD_POSTCONDITIONS_FAILED');
     g.assertSource(expectedCommit);
     record={...record,...result,phase:'activated',provider:'ad-with-existing-google-migration',
-      protectedIdentityFilesUnchanged:true,configurationChangeVerified:true,identityKeysUnchanged:true,identityAuthorizationUnchanged:true,verifiedAt:new Date().toISOString()};
+      protectedIdentityFilesUnchanged:true,configurationChangeVerified:true,identityKeysUnchanged:true,identityAuthorizationUnchanged:true,
+      recoveryStableCredentialsUnchanged:true,verifiedAt:new Date().toISOString()};
     attempt.update(record);
-    return {phase:'activated',receiptPath:receipt,provider:record.provider,health:result.health,realADPasswordSignInVerified:false};
+    return {phase:'activated',receiptPath:receipt,provider:record.provider,health:result.health,
+      realADPasswordSignInVerified:false,realUserRecoverySignInVerified:false};
   } catch(error) {
     record.phase=record.mutationAttempted?'activation_outcome_unverified':'preflight_failed';
     record.failureCode=errorCode(error);record.requiresReconciliation=record.mutationAttempted;
@@ -371,19 +444,20 @@ export async function rollbackAdRelease({expectedCommit,runId,activationRunId,ap
   const snapshotPath=recordPath('tested-ci',activationRunId,expectedCommit),snapshotBytes=bytes(snapshotPath),snapshot=JSON.parse(snapshotBytes);
   requireValue(original.ciEvidence?.path===snapshotPath && original.planRunId===plan.runId,'ORIGINAL_ACTIVATION_EVIDENCE_REQUIRED');
   validateAdActivationEvidence(original,snapshot,{expectedCommit,activationRunId,reviewedPlanSha256,snapshotSha256:sha(snapshotBytes)});
-  const initial=frozenState();
+  const initial=frozenState(),recoveryBefore=recoveryIdentity({requireEligible:false});
   validateAdRollbackState(plan,initial);
   const release=lockActivation(),receipt=recordPath('rollback',runId,expectedCommit);
   let attempt;
   let record={schema:1,phase:'preflight',sourceCommit:expectedCommit,runId,originalActivationRunId:activationRunId,
     originalActivationReceiptSHA256:sha(bytes(originalPath)),planSha256:reviewedPlanSha256,approvalReference,
-    mutationAttempted:false,originalCommandsReplayed:false,authDatabaseRestored:false,loginBudgetReset:false};
+    mutationAttempted:false,originalCommandsReplayed:false,authDatabaseRestored:false,loginBudgetReset:false,
+    realUserRecoverySignInVerified:false};
   try {
     attempt=createAdAttemptReceipt(receipt,record);
     g.assertNoUnfinishedJobs();const before=g.servicesState();
     for(const unit of Object.keys(before).filter(name=>![GATEWAY,MESH].includes(name)))
       requireValue(before[unit].ActiveState==='active'&&before[unit].SubState==='running','UNRELATED_SERVICE_NOT_ACTIVE');
-    requireValue(equal(frozenState(),initial),'ROLLBACK_STATE_CHANGED');
+    requireValue(equal(frozenState(),initial) && equal(recoveryIdentity({requireEligible:false}),recoveryBefore),'ROLLBACK_STATE_CHANGED');
     record={...record,phase:'stopping_application_services',servicesBefore:before,mutationAttempted:true};attempt.update(record);
     for(const unit of [GATEWAY,MESH])g.systemctl(['stop',unit],{timeout:30000});
     await applyAdPatch({meshRoot:path.join(g.repository,'node_modules/meshcentral'),restoreGoogle:true});
@@ -393,10 +467,12 @@ export async function rollbackAdRelease({expectedCommit,runId,activationRunId,ap
     requireValue(expectedProtected(plan,frozenState(),'google'),'GOOGLE_RESTORE_NOT_VERIFIED');
     const result=await startAndVerify(before,'google',readCi(expectedCommit,plan.runId).ci.baseline.logoSHA256);
     const after=frozenState();
-    requireValue(expectedProtected(plan,after,'google')&&equal(after.identities,initial.identities),'ROLLBACK_POSTCONDITIONS_FAILED');
+    requireValue(expectedProtected(plan,after,'google')&&equal(after.identities,initial.identities)&&
+      equal(recoveryIdentity({requireEligible:false}),recoveryBefore),'ROLLBACK_POSTCONDITIONS_FAILED');
     g.assertSource(expectedCommit);
     record={...record,...result,phase:'rolled_back',provider:'google',protectedFilesUnchanged:true,
-      identityKeysUnchanged:true,identityAuthorizationUnchanged:true,verifiedAt:new Date().toISOString(),protectedRootHelperRetained:true};
+      identityKeysUnchanged:true,identityAuthorizationUnchanged:true,recoveryStableCredentialsUnchanged:true,
+      verifiedAt:new Date().toISOString(),protectedRootHelperRetained:true};
     attempt.update(record);
     return {phase:'rolled_back',receiptPath:receipt,provider:'google',health:result.health,protectedRootHelperRetained:true};
   }catch(error){

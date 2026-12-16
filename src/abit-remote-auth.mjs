@@ -145,6 +145,7 @@ export function createRemoteAuth({
   try { prepareAdLoginBudget(db); } catch (error) { db.close(); key.fill(0); throw error; }
   let closed = false, installed = false, meshLogin = loginMesh;
   const time = () => Math.floor(now() / 1000);
+  const disabledAdIdentity = userId => !adConfiguration && typeof userId === 'string' && /^user\/[^/]*\/~ad:/.test(userId);
   const notifyWorkIdentityEnded = userId => { try { onWorkIdentityEnded?.(userId); } catch { /* Authorization revocation is independent of resource cleanup. */ } };
   const adAuthorization = adConfiguration ? createAdAuthorization({
     configuration:adConfiguration, check:adStatusCheck, now,
@@ -165,6 +166,7 @@ export function createRemoteAuth({
     return false;
   }
   async function requireWorkIdentity(context) {
+    if (disabledAdIdentity(context?.userId)) throw Object.assign(new Error('Account sign-in provider is unavailable.'),{code:'AD_DIRECTORY_DENIED',status:403});
     if (!adAuthorization) return null;
     if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
     const proof = await requireWorkUserId(context.userId);
@@ -205,7 +207,7 @@ export function createRemoteAuth({
     // grants or extend access tokens, codes, dashboard sessions or consumed history.
     transaction(() => {
       const cutoff = time();
-      const eligible = db.prepare(`SELECT g.gid,g.client_id FROM auth_grants g
+      const eligible = db.prepare(`SELECT g.gid,g.client_id,g.user_id FROM auth_grants g
         WHERE g.revoked=0 AND g.expires_at>? AND g.resource=? AND g.scope=?
           AND EXISTS (SELECT 1 FROM auth_clients c WHERE c.client_id=g.client_id)
           AND EXISTS (SELECT 1 FROM auth_tokens r WHERE r.grant_id=g.gid AND r.client_id=g.client_id
@@ -215,6 +217,7 @@ export function createRemoteAuth({
         WHERE grant_id=? AND client_id=? AND kind='refresh' AND consumed=0 AND expires_at>? AND resource=? AND scope=?`);
       const extendGrant = db.prepare('UPDATE auth_grants SET expires_at=0 WHERE gid=?');
       for (const grant of eligible) {
+        if (disabledAdIdentity(grant.user_id)) continue;
         if (extendRefresh.run(grant.gid, grant.client_id, cutoff, resource, SCOPE).changes < 1) throw new Error('Persistent authorization migration lost its active refresh token');
         extendGrant.run(grant.gid);
       }
@@ -281,7 +284,7 @@ export function createRemoteAuth({
     const raw = cookie(req, sessionCookie);
     if (!raw) return null;
     const row = db.prepare('SELECT * FROM auth_sessions WHERE token_hash=?').get(sha(raw));
-    return row && row.expires_at > time() ? row : null;
+    return row && row.expires_at > time() && !disabledAdIdentity(row.user_id) ? row : null;
   }
   function principal(row, kind, scope) {
     return {
@@ -337,7 +340,7 @@ export function createRemoteAuth({
   function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p><p><a href="/login">Open Sign in again</a></p>')); }
   function readGrant(gid) {
     const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
-    if (!grant || grant.revoked || (!persistentGrant(grant) && grant.expires_at <= time()) || grant.resource !== resource || grant.scope !== SCOPE ||
+    if (!grant || disabledAdIdentity(grant.user_id) || grant.revoked || (!persistentGrant(grant) && grant.expires_at <= time()) || grant.resource !== resource || grant.scope !== SCOPE ||
         !db.prepare('SELECT 1 FROM auth_clients WHERE client_id=?').get(grant.client_id)) throw new InvalidGrantError('Grant is unavailable');
     return grant;
   }
@@ -575,7 +578,7 @@ export function createRemoteAuth({
     authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
     resolveDashboardSession(sid, userId) {
       const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=?').get(sid, userId);
-      return row && row.expires_at > time() ? principal(row, 'session', 'dashboard') : null;
+      return row && row.expires_at > time() && !disabledAdIdentity(row.user_id) ? principal(row, 'session', 'dashboard') : null;
     },
     artifacts: devicePairing.artifacts, backend: devicePairing.backend
     }) : null;
@@ -656,6 +659,7 @@ export function createRemoteAuth({
         delete req.body.password; delete req.body.token;
       }
       if (!result || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 || typeof result.identity?._id !== 'string' || !result.identity._id.startsWith('user/') || result.identity._id.length > 512) return showLogin(req, res, form.return_to, 'The device service did not confirm a valid account.', 502);
+      if (disabledAdIdentity(result.identity._id)) return showLogin(req,res,form.return_to,'The account sign-in provider is unavailable.',401);
       if (adConfiguration && (!isAdNativeIdentity(result.identity, adConfiguration) ||
           result.identity.email.toLowerCase() !== username.trim().toLowerCase() || result.enrollmentRequired === true)) return showLogin(req,res,form.return_to,'The device service did not confirm your company account.',502);
       if (result.enrollmentRequired === true) {

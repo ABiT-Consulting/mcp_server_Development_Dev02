@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,11 +45,15 @@ async function fixture(t,overrides={}) {
     },
     onSessionEnded:sid=>f.ended.push(sid),...overrides
   };
-  const app=express();f.auth=createRemoteAuth(f.options);f.auth.install(app);
-  app.get('/session',(req,res)=>{const s=f.auth.authenticateDashboard(req);return s?res.json({userId:s.userId,sessionId:s.sessionId,scope:s.scope,expiresAt:s.expiresAt,csrf:f.auth.dashboardCsrf(req)}):res.sendStatus(401);});
-  app.get('/who',async(req,res)=>{const s=await f.auth.authenticateBearer(req);return s?res.json({userId:s.userId}):res.sendStatus(401);});
-  app.use((err,req,res,next)=>res.status(500).send('Safe fixture error'));
-  server.on('request',app);
+  let app;
+  f.restart=(options={})=>{
+    f.auth?.close();f.options={...f.options,...options};app=express();
+    f.auth=createRemoteAuth(f.options);f.auth.install(app);
+    app.get('/session',(req,res)=>{const s=f.auth.authenticateDashboard(req);return s?res.json({userId:s.userId,sessionId:s.sessionId,scope:s.scope,expiresAt:s.expiresAt,csrf:f.auth.dashboardCsrf(req)}):res.sendStatus(401);});
+    app.get('/who',async(req,res)=>{const s=await f.auth.authenticateBearer(req);return s?res.json({userId:s.userId}):res.sendStatus(401);});
+    app.use((err,req,res,next)=>res.status(500).send('Safe fixture error'));
+  };
+  f.restart();server.on('request',(req,res)=>app(req,res));
   f.call=async(path,{method='GET',jar,form,json,headers={}}={})=>{
     const h={...headers};if(jar?.size)h.Cookie=[...jar].map(([k,v])=>k+'='+v).join('; ');
     if(method!=='GET'&&!Object.hasOwn(h,'Origin'))h.Origin=f.base;
@@ -65,7 +70,7 @@ async function fixture(t,overrides={}) {
   };
   return f;
 }
-async function issue(f,jar,client) {
+async function issue(f,jar,client,{exchange=true}={}) {
   if(!client){const r=await f.call('/register',{method:'POST',json:{client_name:'Synthetic AD connector',redirect_uris:['https://chatgpt.com/connector_platform_oauth_redirect'],token_endpoint_auth_method:'none'}});assert.equal(r.status,201,r.text);client=r.data;}
   const verifier=opaque(),start=await f.call('/authorize?'+new URLSearchParams({client_id:client.client_id,redirect_uri:client.redirect_uris[0],response_type:'code',code_challenge:digest(verifier),code_challenge_method:'S256',scope:'mcp:tools',resource:f.base+'/mcp',state:'ad-test-state'}),{jar});
   assert.equal(start.status,303,start.text);assert.ok(start.location.startsWith('/consent?'));
@@ -73,6 +78,7 @@ async function issue(f,jar,client) {
   const accepted=await f.call('/consent',{method:'POST',jar,form:{request:hidden(page.text,'request'),csrf:hidden(page.text),decision:'allow'}});
   assert.equal(accepted.status,303,accepted.text);
   const code=new URL(accepted.location).searchParams.get('code');
+  if(!exchange)return {client,code,verifier};
   const token=await f.call('/token',{method:'POST',form:{grant_type:'authorization_code',client_id:client.client_id,code,code_verifier:verifier,redirect_uri:client.redirect_uris[0],resource:f.base+'/mcp'}});
   assert.equal(token.status,200,token.text);return {client,tokens:token.data};
 }
@@ -181,4 +187,58 @@ test('parallel stale-proof requests share one directory check and cannot restore
   f.auth.revokeWorkIdentity(uid(1001),'admin-revoked');release();
   const outcomes=await Promise.allSettled(checks);assert.ok(outcomes.every(value=>value.status==='rejected'));
   assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+grant.tokens.access_token}})).status,401);assert.deepEqual(f.workEnded,[uid(1001)]);
+});
+
+
+test('Google-only rollback fences preserved AD authority and restores it only when AD is enabled again',async t=>{
+  const f=await fixture(t,{googleClientId:GOOGLE,adGoogleMigration:true}),adJar=new Map(),oldJar=new Map();
+  await f.login(adJar);const ad=await issue(f,adJar);
+  const adSession=(await f.call('/session',{jar:adJar})).data;
+  const context=await f.auth.authenticateBearer({headers:{authorization:'Bearer '+ad.tokens.access_token}});
+  const pendingCode=await issue(f,adJar,ad.client,{exchange:false});
+  const verifier=opaque(),pendingRequest=await f.call('/authorize?'+new URLSearchParams({
+    client_id:ad.client.client_id,redirect_uri:ad.client.redirect_uris[0],response_type:'code',
+    code_challenge:digest(verifier),code_challenge_method:'S256',scope:'mcp:tools',resource:f.base+'/mcp'
+  }),{jar:adJar});
+  const consentPage=await f.call(pendingRequest.location,{jar:adJar});
+  const pendingConsent={request:hidden(consentPage.text,'request'),csrf:hidden(consentPage.text),decision:'allow'};
+  const page=await f.call('/login',{jar:oldJar});
+  const start=await f.call('/login/google',{method:'POST',jar:oldJar,form:{csrf:hidden(page.text)}});
+  const state=new URL(start.location).searchParams.get('state');
+  assert.equal((await f.call(GOOGLE_CALLBACK+'?'+new URLSearchParams({code:'synthetic-code',state}),{jar:oldJar})).status,303);
+  const legacy=await issue(f,oldJar,ad.client);
+  function snapshot(){
+    const db=new DatabaseSync(f.options.dbPath,{readOnly:true});
+    try{return {
+      sessions:db.prepare('SELECT sid,user_id,expires_at FROM auth_sessions WHERE user_id=? ORDER BY sid').all(uid(1001)),
+      grants:db.prepare('SELECT gid,user_id,revoked,expires_at FROM auth_grants WHERE user_id=? ORDER BY gid').all(uid(1001)),
+      tokens:db.prepare('SELECT token_hash,kind,consumed,expires_at FROM auth_tokens WHERE grant_id IN (SELECT gid FROM auth_grants WHERE user_id=?) ORDER BY token_hash').all(uid(1001)),
+      codes:db.prepare('SELECT code_hash,used,expires_at FROM auth_codes WHERE grant_id IN (SELECT gid FROM auth_grants WHERE user_id=?) ORDER BY code_hash').all(uid(1001))
+    };}finally{db.close();}
+  }
+  const before=snapshot(),originalKey=readFileSync(f.options.keyFile),proofCount=f.statusCalls.length;
+  const refresh=grant=>f.call('/token',{method:'POST',form:{grant_type:'refresh_token',client_id:grant.client.client_id,refresh_token:grant.tokens.refresh_token,resource:f.base+'/mcp'}});
+  const exchange=()=>f.call('/token',{method:'POST',form:{grant_type:'authorization_code',client_id:pendingCode.client.client_id,code:pendingCode.code,code_verifier:pendingCode.verifier,redirect_uri:pendingCode.client.redirect_uris[0],resource:f.base+'/mcp'}});
+  f.restart({ad:undefined,adGoogleMigration:false});
+  assert.equal((await f.call('/session',{jar:adJar})).status,401);
+  assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+ad.tokens.access_token}})).status,401);
+  await assert.rejects(f.auth.requireWorkIdentity(context),e=>e.code==='AD_DIRECTORY_DENIED');
+  const consent=await f.call(pendingRequest.location,{jar:adJar});assert.equal(consent.status,303);assert.ok(consent.location.startsWith('/login?'));
+  assert.equal((await f.call('/consent',{method:'POST',jar:adJar,form:pendingConsent})).status,403);
+  assert.equal((await refresh(ad)).data.error,'invalid_grant');
+  assert.equal((await exchange()).data.error,'invalid_grant');
+  assert.equal((await f.login(new Map())).status,401,'a native AD result cannot create new authority while disabled');
+  assert.equal(f.statusCalls.length,proofCount,'disabled provider never falls back to bypassing or calling the directory');
+  assert.deepEqual(snapshot(),before);assert.deepEqual(readFileSync(f.options.keyFile),originalKey);
+  assert.equal((await f.call('/session',{jar:oldJar})).data.userId,'user/console/~oidc:'+SUB);
+  assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+legacy.tokens.access_token}})).status,200);
+  assert.equal((await refresh(legacy)).status,200);
+
+  f.restart({ad:configuration,adGoogleMigration:true});
+  assert.equal((await f.call('/session',{jar:adJar})).data.sessionId,adSession.sessionId);
+  assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+ad.tokens.access_token}})).status,200);
+  assert.equal((await refresh(ad)).status,200,'provider-disable denial never consumes the preserved refresh');
+  assert.equal((await exchange()).status,200,'provider-disable denial never consumes the preserved code');
+  assert.equal((await f.call('/consent',{method:'POST',jar:adJar,form:pendingConsent})).status,303);
+  assert.ok(f.statusCalls.length>proofCount,'restored AD mode requires a fresh directory proof');
 });

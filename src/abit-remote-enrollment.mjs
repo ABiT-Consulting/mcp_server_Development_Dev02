@@ -26,8 +26,9 @@ async function meshEnrollment({operation,baseUrl,cookie,tlsCa,userId,secret,toke
 /** Password-verified MFA setup has its own cookie/store and never authenticates API or OAuth. */
 export function createMfaEnrollment({
   db,time,ttl,encrypt,decrypt,mac,origin,secure,page,setCookie,getCookie,sameOrigin,withinRate,
-  meshBaseUrl,tlsCa,adapter=meshEnrollment
+  meshBaseUrl,tlsCa,adapter=meshEnrollment,identityAllowed=()=>true
 }){
+  if(typeof identityAllowed!=='function')throw new Error('Enrollment requires an identity authorization predicate.');
   const cookieName=secure?'__Host-abit_remote_enrollment':'abit_remote_enrollment';
   db.exec('CREATE TABLE IF NOT EXISTS auth_enrollments (eid TEXT PRIMARY KEY,token_hash TEXT UNIQUE NOT NULL,user_id TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,cookie_enc TEXT NOT NULL,return_to TEXT NOT NULL,expires_at INTEGER NOT NULL,secret_enc TEXT,attempts INTEGER NOT NULL DEFAULT 0);');
   // Interrupted enrollment is never replayed. A fresh password/TOTP login resolves upstream state.
@@ -38,7 +39,7 @@ export function createMfaEnrollment({
     const token=getCookie(req,cookieName);
     if(!token)return null;
     const row=db.prepare('SELECT * FROM auth_enrollments WHERE token_hash=?').get(sha(token));
-    return row&&row.expires_at>time()?row:null;
+    return row&&row.expires_at>time()&&identityAllowed(row.user_id)===true?row:null;
   }
   function clear(req,res,row){
     const value=row||current(req);
@@ -88,6 +89,7 @@ export function createMfaEnrollment({
       '<form method="post" action="/mfa/cancel"><input type="hidden" name="csrf" value="'+escape(token)+'"><button type="submit">Cancel setup</button></form>'));
   }
   function begin(req,res,result,returnTo){
+    if(identityAllowed(result?.identity?._id)!==true)return errorPage(res,403,'Authenticator setup is unavailable for this account.');
     cleanup();
     if(busyUsers.has(result.identity._id))return errorPage(res,409,'Authenticator setup for this account is already being verified. Finish that attempt before signing in again.');
     const previous=current(req);
@@ -149,5 +151,5 @@ export function createMfaEnrollment({
       clear(req,res,row);return res.redirect(303,loginUrl(row));
     });
   }
-  return {begin,install,clear,cleanup,close(){db.exec('DELETE FROM auth_enrollments;');busyUsers.clear();}};
+  return {begin,install,clear,cleanup,currentUserId:req=>current(req)?.user_id||null,close(){db.exec('DELETE FROM auth_enrollments;');busyUsers.clear();}};
 }

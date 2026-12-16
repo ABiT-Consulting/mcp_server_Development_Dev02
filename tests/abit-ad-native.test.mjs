@@ -25,7 +25,8 @@ const google=patchMeshOidcSource(installed),patched=patchMeshAdSource(installed)
 const installedUser=await readFile(path.join(meshRoot,'meshuser.js')),installedUserHash=sha(installedUser),patchedUser=patchMeshAdUserSource(installedUser);
 const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k.toLowerCase(),normalize(v)])):value;
 function nativeFixture(adapterResult=result()) {
-  const log=[],saved=[],users={},adapter={validateAdConfiguration,authenticateAd:async input=>{
+  const log=[],saved=[],users={},adapterCalls=[],adapter={validateAdConfiguration,authenticateAd:async input=>{
+    adapterCalls.push(input.username);
     assert.equal(input.username,'jam.kamran@abitcons.com'); assert.equal(input.password,'synthetic-AD-password');
     assert.equal(input.databasePath,path.join(os.tmpdir(),'abit-native-fixture','gateway','auth.sqlite'));
     if(adapterResult instanceof Error)throw adapterResult;return adapterResult;
@@ -33,7 +34,7 @@ function nativeFixture(adapterResult=result()) {
   let syncCalls=0;
   const db={Remove(){},SetUser(user){saved.push(structuredClone(user));},Set(){}};
   const parent={debug:(...v)=>log.push(v.join(' ')),authLog:(...v)=>log.push(v.join(' ')),DispatchEvent(){},db,config:{settings:{abitadloginattemptdatabase:path.join(os.tmpdir(),'abit-native-fixture','gateway','auth.sqlite')}}};
-  const obj={users,db,parent,common:{validateStrArray:Array.isArray},CloneSafeUser:v=>({...v}),userGroups:{}};
+  const obj={users,db,parent,args:{},common:{validateStrArray:Array.isArray},CloneSafeUser:v=>({...v}),userGroups:{}};
   const start=text.indexOf('    obj.authenticate = function (name, pass, domain, fn) {');
   const end=text.indexOf('\r\n    /*',start);
   assert.ok(start>0&&end>start);
@@ -41,9 +42,9 @@ function nativeFixture(adapterResult=result()) {
   // SID mapping, privileges, errors and callback behavior execute from pinned bytes.
   const native=text.slice(start,end).replace('import(adapterUrl)','Promise.resolve(adapter)');
   assert.notEqual(native,text.slice(start,end));
-  vm.runInNewContext(AD_IDENTITY_SOURCE+'\n'+native,{obj,parent,db,adapter,require,__dirname:meshRoot,Buffer,console:{log:()=>assert.fail('Unexpected native console output')},syncExternalUserGroups(){syncCalls++;return false;}});
+  vm.runInNewContext(AD_IDENTITY_SOURCE+'\n'+native,{obj,parent,db,adapter,require:name=>name==='./pass'?require(path.join(meshRoot,'pass.js')):require(name),__dirname:meshRoot,Buffer,console:{log:()=>assert.fail('Unexpected native console output')},syncExternalUserGroups(){syncCalls++;return false;}});
   const domain={id:'console',auth:'abit-ad',abitad:adNativeConfiguration(config),ldapuserkey:'abitImmutableId',ldapusername:'samAccountName',ldapuseremail:'userPrincipalName',ldapuserrealname:'displayName',newaccounts:false,newaccountsrights:[]};
-  return {users,saved,log,domain,syncCalls:()=>syncCalls,login:()=>new Promise(resolve=>obj.authenticate('jam.kamran@abitcons.com','synthetic-AD-password',domain,(error,userId)=>resolve({error,userId})))};
+  return {users,saved,log,domain,parent,obj,adapterCalls,syncCalls:()=>syncCalls,login:(username='jam.kamran@abitcons.com',password='synthetic-AD-password')=>new Promise(resolve=>obj.authenticate(username,password,domain,(error,userId)=>resolve({error,userId})))};
 }
 test('AD policy maps immutable domain SID identity without binding rights to email',()=>{
   assert.deepEqual(adConfigurationFromNative(adNativeConfiguration(config)),config);
@@ -154,3 +155,57 @@ test('native preflight requires Linux and the exact direct AD patch before launc
   await assert.rejects(preflightMesh({...options,adVerifier:async()=>({...MESH_AD_PATCH,state:'patched',sourceSha256:MESH_OIDC_PATCH.patchedSha256})}),e=>e.code==='MESH_AD_PATCH_REQUIRED');
 });
 test('all AD native fixture tests preserve installed Mesh bytes',async()=>{assert.equal(sha(await readFile(path.join(meshRoot,'webserver.js'))),installedHash);assert.equal(sha(await readFile(path.join(meshRoot,'meshuser.js'))),installedUserHash);});
+
+test('migration recovery verifies only the existing imran local password without changing identity or rights',async()=>{
+  const f=nativeFixture(),password='synthetic-local-recovery-password',salt='synthetic-local-recovery-salt';
+  const hash=await new Promise((resolve,reject)=>require(path.join(meshRoot,'pass.js')).hash(password,salt,(error,value)=>error?reject(error):resolve(value),0));
+  const user={type:'user',_id:'user/console/imran',domain:'console',name:'imran',salt,hash,siteadmin:0,links:{'mesh/console/existing':{rights:131087}}};
+  f.users[user._id]=user;f.parent.certificates={CommonName:'mcp.example.invalid'};
+  f.domain.abitad_google_migration=true;f.domain.passwordrequirements={force2factor:true};
+  const before=structuredClone(user);
+  assert.equal((await f.login('imran',password)).userId,user._id);
+  assert.equal((await f.login('IMRAN',password)).userId,user._id);
+  assert.ok((await f.login('imran','incorrect-synthetic-password')).error);
+  assert.equal(f.adapterCalls.length,0);assert.deepEqual(user,before);assert.equal(f.saved.length,0);
+  for(const change of [
+    ()=>{f.domain.abitad_google_migration=false;},
+    ()=>{f.domain.passwordrequirements.force2factor=false;},
+    ()=>{f.domain.passwordrequirements.skip2factor=['127.0.0.1'];},
+    ()=>{f.parent.config.settings.no2factorauth=true;},
+    ()=>{f.obj.args.nousers=true;},
+    ()=>{f.parent.certificates.CommonName='localhost';},
+    ()=>{user.siteadmin=32;},
+    ()=>{delete user.hash;}
+  ]){
+    f.domain.abitad_google_migration=true;f.domain.passwordrequirements={force2factor:true};
+    delete f.parent.config.settings.no2factorauth;f.obj.args.nousers=false;f.parent.certificates.CommonName='mcp.example.invalid';
+    Object.assign(user,before);change();
+    const denied=await f.login('imran',password);assert.ok(denied.error);assert.equal(denied.userId,undefined);
+  }
+  Object.assign(user,before);f.domain.passwordrequirements={force2factor:true};
+  for(const name of ['abit-platform-bootstrap','user/console/imran','imran@abitcons.com','another-local']){
+    assert.ok((await f.login(name,password)).error);
+  }
+  assert.equal(f.saved.length,0);assert.deepEqual(user,before);
+});
+test('native recovery retains pending MFA and requires a factor after setup without remembered or IP skips',()=>{
+  const start=text.indexOf('    function checkUserOneTimePasswordSkip('),end=text.indexOf('    // Check the 2-step auth token',start);
+  assert.ok(start>0&&end>start);
+  const parent={config:{settings:{}},certificates:{CommonName:'mcp.example.invalid'}};
+  const obj={parent,args:{}},domain={id:'console',auth:'abit-ad',abitad_google_migration:true,passwordrequirements:{force2factor:true,skip2factor:['127.0.0.1']}};
+  const user={_id:'user/console/imran',domain:'console'},req={clientIp:'127.0.0.1',headers:{cookie:'twofactor=synthetic-remembered-cookie'}};
+  const context=vm.createContext({parent,obj,require:()=>{throw new Error('Recovery must not enter the IP skip matcher');}});
+  const checks=vm.runInContext(AD_IDENTITY_SOURCE+'\n'+text.slice(start,end)+';({skip:checkUserOneTimePasswordSkip,required:checkUserOneTimePasswordRequired})',context);
+  assert.equal(checks.skip(domain,user,req,null),null);
+  assert.equal(checks.required(domain,user,req,null),false);
+  delete domain.passwordrequirements.skip2factor;
+  assert.equal(obj.force2factorPending(domain,user,req),true);
+  user.otpsecret='JBSWY3DPEHPK3PXP';
+  assert.equal(checks.skip(domain,user,req,null),null);assert.equal(checks.required(domain,user,req,null),true);
+  assert.equal(obj.force2factorPending(domain,user,req),false);
+  assert.equal(checks.skip(domain,user,req,{tokenName:'existing-internal-token'}).twoFactorType,'tokenlogin');
+  assert.equal(checks.required(domain,user,req,{tokenName:'existing-internal-token'}),false);
+  const otp=s=>s.slice(s.indexOf('    function checkUserOneTimePassword(req,'),s.indexOf('    // Return a U2F hardware key challenge'));
+  assert.equal(otp(text),otp(google.toString('utf8')));
+  assert.equal(obj.force2factorPending(domain,{_id:'user/console/~ad:'+USER_SID,domain:'console'},req),false);
+});

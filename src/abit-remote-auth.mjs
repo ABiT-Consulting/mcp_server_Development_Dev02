@@ -146,6 +146,12 @@ export function createRemoteAuth({
   let closed = false, installed = false, meshLogin = loginMesh;
   const time = () => Math.floor(now() / 1000);
   const disabledAdIdentity = userId => !adConfiguration && typeof userId === 'string' && /^user\/[^/]*\/~ad:/.test(userId);
+  // Recovery preserves one existing local identity; it never becomes an AD or MCP identity.
+  const isLocalRecovery = userId => !!adConfiguration && adGoogleMigration && userId === 'user/console/imran';
+  const recoveryEnrollmentAllowed = userId => !adConfiguration || isLocalRecovery(userId);
+  const localRecoveryRoute = pathname => pathname === '/console' || pathname.startsWith('/console/') ||
+    ['/login', '/login/google', '/logout', '/mfa/setup', '/mfa/cancel'].includes(pathname);
+  const requireDashboardWorkUserId = userId => isLocalRecovery(userId) ? Promise.resolve(null) : requireWorkUserId(userId);
   const notifyWorkIdentityEnded = userId => { try { onWorkIdentityEnded?.(userId); } catch { /* Authorization revocation is independent of resource cleanup. */ } };
   const adAuthorization = adConfiguration ? createAdAuthorization({
     configuration:adConfiguration, check:adStatusCheck, now,
@@ -169,7 +175,7 @@ export function createRemoteAuth({
     if (disabledAdIdentity(context?.userId)) throw Object.assign(new Error('Account sign-in provider is unavailable.'),{code:'AD_DIRECTORY_DENIED',status:403});
     if (!adAuthorization) return null;
     if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
-    const proof = await requireWorkUserId(context.userId);
+    const proof = await (context.scope === 'dashboard' ? requireDashboardWorkUserId(context.userId) : requireWorkUserId(context.userId));
     if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
     return proof;
   }
@@ -217,7 +223,7 @@ export function createRemoteAuth({
         WHERE grant_id=? AND client_id=? AND kind='refresh' AND consumed=0 AND expires_at>? AND resource=? AND scope=?`);
       const extendGrant = db.prepare('UPDATE auth_grants SET expires_at=0 WHERE gid=?');
       for (const grant of eligible) {
-        if (disabledAdIdentity(grant.user_id)) continue;
+        if (disabledAdIdentity(grant.user_id) || isLocalRecovery(grant.user_id)) continue;
         if (extendRefresh.run(grant.gid, grant.client_id, cutoff, resource, SCOPE).changes < 1) throw new Error('Persistent authorization migration lost its active refresh token');
         extendGrant.run(grant.gid);
       }
@@ -321,6 +327,8 @@ export function createRemoteAuth({
     db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha(form), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
     setCookie(res, loginCookie, form, ttl.request);
     if (adConfiguration) {
+      const recoveryOpen = req.body?.mode === 'local-recovery' || (returnTo === '/console/' && req.query?.setup === 'complete');
+      const recovery = adGoogleMigration ? '<details' + (recoveryOpen ? ' open' : '') + '><summary>Administrator recovery</summary><p>Use the existing imran administrator account for the management console. Its password and authenticator remain required; this account cannot connect an AI client.</p><form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><input type="hidden" name="mode" value="local-recovery"><label for="recovery-username">Administrator username</label><input id="recovery-username" name="username" value="imran" autocomplete="username" required maxlength="256"><label for="recovery-password">Administrator password</label><input id="recovery-password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="recovery-token">Authenticator code</label><input id="recovery-token" name="token" autocomplete="one-time-code" maxlength="512"><small>If an authenticator has not been configured, the verified administrator account can finish its existing setup before signing in again.</small><button type="submit">Open administrator recovery</button></form></details>' : '';
       const legacy = adGoogleMigration ? '<details><summary>Existing Google sign-in during migration</summary><p>Use this only for an existing ABiT Google account while its server access is being transferred.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with existing Google account</button></form></details>' : '';
       return res.status(status).type('html').send(page('Sign in to ABiT Remote',
         (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
@@ -328,7 +336,7 @@ export function createRemoteAuth({
         '<input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Company account</label>' +
         '<input id="username" name="username" autocomplete="username" placeholder="jam.kamran@' + escapeHtml(adConfiguration.upnSuffix) + '" required maxlength="256">' +
         '<label for="password">Windows account password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
-        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + legacy));
+        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + legacy + recovery));
     }
     const federatedForm = entraConfiguration
       ? '<p>Sign in with your ABiT work account, such as <strong>jam.kamran@' + escapeHtml(entraConfiguration.upnDomains[0]) + '</strong>.</p><form method="post" action="/login/entra"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Microsoft</button></form><small>Use your own company account. Your organization manages sign-in and account access.</small><details><summary>Sign in with an administrator account</summary>'
@@ -340,7 +348,7 @@ export function createRemoteAuth({
   function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p><p><a href="/login">Open Sign in again</a></p>')); }
   function readGrant(gid) {
     const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
-    if (!grant || disabledAdIdentity(grant.user_id) || grant.revoked || (!persistentGrant(grant) && grant.expires_at <= time()) || grant.resource !== resource || grant.scope !== SCOPE ||
+    if (!grant || disabledAdIdentity(grant.user_id) || isLocalRecovery(grant.user_id) || grant.revoked || (!persistentGrant(grant) && grant.expires_at <= time()) || grant.resource !== resource || grant.scope !== SCOPE ||
         !db.prepare('SELECT 1 FROM auth_clients WHERE client_id=?').get(grant.client_id)) throw new InvalidGrantError('Grant is unavailable');
     return grant;
   }
@@ -494,7 +502,7 @@ export function createRemoteAuth({
       throw error;
     }
   }
-  const enrollment = createMfaEnrollment({ db, time, ttl: ttl.request, encrypt, decrypt, mac, origin, secure, page, setCookie, getCookie: cookie, sameOrigin, withinRate, meshBaseUrl, tlsCa, adapter: enrollmentMesh });
+  const enrollment = createMfaEnrollment({ db, time, ttl: ttl.request, encrypt, decrypt, mac, origin, secure, page, setCookie, getCookie: cookie, sameOrigin, withinRate, meshBaseUrl, tlsCa, adapter: enrollmentMesh, identityAllowed: recoveryEnrollmentAllowed });
   const setupBackend = invitationBackend || createMeshInvitationBackend({ baseUrl: meshBaseUrl, tlsCa });
   const ownerSetup = createOwnerInvitation({
     db, time, ttl: 900, mac, page, setCookie, getCookie: cookie, sameOrigin, withinRate, secure,
@@ -517,8 +525,9 @@ export function createRemoteAuth({
     return form;
   }
   async function finishLogin(req, res, result, form) {
+    if (isLocalRecovery(result.identity._id)) form = { ...form, return_to: '/console/' };
     if (adAuthorization) {
-      try { await requireWorkUserId(result.identity._id); }
+      try { await requireDashboardWorkUserId(result.identity._id); }
       catch (error) { return showLogin(req,res,form.return_to,error?.code==='AD_DIRECTORY_UNAVAILABLE'?'Company directory authorization is temporarily unavailable. Try again shortly.':'Your company account is not currently authorized.',error?.code==='AD_DIRECTORY_UNAVAILABLE'?503:403); }
     }
     enrollment.clear(req, res);
@@ -599,7 +608,11 @@ export function createRemoteAuth({
       if (req.path.startsWith('/login') || req.path==='/logout' || req.path===GOOGLE_CALLBACK ||
           ['/token','/register','/revoke','/mcp'].includes(req.path) || req.path.startsWith('/.well-known/')) return next();
       const row=sessionRecord(req);if(!row)return next();
-      try { await requireWorkUserId(row.user_id); return next(); }
+      if (isLocalRecovery(row.user_id)) {
+        if (req.path === '/') return res.redirect(303, '/console/');
+        if (!localRecoveryRoute(req.path)) return safeError(res,403,'Administrator recovery is limited to the management console. Sign in with your company account for other access.');
+      }
+      try { await requireDashboardWorkUserId(row.user_id); return next(); }
       catch(error) {
         const unavailable=error?.code==='AD_DIRECTORY_UNAVAILABLE',status=unavailable?503:403;
         res.set('Cache-Control','no-store');
@@ -607,7 +620,13 @@ export function createRemoteAuth({
         return safeError(res,status,unavailable?'Company directory authorization is temporarily unavailable.':'Your company account is not currently authorized.');
       }
     });
-    if (adConfiguration) forms.use(['/setup', '/api/setup/approve', '/mfa/setup', '/mfa/cancel'], (_req,res) => safeError(res,404,'Account settings are managed in your company directory.'));
+    if (adConfiguration) {
+      forms.use(['/setup', '/api/setup/approve'], (_req,res) => safeError(res,404,'Account settings are managed in your company directory.'));
+      forms.use(['/mfa/setup', '/mfa/cancel'], (req,res,next) => {
+        if (!isLocalRecovery(enrollment.currentUserId(req))) return safeError(res,404,'Account settings are managed in your company directory.');
+        return next();
+      });
+    }
     google?.install(forms);
     entraSignIn?.install(forms);
     enrollment.install(forms);
@@ -642,9 +661,14 @@ export function createRemoteAuth({
       const form = consumeLoginForm(req, res);
       if (!form) return;
       if (!withinRate(req, 'login', 15)) return safeError(res, 429, 'Too many sign-in attempts. Please wait.');
-      const { username, password, token } = req.body;
+      const { username, password, token, mode } = req.body;
       if (typeof username !== 'string' || !username.trim() || username.length > 256 || typeof password !== 'string' || !password || password.length > 4096 || (token !== undefined && (typeof token !== 'string' || token.length > 512))) return showLogin(req, res, form.return_to, 'Enter a valid username, password and optional verification code.', 400);
-      if (adConfiguration && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
+      const recovery = !!adConfiguration && adGoogleMigration && mode === 'local-recovery' && username.trim().toLowerCase() === 'imran';
+      if (mode !== undefined && !recovery) {
+        delete req.body.password; delete req.body.token;
+        return showLogin(req,res,form.return_to,'Sign in could not be completed with these account details.',400);
+      }
+      if (adConfiguration && !recovery && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
         delete req.body.password; delete req.body.token;
         return showLogin(req, res, form.return_to, 'Enter your full company account, such as jam.kamran@' + adConfiguration.upnSuffix + ', and its Windows password.', 400);
       }
@@ -654,14 +678,16 @@ export function createRemoteAuth({
         result = await meshLogin({ baseUrl: meshBaseUrl, username: username.trim(), password, ...(token ? { token } : {}), tlsCa });
       } catch (error) {
         const mfa = error?.code === 'MFA_REQUIRED' || error?.code === 'MFA_INVALID';
-        return showLogin(req, res, form.return_to, adConfiguration ? 'Sign in failed. Check your company account and Windows password. After failed retries, wait 15 minutes before trying again, or contact your administrator.' : mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
+        return showLogin(req, res, form.return_to, recovery ? 'Sign in failed. Check the administrator password and current authenticator code.' : adConfiguration ? 'Sign in failed. Check your company account and Windows password. After failed retries, wait 15 minutes before trying again, or contact your administrator.' : mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
       } finally {
         delete req.body.password; delete req.body.token;
       }
       if (!result || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 || typeof result.identity?._id !== 'string' || !result.identity._id.startsWith('user/') || result.identity._id.length > 512) return showLogin(req, res, form.return_to, 'The device service did not confirm a valid account.', 502);
       if (disabledAdIdentity(result.identity._id)) return showLogin(req,res,form.return_to,'The account sign-in provider is unavailable.',401);
-      if (adConfiguration && (!isAdNativeIdentity(result.identity, adConfiguration) ||
+      if (recovery && !isLocalRecovery(result.identity._id)) return showLogin(req,res,form.return_to,'The device service did not confirm the recovery account.',502);
+      if (adConfiguration && !recovery && (!isAdNativeIdentity(result.identity, adConfiguration) ||
           result.identity.email.toLowerCase() !== username.trim().toLowerCase() || result.enrollmentRequired === true)) return showLogin(req,res,form.return_to,'The device service did not confirm your company account.',502);
+      if (recovery) form.return_to = '/console/';
       if (result.enrollmentRequired === true) {
         transaction(() => {
           if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
@@ -678,6 +704,7 @@ export function createRemoteAuth({
     });
     forms.get('/consent', (req, res) => {
       const session = sessionRecord(req);
+      if (isLocalRecovery(session?.user_id)) return safeError(res,403,'Administrator recovery cannot authorize an AI client. Sign in with your company account.');
       const request = typeof req.query.request === 'string' ? req.query.request : '';
       if (!/^[A-Za-z0-9_-]{43}$/.test(request)) return safeError(res, 400, 'Invalid authorization request.');
       if (!session) return res.redirect(303, '/login?returnTo=' + encodeURIComponent('/consent?request=' + request));
@@ -703,6 +730,7 @@ export function createRemoteAuth({
     forms.post('/consent', (req, res) => {
       try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid consent form or origin.'); }
       const session = sessionRecord(req), request = req.body.request;
+      if (isLocalRecovery(session?.user_id)) return safeError(res,403,'Administrator recovery cannot authorize an AI client. Sign in with your company account.');
       if (typeof request !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(request)) return safeError(res, 400, 'Invalid authorization request.');
       const row = db.prepare('SELECT * FROM auth_requests WHERE request_hash=?').get(sha(request));
       if (!row || row.used || row.expires_at <= time() || row.sid !== session.sid) return safeError(res, 403, 'Authorization request is unavailable for this session.');

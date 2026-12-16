@@ -50,6 +50,7 @@ async function fixture(t,overrides={}) {
     f.auth?.close();f.options={...f.options,...options};app=express();
     f.auth=createRemoteAuth(f.options);f.auth.install(app);
     app.get('/session',(req,res)=>{const s=f.auth.authenticateDashboard(req);return s?res.json({userId:s.userId,sessionId:s.sessionId,scope:s.scope,expiresAt:s.expiresAt,csrf:f.auth.dashboardCsrf(req)}):res.sendStatus(401);});
+    app.get('/console/identity',async(req,res)=>{const s=f.auth.authenticateDashboard(req);if(!s)return res.sendStatus(401);await f.auth.requireWorkIdentity(s);return res.json({userId:s.userId,sessionId:s.sessionId,scope:s.scope});});
     app.get('/who',async(req,res)=>{const s=await f.auth.authenticateBearer(req);return s?res.json({userId:s.userId}):res.sendStatus(401);});
     app.use((err,req,res,next)=>res.status(500).send('Safe fixture error'));
   };
@@ -241,4 +242,106 @@ test('Google-only rollback fences preserved AD authority and restores it only wh
   assert.equal((await exchange()).status,200,'provider-disable denial never consumes the preserved code');
   assert.equal((await f.call('/consent',{method:'POST',jar:adJar,form:pendingConsent})).status,303);
   assert.ok(f.statusCalls.length>proofCount,'restored AD mode requires a fresh directory proof');
+});
+
+const RECOVERY_ID='user/console/imran',RECOVERY_TOTP='123456',RECOVERY_SECRET='JBSWY3DPEHPK3PXP';
+async function recoveryFixture(t,{enrolled=false}={}) {
+  const state={enrolled,loginCalls:[],enrollmentCalls:[]};
+  const f=await fixture(t,{
+    googleClientId:GOOGLE,adGoogleMigration:true,
+    loginMesh:async input=>{
+      state.loginCalls.push({username:input.username,token:input.token});
+      if(input.username.toLowerCase()!=='imran'||input.password!==PASSWORD)throw new Error('synthetic incorrect recovery credentials');
+      if(state.enrolled&&input.token!==RECOVERY_TOTP)throw Object.assign(new Error('synthetic MFA challenge'),{code:'MFA_REQUIRED'});
+      return {cookie:'synthetic-private-recovery-cookie',identity:{_id:state.identity||RECOVERY_ID,name:'imran',email:''},enrollmentRequired:!state.enrolled};
+    },
+    enrollmentMesh:async input=>{
+      state.enrollmentCalls.push({operation:input.operation,userId:input.userId});
+      assert.equal(input.userId,RECOVERY_ID);
+      if(input.operation==='begin')return {secret:RECOVERY_SECRET};
+      assert.equal(input.secret,RECOVERY_SECRET);
+      if(input.token!==RECOVERY_TOTP)return {success:false};
+      state.enrolled=true;return {success:true};
+    }
+  });
+  f.recovery=(jar,extra={})=>f.login(jar,'imran',{mode:'local-recovery',...extra});
+  f.state=state;
+  f.rows=()=>{const db=new DatabaseSync(f.options.dbPath,{readOnly:true});try{return {sessions:db.prepare('SELECT user_id FROM auth_sessions').all().map(row=>({...row})),enrollments:db.prepare('SELECT user_id FROM auth_enrollments').all().map(row=>({...row})),grants:db.prepare('SELECT user_id FROM auth_grants').all().map(row=>({...row}))};}finally{db.close();}};
+  return f;
+}
+test('migration recovery accepts only its explicit form and exact verified existing native identity',async t=>{
+  const f=await recoveryFixture(t,{enrolled:true}),jar=new Map();
+  const page=await f.call('/login',{jar});assert.match(page.text,/Administrator recovery/);
+  for(const name of ['imran','another-local','abit-platform-bootstrap','~t:synthetic','jam.kamran@abitcons.com']){
+    const extra=name==='imran'?{}:{mode:'local-recovery'};
+    assert.equal((await f.login(jar,name,extra)).status,400);
+  }
+  assert.equal(f.state.loginCalls.length,0);
+  const form=await f.call('/login',{jar});
+  assert.equal((await f.call('/login',{method:'POST',jar,headers:{Origin:'https://outside.example.invalid'},form:{csrf:hidden(form.text),mode:'local-recovery',username:'imran',password:PASSWORD,token:RECOVERY_TOTP}})).status,403);
+  assert.equal(f.state.loginCalls.length,0);
+  f.state.identity=uid(1001);
+  assert.equal((await f.recovery(jar,{token:RECOVERY_TOTP})).status,502);
+  assert.deepEqual(f.rows(),{sessions:[],enrollments:[],grants:[]});
+  f.restart({ad:configuration,adGoogleMigration:false,googleClientId:undefined});
+  assert.doesNotMatch((await f.call('/login')).text,/Administrator recovery/);
+  assert.equal((await f.recovery(jar,{token:RECOVERY_TOTP})).status,400);
+});
+test('password-verified imran enrollment is isolated and requires a fresh MFA sign-in before console access',async t=>{
+  const f=await recoveryFixture(t),jar=new Map();
+  let r=await f.recovery(jar);assert.equal(r.status,303);assert.equal(r.location,'/mfa/setup');
+  assert.deepEqual(f.rows(),{sessions:[],enrollments:[{user_id:RECOVERY_ID}],grants:[]});
+  assert.equal((await f.call('/console/identity',{jar})).status,401);
+  assert.equal((await f.call('/who',{jar})).status,401);
+  const setup=await f.call('/mfa/setup',{jar});assert.equal(setup.status,200);assert.match(setup.text,/Set up your authenticator/);
+  assert.equal((await f.call('/mfa/setup',{method:'POST',jar,headers:{Origin:'https://outside.example.invalid'},form:{csrf:hidden(setup.text),token:RECOVERY_TOTP}})).status,403);
+  assert.equal(f.state.enrollmentCalls.length,1);
+  r=await f.call('/mfa/setup',{method:'POST',jar,form:{csrf:hidden(setup.text),token:RECOVERY_TOTP}});
+  assert.equal(r.status,303);assert.match(r.location,/setup=complete/);
+  assert.deepEqual(f.rows(),{sessions:[],enrollments:[],grants:[]});
+  assert.equal((await f.call('/console/identity',{jar})).status,401);
+  assert.equal((await f.recovery(jar)).status,401);
+  assert.equal((await f.recovery(jar,{token:'000000'})).status,401);
+  r=await f.recovery(jar,{token:RECOVERY_TOTP});assert.equal(r.status,303);assert.equal(r.location,'/console/');
+  const identity=await f.call('/console/identity',{jar});assert.equal(identity.status,200);assert.equal(identity.data.userId,RECOVERY_ID);
+  assert.equal((await f.call('/',{jar})).location,'/console/');
+  for(const route of ['/connect','/pair/approve','/api/devices','/api/setup/approve','/consent?request='+opaque()]){
+    assert.equal((await f.call(route,{jar})).status,403,route);
+  }
+  const request=opaque();
+  assert.equal((await f.call('/consent',{method:'POST',jar,form:{request,csrf:'synthetic',decision:'allow'}})).status,403);
+  await assert.rejects(f.auth.requireWorkIdentity({userId:RECOVERY_ID,sessionId:identity.data.sessionId,scope:'mcp:tools'}));
+  assert.equal(f.rows().grants.length,0);assert.equal(f.statusCalls.length,0);
+  assert.equal((await f.call('/mfa/setup',{jar})).status,404);
+});
+test('recovery setup GET POST and cancel never accept an AD or different local enrollment owner',async t=>{
+  const f=await recoveryFixture(t),jar=new Map();await f.recovery(jar);
+  for(const wrong of [uid(1001),'user/console/another-local']){
+    const db=new DatabaseSync(f.options.dbPath);try{db.prepare('UPDATE auth_enrollments SET user_id=?').run(wrong);}finally{db.close();}
+    for(const [route,method] of [['/mfa/setup','GET'],['/mfa/setup','POST'],['/mfa/cancel','POST']]){
+      assert.equal((await f.call(route,{method,jar,form:method==='POST'?{csrf:'synthetic',token:RECOVERY_TOTP}:undefined})).status,404);
+    }
+  }
+  assert.equal(f.state.enrollmentCalls.length,0);assert.equal(f.rows().sessions.length,0);
+  const db=new DatabaseSync(f.options.dbPath);try{db.prepare('UPDATE auth_enrollments SET user_id=?').run(RECOVERY_ID);}finally{db.close();}
+  const setup=await f.call('/mfa/setup',{jar});assert.equal(setup.status,200);
+  assert.equal((await f.call('/mfa/cancel',{method:'POST',jar,form:{csrf:hidden(setup.text)}})).status,303);
+  assert.deepEqual(f.rows(),{sessions:[],enrollments:[],grants:[]});
+});
+test('AD migration retains old local records but denies their OAuth code bearer and refresh authority',async t=>{
+  const f=await fixture(t,{ad:undefined,googleClientId:GOOGLE}),jar=new Map();
+  f.resultOverride={cookie:'synthetic-local-pre-migration-cookie',identity:{_id:RECOVERY_ID,name:'imran',email:''}};
+  assert.equal((await f.login(jar,'imran')).status,303);
+  const issued=await issue(f,jar),pending=await issue(f,jar,issued.client,{exchange:false});
+  const snapshot=()=>{const db=new DatabaseSync(f.options.dbPath,{readOnly:true});try{return {grants:db.prepare('SELECT gid,user_id,expires_at,revoked FROM auth_grants ORDER BY gid').all(),codes:db.prepare('SELECT code_hash,used FROM auth_codes ORDER BY code_hash').all(),tokens:db.prepare('SELECT token_hash,consumed,expires_at FROM auth_tokens ORDER BY token_hash').all()};}finally{db.close();}};
+  const before=snapshot();
+  f.restart({ad:configuration,googleClientId:GOOGLE,adGoogleMigration:true});
+  assert.equal((await f.call('/console/identity',{jar})).status,200);
+  assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+issued.tokens.access_token}})).status,401);
+  assert.equal((await f.call('/token',{method:'POST',form:{grant_type:'refresh_token',client_id:issued.client.client_id,refresh_token:issued.tokens.refresh_token,resource:f.base+'/mcp'}})).status,400);
+  assert.equal((await f.call('/token',{method:'POST',form:{grant_type:'authorization_code',client_id:issued.client.client_id,code:pending.code,code_verifier:pending.verifier,redirect_uri:issued.client.redirect_uris[0],resource:f.base+'/mcp'}})).status,400);
+  assert.equal((await f.call('/authorize?'+new URLSearchParams({client_id:issued.client.client_id,redirect_uri:issued.client.redirect_uris[0],response_type:'code',code_challenge:digest(opaque()),code_challenge_method:'S256',scope:'mcp:tools',resource:f.base+'/mcp'}),{jar})).status,403);
+  assert.deepEqual(snapshot(),before);
+  f.restart({ad:undefined,adGoogleMigration:false});
+  assert.equal((await f.call('/who',{headers:{Authorization:'Bearer '+issued.tokens.access_token}})).status,200);
 });

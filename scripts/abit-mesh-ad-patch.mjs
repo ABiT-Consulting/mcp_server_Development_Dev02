@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 export const MESH_AD_PATCH = Object.freeze({
   patchId:'abit-meshcentral-1.3.2-direct-ad-1', meshVersion:'1.3.2',
   baseSha256:MESH_OIDC_PATCH.patchedSha256,
-  patchedSha256:'8ccae69bc9f3fc59d76a40c649d9d03e124b8f8a66eb279a5147165f745cda72',
+  patchedSha256:'ecbc07457f74820d39e12b32e003ae47de81b3635c9c8523be9de04220a7d476',
   userOriginalSha256:'a11b1ec5ffa5253767e6a143ae9068cb8e29ba27d574d57c7e7444f3abc58d21',
   userPatchedSha256:'ea104ccb3caa1333f40de40974ff2c75d91da80eeca004c7795cee7f54ab906a'
 });
@@ -25,7 +25,18 @@ export class MeshAdPatchError extends Error {
 const fail=(code,message,actual)=>{throw new MeshAdPatchError(code,message,actual);};
 const sha256=value=>createHash('sha256').update(value).digest('hex');
 const lines=value=>value.replace(/\r?\n/g,'\r\n');
-export const AD_IDENTITY_SOURCE='\n'+adUserFromResult.toString()+'\n';
+export function isAbitAdLocalRecoveryIdentity(domain, user) {
+  return domain?.id === 'console' && domain.auth === 'abit-ad' && domain.abitad_google_migration === true &&
+    user?._id === 'user/console/imran' && user.domain === 'console';
+}
+export function canAbitAdLocalRecoveryLogin(name, domain, user, settings, args, commonName) {
+  return typeof name === 'string' && name.toLowerCase() === 'imran' && isAbitAdLocalRecoveryIdentity(domain, user) &&
+    typeof user.hash === 'string' && user.hash.length > 0 && typeof user.salt === 'string' && user.salt.length > 0 &&
+    !(user.siteadmin !== 0xFFFFFFFF && (user.siteadmin & 32) !== 0) &&
+    settings?.no2factorauth !== true && args?.nousers !== true && typeof commonName === 'string' && commonName.includes('.') &&
+    domain.passwordrequirements?.force2factor === true && domain.passwordrequirements.skip2factor === undefined;
+}
+export const AD_IDENTITY_SOURCE='\n'+adUserFromResult.toString()+'\n'+isAbitAdLocalRecoveryIdentity.toString()+'\n'+canAbitAdLocalRecoveryLogin.toString()+'\n';
 export const AD_LDAP_MARKER="            if (domain.ldapoptions.url == 'test') {";
 export const AD_LDAP_SOURCE=[
   "            // ABiT AD: fresh Kerberos credentials and sealed LDAP; no local-password fallback.",
@@ -66,7 +77,13 @@ const EDITS=[
   ["if (email) { user['email'] = email; user['emailVerified'] = true; }", "if (email) { user['email'] = email; user['emailVerified'] = (domain.auth !== 'abit-ad'); }",1],
   ["user['emailVerified'] = true;\r\n                        userChanged = true;", "user['emailVerified'] = (domain.auth !== 'abit-ad');\r\n                        userChanged = true;",1],
   [AD_LDAP_MARKER,lines(AD_LDAP_SOURCE),1],
-  [AD_MIGRATION_MARKER,lines(AD_MIGRATION_SOURCE),1]
+  [AD_MIGRATION_MARKER,lines(AD_MIGRATION_SOURCE),1],
+  ["} else if ((domain.auth == 'ldap' || domain.auth == 'abit-ad')) {",
+    "} else if ((domain.auth == 'ldap' || domain.auth == 'abit-ad') && !canAbitAdLocalRecoveryLogin(name, domain, obj.users['user/console/imran'], parent.config.settings, obj.args, obj.parent.certificates?.CommonName)) {",1],
+  ["function checkUserOneTimePasswordSkip(domain, user, req, loginOptions) {",
+    "function checkUserOneTimePasswordSkip(domain, user, req, loginOptions) {\r\n        if (isAbitAdLocalRecoveryIdentity(domain, user) && !(loginOptions && typeof loginOptions.tokenName === 'string')) return null;",1],
+  ["function checkUserOneTimePasswordRequired(domain, user, req, loginOptions) {",
+    "function checkUserOneTimePasswordRequired(domain, user, req, loginOptions) {\r\n        if (isAbitAdLocalRecoveryIdentity(domain, user) && !(loginOptions && typeof loginOptions.tokenName === 'string')) return userHasSecondFactor(domain, user);",1]
 ];
 function replaceExact(source,before,after,count) {
   if (source.split(before).length-1 !== count) fail('MESH_AD_PATCH_SOURCE','The reviewed AD patch boundary differs from the pinned source.');

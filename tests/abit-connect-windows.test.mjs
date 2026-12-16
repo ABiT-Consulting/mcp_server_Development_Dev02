@@ -576,3 +576,50 @@ Assert-BootstrapFailure 'does not match the verified target' {Protect-MeshServic
 Assert-True ((Get-Acl -LiteralPath $binary).Sddl -ceq $before) 'Unexpected native target ACL was changed'
 Assert-True (@(Get-ChildItem -LiteralPath $Fixture -Filter 'agent-acl-before-*.json').Count -eq 0) 'Unexpected target crossed the ACL mutation boundary'
 `));
+
+
+test('Windows service path permits only canonical native installer SID metadata and preserves binary gates',windows,t=>run(t,String.raw`
+$programFiles=Join-Path $Fixture 'Program Files'
+$serviceDirectory=Join-Path $programFiles 'Mesh Agent'
+New-AbitPrivateDirectory $programFiles
+New-AbitPrivateDirectory $serviceDirectory
+$binary=Join-Path $serviceDirectory 'MeshAgent.exe'
+Write-AbitPrivateBytes $binary ([Text.Encoding]::UTF8.GetBytes('synthetic-pinned-native'))
+$script:AbitAgentSHA384=(Get-FileHash -LiteralPath $binary -Algorithm SHA384).Hash.ToLowerInvariant()
+function Get-AbitNativeProgramFiles {return $programFiles}
+$quotedBinary='"'+$binary+'"'
+$sid='S-1-5-21-4200515006-2568163261-4255833101-1001'
+$flag=' --installedByUser="'+$sid+'"'
+$differentSid=if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq 'S-1-5-21-1-2-3-1001') {'S-1-5-21-1-2-3-1002'} else {'S-1-5-21-1-2-3-1001'}
+foreach($command in @($binary,$quotedBinary,($quotedBinary+$flag),($quotedBinary+' --installedByUser="'+$differentSid+'"'),($quotedBinary+' --installedByUser="S-1-5-18"'))){
+  $actual=Get-AbitServiceExecutable ([pscustomobject]@{PathName=$command})
+  Assert-True ($actual -ceq $binary) 'Valid native service ImagePath was rejected or altered'
+}
+foreach($command in @(
+  ($quotedBinary+' --installedByUser=S-1-5-18'),
+  ($quotedBinary+' --installedByUser="not-a-sid"'),
+  ($quotedBinary+' --installedByUser="S-1-05-18"'),
+  ($quotedBinary+' --installedByUser="S-1-5-4294967296"'),
+  ($quotedBinary+' --installedByUser="S-1-5-21-1-2-3-1001"junk'),
+  ($quotedBinary+$flag+$flag),
+  ($quotedBinary+$flag+' --run'),
+  ($quotedBinary+' --unknown="S-1-5-18"'),
+  ($quotedBinary+' --installedbyuser="S-1-5-18"'),
+  ($quotedBinary+'  --installedByUser="S-1-5-18"'),
+  ($quotedBinary+[char]9+'--installedByUser="S-1-5-18"'),
+  ($quotedBinary+$flag+[char]10),
+  ($quotedBinary+' --installedByUser="S-1-5-'+[char]0+'18"'),
+  ($binary+$flag)
+)){
+  Assert-Code 'SERVICE_ARGUMENTS_DENIED' {Get-AbitServiceExecutable ([pscustomobject]@{PathName=$command})}
+}
+$trustedHash=$script:AbitAgentSHA384
+$script:AbitAgentSHA384='0'*96
+Assert-Code 'PACKAGE_HASH_MISMATCH' {Get-AbitServiceExecutable ([pscustomobject]@{PathName=($quotedBinary+$flag)})}
+$script:AbitAgentSHA384=$trustedHash
+$other=Join-Path $Fixture 'Other Agent'
+New-AbitPrivateDirectory $other
+$otherBinary=Join-Path $other 'MeshAgent.exe'
+Write-AbitPrivateBytes $otherBinary ([Text.Encoding]::UTF8.GetBytes('synthetic-pinned-native'))
+Assert-Code 'SERVICE_DIRECTORY_INVALID' {Get-AbitServiceExecutable ([pscustomobject]@{PathName=('"'+$otherBinary+'"'+$flag)})}
+`));

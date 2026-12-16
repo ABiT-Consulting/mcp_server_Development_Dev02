@@ -398,11 +398,22 @@ function Get-AbitMeshServices {
   return @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match '^(?i:mesh ?agent)$' -or $_.PathName -match '(?i)(meshagent|meshservice)[^\\]*\.exe' })
 }
 function Get-AbitServiceExecutable($Service) {
+  if ($Service.PathName -match '[\x00-\x1f\x7f]') { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
   $command=$Service.PathName.Trim()
   if ($command -match '^"([^"\r\n]+\.exe)"(?:\s.*)?$') { $binary=$matches[1] }
   elseif ($command -match '^([^"\r\n]+?\.exe)(?:\s.*)?$') { $binary=$matches[1] }
   else { Stop-AbitInstall 'SERVICE_PATH_INVALID' }
-  if ($command -cne ('"'+$binary+'"') -and $command -cne $binary) { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
+  if ($command -cne ('"'+$binary+'"') -and $command -cne $binary) {
+    # The pinned native installer records the installer account as one metadata flag.
+    $prefix='"'+$binary+'"'
+    if (-not $command.StartsWith($prefix,[StringComparison]::Ordinal)) { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
+    $suffix=$command.Substring($prefix.Length)
+    if ($suffix -cnotmatch '^ --installedByUser="(S-1-[0-9]+(?:-[0-9]+){1,15})"$') { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
+    $sidText=$matches[1]
+    try { $installerSid=New-Object Security.Principal.SecurityIdentifier($sidText) }
+    catch { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
+    if ($installerSid.Value -cne $sidText) { Stop-AbitInstall 'SERVICE_ARGUMENTS_DENIED' }
+  }
   Assert-AbitLocalPath $binary
   Assert-AbitHash $binary $script:AbitAgentSHA384 SHA384
   $directory=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($binary)) -Force

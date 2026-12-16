@@ -1,6 +1,6 @@
 # ABiT Remote Platform - Product, Release and Acceptance Specification
 
-Status: approved live pilot updated and verified on 2026-12-16. Real Google sign-in and an actual ChatGPT connection completed a read-only DEV-02 command. The existing DEV-02 agent was adopted for the Google account; a fresh one-command agent installation and host reboot remain unverified. Persistent connector authorization is a separate source change awaiting recorded activation.
+Status: approved live pilot updated and verified on 2026-12-16. Real Google sign-in and an actual ChatGPT connection completed a read-only DEV-02 command. The existing DEV-02 agent was adopted for the Google account; a fresh one-command agent installation and host reboot remain unverified. Persistent connector authorization is active at code 4de62a7; the existing ChatGPT connection automatically refreshed and executed a DEV-02 command without a new login.
 Target: ABiT-owned https://mcp.abit.ai; dashboard /, remote MCP /mcp, Mesh console /console/.
 Branch: feature/abit-remote-platform in the existing canonical checkout.
 This document records implementation and release gates; it does not authorize production release or SAP posting.
@@ -40,7 +40,7 @@ Current checkpoint: approved live pilot on 2026-12-16. The actual owner ChatGPT 
 | Managed browser | Public MCP prepared pinned Chromium on DEV-02; observed-reference fill/click/wait/snapshot verified fixture text and returned a valid JPEG; browser session closed | Application-specific QA login and client regression/UAT suites. |
 | Native desktop prototype | Linux production driver verified exact session 1 capture, typing/save with independent 63-byte file proof, and one mouse click with independent caret response. Public MCP view-only open/snapshot/close returned 1920 x 1080; feature enabled | Locked/UAC/multiuser edge cases, Linux desktop support and application UAT. |
 | Windows bootstrap privacy | Official package and settings hashes checked; real installation and post-install ACL hardening passed; executable access preserved; future private child inheritance verified | Upgrade/rollback and reboot verification. |
-| ChatGPT connection | Actual ABiT Remote connection as jmkamran3@gmail.com selected DEV-02 and ran PowerShell hostname; durable job 55165575-f326-48db-abd0-e192ff30ab0a completed with exitCode 0 and output DEV-02 | A second device and additional connected-account journeys; persistent authorization activation/long-idle regression evidence. |
+| ChatGPT connection | After persistent authorization activation, the existing jmkamran3@gmail.com connection automatically refreshed and ran DEV-02 PowerShell hostname without a new login; job 1f42387c-205d-4bcc-9212-4e90cde49d50 completed with exitCode 0 and output DEV-02 | A second device and additional connected-account journeys; remaining operational gates in section 11. |
 
 Historical foreground-agent pilots in section 15 installed no persistent service and are not the current deployment.
 The approved live pilot, its permanent agents and remaining gates are recorded in section 16.
@@ -236,7 +236,11 @@ The Windows/RDP username and ChatGPT's own sign-in email do not have to match th
 
 ### Persistent connector authorization
 
-Release status: this policy is a source change in review; its activation and verification must be recorded separately. The following describes the intended behavior after that activation.
+Release status: activated on 2026-12-16 at code 4de62a735cd227248dd92a693c04dcf75612f0d8. Focused validation passed 119/119 on Linux; Windows passed 116 with zero failures and three POSIX-only skips. Clock-advance/restart regressions cover persistent authorization beyond the former deadline.
+
+A consistent private SQLite backup preceded startup, which migrated exactly one eligible grant and one current refresh token while preserving other grants, identities, encrypted credentials, token hashes, historical records and clients. Only the gateway restarted; Mesh, tunnel and Linux-agent processes stayed unchanged, all four services remained active and public health passed. The existing ChatGPT connection returned jmkamran3@gmail.com and DEV-02 online without a new login. Actual automatic refresh was independently confirmed by consumption of the migrated refresh token and issuance of its persistent replacement, with authorization-code and client counts unchanged.
+
+Post-activation ChatGPT job 1f42387c-205d-4bcc-9212-4e90cde49d50 ran PowerShell hostname on DEV-02 and completed at 08:03:14 UAE with exitCode 0 and output DEV-02. No nonterminal jobs remained at final verification. Private operational evidence: .runtime/abit-remote-release/oauth-persistent-activation-4de62a7.json.
 
 The platform opts into persistentAuthorization=true; the lower-level createRemoteAuth default remains bounded unless explicitly enabled. Persistent grants and rotating refresh tokens use expires_at=0 as an explicit no-time-expiry value accepted only in persistent mode. There is no recurring seven-day approval or inactivity deadline for that connector authorization. Access tokens still expire after 10 minutes, and ChatGPT obtains replacements through the refresh flow. Dashboard sessions remain limited to eight hours, so the website may ask for Google sign-in again without disconnecting the installed agent or the separate ChatGPT authorization.
 

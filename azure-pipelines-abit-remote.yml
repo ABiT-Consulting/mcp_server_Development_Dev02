@@ -1,0 +1,205 @@
+# Dedicated ABiT Remote pipeline. No checkout, clone, package installation or hosted agent.
+# Source is promoted only to the exact requested remote commit in the existing checkout.
+trigger: none
+pr: none
+
+parameters:
+- name: expectedCommit
+  displayName: Exact reviewed Git commit (40 lowercase hex characters)
+  type: string
+  default: ''
+- name: deployBranding
+  displayName: Activate reviewed AR branding while retaining current Google sign-in
+  type: boolean
+  default: false
+
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+
+jobs:
+- job: VerifyABiTRemote
+  displayName: Verify exact source and optionally publish AR branding
+  timeoutInMinutes: 20
+  cancelTimeoutInMinutes: 2
+  steps:
+  - checkout: none
+  - bash: |
+      set -euo pipefail
+      python3 - <<'PY'
+      import fcntl, hashlib, json, os, re, stat, subprocess, sys
+      from datetime import datetime, timezone
+      from pathlib import Path
+
+      repo = Path('/srv/abit-dev-linux/mcp_server_Development_Dev02')
+      runtime = repo / '.runtime/abit-remote-release'
+      branch = 'feature/abit-remote-platform'
+      expected = os.environ.get('EXPECTED_COMMIT', '')
+      run_id = os.environ.get('CI_RUN_ID', '')
+      deploy = os.environ.get('DEPLOY_BRANDING', '').lower()
+      node = '/usr/local/bin/node'
+      origin = 'https://github.com/ABiT-Consulting/mcp_server_Development_Dev02.git'
+      record = None
+      record_path = None
+      activated = False
+
+      class GateError(Exception):
+          pass
+
+      def require(ok, code):
+          if not ok:
+              raise GateError(code)
+
+      def run(args, *, check=True, timeout=30, env=None):
+          result = subprocess.run(args, cwd=repo, env=env, capture_output=True, text=True, timeout=timeout)
+          if check:
+              require(result.returncode == 0, 'COMMAND_FAILED_' + args[0].split('/')[-1])
+          return result
+
+      def git(*args, check=True):
+          return run(['git', *args], check=check).stdout.strip()
+
+      def digest(data):
+          return hashlib.sha256(data).hexdigest()
+
+      def file_hash(filename):
+          info = filename.lstat()
+          require(stat.S_ISREG(info.st_mode) and not filename.is_symlink(), 'REGULAR_FILE_REQUIRED')
+          return digest(filename.read_bytes())
+
+      def atomic_record():
+          temporary = Path(str(record_path) + '.' + str(os.getpid()) + '.tmp')
+          descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'w') as stream:
+              json.dump(record, stream, indent=2)
+              stream.write('\n')
+              stream.flush()
+              os.fsync(stream.fileno())
+          os.replace(temporary, record_path)
+
+      def untracked_fingerprints():
+          names = run(['git', 'ls-files', '--others', '--exclude-standard', '-z']).stdout.split('\0')
+          result = {}
+          for name in filter(None, names):
+              target = repo / name
+              if target.is_symlink():
+                  result[name] = {'symlink': digest(os.readlink(target).encode())}
+              else:
+                  result[name] = {'sha256': file_hash(target)}
+          return result
+
+      os.umask(0o077)
+      try:
+          require(re.fullmatch('[a-f0-9]{40}', expected) is not None, 'EXACT_REVIEWED_COMMIT_REQUIRED')
+          require(re.fullmatch('[0-9]{1,16}', run_id) is not None, 'BUILD_ID_REQUIRED')
+          require(deploy in ('true', 'false'), 'DEPLOY_PARAMETER_INVALID')
+          require(run(['id', '-un']).stdout.strip() == 'jimran@abitcons.com', 'EXECUTION_IDENTITY_MISMATCH')
+          require(repo.resolve() == repo and runtime.resolve() == runtime, 'CANONICAL_PATH_REQUIRED')
+          info = runtime.lstat()
+          require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0, 'PRIVATE_RUNTIME_REQUIRED')
+
+          lock_fd = os.open(runtime / 'ar-ci.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+          lock_info = os.fstat(lock_fd)
+          require(stat.S_ISREG(lock_info.st_mode) and lock_info.st_uid == os.getuid() and stat.S_IMODE(lock_info.st_mode) & 0o077 == 0, 'CI_LOCK_INVALID')
+          fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+          require(git('rev-parse', '--show-toplevel') == str(repo), 'REPOSITORY_ROOT_MISMATCH')
+          require(git('remote', 'get-url', 'origin') == origin, 'REMOTE_MISMATCH')
+          require(git('branch', '--show-current') == branch, 'BRANCH_MISMATCH')
+          require(git('status', '--porcelain', '--untracked-files=no') == '', 'TRACKED_SOURCE_DIRTY')
+          source_before = git('rev-parse', 'HEAD')
+          lock_hash = file_hash(repo / 'package-lock.json')
+          unrelated_before = untracked_fingerprints()
+          require(git('ls-files', '--', '.runtime', 'node_modules') == '', 'RUNTIME_OR_DEPENDENCIES_TRACKED')
+
+          # Fetch only this repository/branch. No reset, clean, checkout or package installation.
+          git('fetch', '--no-tags', 'origin', 'refs/heads/' + branch + ':refs/remotes/origin/' + branch)
+          remote_head = git('rev-parse', 'refs/remotes/origin/' + branch)
+          require(remote_head == expected, 'REQUESTED_COMMIT_IS_NOT_REMOTE_HEAD')
+          require(run(['git', 'merge-base', '--is-ancestor', source_before, expected], check=False).returncode == 0, 'NON_FAST_FORWARD_SOURCE')
+          require(git('ls-tree', '-r', '--name-only', expected, '--', '.runtime', 'node_modules') == '', 'TARGET_TRACKS_PRIVATE_RUNTIME')
+          require(run(['git', 'diff', '--quiet', source_before, expected, '--', 'package-lock.json'], check=False).returncode == 0, 'DEPENDENCY_REINSTALL_NOT_AUTHORIZED')
+          current_package = json.loads((repo / 'package.json').read_text())
+          next_package = json.loads(git('show', expected + ':package.json'))
+          for field in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'engines'):
+              require(current_package.get(field) == next_package.get(field), 'DEPENDENCY_MANIFEST_CHANGED')
+          git('merge', '--ff-only', '--no-edit', expected)
+          require(git('rev-parse', 'HEAD') == expected and git('status', '--porcelain', '--untracked-files=no') == '', 'EXACT_CLEAN_HEAD_REQUIRED')
+          require(file_hash(repo / 'package-lock.json') == lock_hash, 'PACKAGE_LOCK_CHANGED')
+          require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+
+          capture = "import {captureCIBaseline} from './scripts/abit-remote-activate.mjs';process.stdout.write(JSON.stringify(captureCIBaseline(process.env.EXPECTED_COMMIT)));"
+          baseline = json.loads(run([node, '--input-type=module', '-e', capture]).stdout)
+          tests = baseline['testFiles']
+          stem = run_id + '-' + expected[:12]
+          record_path = runtime / ('ar-ci-' + stem + '.json')
+          tap_path = runtime / ('ar-ci-' + stem + '.tap')
+          require(not record_path.exists() and not tap_path.exists(), 'CI_EVIDENCE_ALREADY_EXISTS')
+          record = {
+              'schema': 1, 'phase': 'testing', 'runId': run_id, 'commit': expected,
+              'sourceBefore': source_before, 'remoteHeadVerified': remote_head,
+              'rollbackCommitRetainedInRemoteHistory': True,
+              'startedAt': datetime.now(timezone.utc).isoformat(),
+              'testFiles': tests, 'baseline': baseline, 'deployBrandingRequested': deploy == 'true',
+              'unrelatedUntrackedFilesPreserved': True
+          }
+          descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          os.close(descriptor)
+          atomic_record()
+
+          allowed = {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ', 'PLAYWRIGHT_BROWSERS_PATH'}
+          test_environment = {k: v for k, v in os.environ.items() if k in allowed or k.startswith('LC_')}
+          test_environment['ABIT_RUN_NATIVE_INTEGRATION'] = '0'
+          test_environment['NODE_ENV'] = 'test'
+          descriptor = os.open(tap_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'wb') as output:
+              result = subprocess.run([node, '--test', '--test-concurrency=1', '--test-reporter=tap', *tests],
+                                      cwd=repo, env=test_environment, stdout=output, stderr=subprocess.STDOUT, timeout=900)
+              output.flush()
+              os.fsync(output.fileno())
+          record['testExitCode'] = result.returncode
+          record['tapSHA256'] = file_hash(tap_path)
+          text = tap_path.read_text(errors='replace')
+          summary = {name: int(re.findall(r'^# ' + name + r' ([0-9]+)$', text, re.M)[-1])
+                     for name in ('tests', 'pass', 'fail', 'skipped')
+                     if re.findall(r'^# ' + name + r' ([0-9]+)$', text, re.M)}
+          record['testSummary'] = summary
+          record['phase'] = 'tests_finished'
+          atomic_record()
+          require(result.returncode == 0 and summary.get('tests', 0) > 0 and summary.get('pass', 0) > 0 and summary.get('fail') == 0, 'FOCUSED_TESTS_FAILED')
+          require(json.loads(run([node, '--input-type=module', '-e', capture]).stdout) == baseline, 'PROTECTED_STATE_CHANGED_BY_TESTS')
+          require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+          record['phase'] = 'verified'
+          record['verifiedAt'] = datetime.now(timezone.utc).isoformat()
+          atomic_record()
+          print(json.dumps({'stage': 'verified', 'commit': expected, 'summary': summary, 'privateEvidence': str(record_path)}), flush=True)
+
+          if deploy == 'true':
+              # The helper has its own one-attempt activation receipt and never retries a restart.
+              result = run([node, 'scripts/abit-remote-activate.mjs', '--expected-commit', expected, '--run-id', run_id], check=False, timeout=180)
+              if result.stdout.strip():
+                  print(result.stdout.strip(), flush=True)
+              require(result.returncode == 0, 'ACTIVATION_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
+              activated = True
+          print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated, 'googleProviderRetained': True}), flush=True)
+      except Exception as error:
+          code = str(error) if isinstance(error, GateError) else type(error).__name__
+          if record is not None:
+              record['pipelineFailureCode'] = code
+              record['pipelineFailureAt'] = datetime.now(timezone.utc).isoformat()
+              if record.get('phase') != 'verified':
+                  record['phase'] = 'failed'
+              try:
+                  atomic_record()
+              except Exception:
+                  pass
+          print(json.dumps({'status': 'not_verified', 'code': code, 'note': 'Inspect private CI/activation evidence. No source reset, authentication change or automatic activation retry was performed.'}), file=sys.stderr)
+          sys.exit(1)
+      PY
+    env:
+      EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+      DEPLOY_BRANDING: ${{ parameters.deployBranding }}
+      CI_RUN_ID: $(Build.BuildId)
+      GIT_TERMINAL_PROMPT: '0'
+    displayName: Verify and optionally activate the reviewed commit

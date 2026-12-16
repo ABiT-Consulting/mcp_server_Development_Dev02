@@ -163,11 +163,16 @@ function assertActive(states) {
   for (const name of SERVICES) requireCondition(states[name].ActiveState === 'active' && states[name].SubState === 'running' && Number(states[name].MainPID) > 0, 'SERVICE_NOT_HEALTHY');
 }
 function serviceDefinition() {
-  const output = systemctl(['show', GATEWAY, '--property=ExecStart,WorkingDirectory,Environment,EnvironmentFiles,FragmentPath,DropInPaths']).stdout;
-  requireCondition(output.includes('WorkingDirectory=' + REPOSITORY + '\n'), 'GATEWAY_WORKING_DIRECTORY_MISMATCH');
-  requireCondition(output.includes('abit-remote-platform.mjs') && output.includes('gateway.env'), 'GATEWAY_COMMAND_MISMATCH');
-  requireCondition(!/ABIT_(?:ENTRA|AD)_[A-Z_]*=/.test(output), 'ENTRA_ACTIVATION_NOT_AUTHORIZED');
-  return sha256(output);
+  // ExecStart's structured runtime state contains PID and start/stop timestamps.
+  // Fingerprint static unit text and static effective properties instead.
+  const unit = systemctl(['cat', GATEWAY]).stdout;
+  const effective = systemctl(['show', GATEWAY, '--property=WorkingDirectory,Environment,EnvironmentFiles,FragmentPath,DropInPaths,Type,User,Group,NeedDaemonReload']).stdout;
+  const execution = systemctl(['show', GATEWAY, '--property=ExecStart']).stdout;
+  requireCondition(effective.includes('WorkingDirectory=' + REPOSITORY + '\n'), 'GATEWAY_WORKING_DIRECTORY_MISMATCH');
+  requireCondition(effective.includes('NeedDaemonReload=no\n'), 'GATEWAY_UNIT_RELOAD_PENDING');
+  requireCondition(execution.includes('abit-remote-platform.mjs') && execution.includes('gateway.env'), 'GATEWAY_COMMAND_MISMATCH');
+  requireCondition(!/ABIT_(?:ENTRA|AD)_[A-Z_]*=/.test(unit + effective), 'ENTRA_ACTIVATION_NOT_AUTHORIZED');
+  return sha256(JSON.stringify({ unit, effective }));
 }
 function managerProviderHash() {
   // Inspect configured startup inheritance through the authorized user bus.

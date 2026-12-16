@@ -161,3 +161,99 @@ test('server setup stays unavailable until a verified pairing release is enabled
     assert.doesNotMatch(signed,/private-alice-cookie/);
   }finally{await f.close();}
 });
+
+
+test('real platform defaults to persistent OAuth authorization and supports explicit bounded policy', async t => {
+  const { createHash, randomBytes } = await import('node:crypto');
+  const { DatabaseSync } = await import('node:sqlite');
+  for (const [label, policy, persistent] of [
+    ['persistent default', undefined, true], ['explicit bounded policy', false, false]
+  ]) await t.test(label, async () => {
+    const port = await reservePort(), publicUrl = 'http://127.0.0.1:' + port;
+    const runtime = mkdtempSync(path.join(os.tmpdir(), 'abit-platform-auth-'));
+    const settings = {
+      publicUrl, runtimeDirectory: runtime, persistentAuthorization: policy,
+      loginMesh: async ({ username, password }) => {
+        assert.equal(username, 'alice');
+        assert.equal(password, 'synthetic-platform-password');
+        return { cookie: 'synthetic-platform-cookie', identity: { _id: 'user//alice', name: 'Alice', email: 'alice@example.invalid' } };
+      }
+    };
+    let platform;
+    try {
+      platform = createRemotePlatform(settings);
+      await new Promise(resolve => platform.server.listen(port, '127.0.0.1', resolve));
+      const jar = new Map(), resource = publicUrl + '/mcp';
+      const field = (text, name) => {
+        const match = text.match(new RegExp('name="' + name + '" value="([^"]+)"'));
+        assert.ok(match, 'Expected form field ' + name);
+        return match[1];
+      };
+      const call = async (target, { form, json } = {}) => {
+        const headers = {};
+        if (jar.size) headers.Cookie = [...jar].map(([key, value]) => key + '=' + value).join('; ');
+        if (form || json) headers.Origin = publicUrl;
+        if (form) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        if (json) headers['Content-Type'] = 'application/json';
+        const response = await fetch(publicUrl + target, {
+          method: form || json ? 'POST' : 'GET', headers, redirect: 'manual',
+          body: form ? new URLSearchParams(form) : json ? JSON.stringify(json) : undefined
+        });
+        for (const header of response.headers.getSetCookie()) {
+          const first = header.split(';')[0], split = first.indexOf('=');
+          jar.set(first.slice(0, split), first.slice(split + 1));
+        }
+        const text = await response.text();
+        return { status: response.status, location: response.headers.get('location'), text,
+          data: response.headers.get('content-type')?.includes('application/json') ? JSON.parse(text) : undefined };
+      };
+      const registered = await call('/register', { json: {
+        client_name: 'Platform auth test', redirect_uris: ['http://127.0.0.1:48999/callback'],
+        token_endpoint_auth_method: 'none'
+      } });
+      assert.equal(registered.status, 201, registered.text);
+      const client = registered.data, login = await call('/login');
+      const signedIn = await call('/login', { form: {
+        csrf: field(login.text, 'csrf'), username: 'alice', password: 'synthetic-platform-password'
+      } });
+      assert.equal(signedIn.status, 303, signedIn.text);
+      const verifier = randomBytes(32).toString('base64url');
+      const authorized = await call('/authorize?' + new URLSearchParams({
+        client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code',
+        code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+        scope: 'mcp:tools', resource
+      }));
+      assert.equal(authorized.status, 303, authorized.text);
+      const consent = await call(authorized.location);
+      assert.equal(consent.status, 200, consent.text);
+      assert.equal(consent.text.includes('renews automatically until its access is revoked'), persistent);
+      const allowed = await call('/consent', { form: {
+        request: field(consent.text, 'request'), csrf: field(consent.text, 'csrf'), decision: 'allow'
+      } });
+      assert.equal(allowed.status, 303, allowed.text);
+      const tokens = await call('/token', { form: {
+        grant_type: 'authorization_code', client_id: client.client_id, code: new URL(allowed.location).searchParams.get('code'),
+        redirect_uri: client.redirect_uris[0], code_verifier: verifier, resource
+      } });
+      assert.equal(tokens.status, 200, tokens.text);
+      assert.equal(tokens.data.expires_in, 600);
+      const database = new DatabaseSync(path.join(runtime, 'auth.sqlite'), { readOnly: true });
+      try {
+        const grant = database.prepare('SELECT expires_at FROM auth_grants').get();
+        const refresh = database.prepare("SELECT expires_at FROM auth_tokens WHERE kind='refresh'").get();
+        const access = database.prepare("SELECT expires_at FROM auth_tokens WHERE kind='access'").get();
+        assert.equal(grant.expires_at === 0, persistent);
+        assert.equal(refresh.expires_at === 0, persistent);
+        assert.ok(access.expires_at > Date.now() / 1000);
+      } finally { database.close(); }
+      await platform.close();
+      platform = createRemotePlatform(settings);
+      const identity = await platform.auth.authenticateBearer({ headers: { authorization: 'Bearer ' + tokens.data.access_token } });
+      assert.equal(identity.userId, 'user//alice');
+      assert.ok(identity.expiresAt > Date.now() / 1000);
+    } finally {
+      await platform?.close();
+      rmSync(runtime, { recursive: true, force: true });
+    }
+  });
+});

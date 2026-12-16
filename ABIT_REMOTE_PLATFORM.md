@@ -1,6 +1,6 @@
 # ABiT Remote Platform - Product, Release and Acceptance Specification
 
-Status: approved live pilot deployed and publicly verified in part on 2026-12-15. Google sign-in and one-command Windows device pairing are a source candidate; real Google OAuth activation and actual ChatGPT connection remain pending.
+Status: approved live pilot updated and verified on 2026-12-16. Real Google sign-in and an actual ChatGPT connection completed a read-only DEV-02 command. The existing DEV-02 agent was adopted for the Google account; a fresh one-command agent installation and host reboot remain unverified. Persistent connector authorization is a separate source change awaiting recorded activation.
 Target: ABiT-owned https://mcp.abit.ai; dashboard /, remote MCP /mcp, Mesh console /console/.
 Branch: feature/abit-remote-platform in the existing canonical checkout.
 This document records implementation and release gates; it does not authorize production release or SAP posting.
@@ -27,12 +27,12 @@ A DNS record or an HTTP response alone does not prove that this candidate has be
 
 ## 3. Built versus verified
 
-Current checkpoint: approved live pilot on 2026-12-15. Public protocol tests are separate from a connection created inside the owner's ChatGPT account.
+Current checkpoint: approved live pilot on 2026-12-16. The actual owner ChatGPT connection is now verified separately from the earlier public SDK acceptance. Section 16 preserves the historical 2026-12-15 evidence; sections 9 and 17 record the later connection and pairing status.
 
 | Capability | Recorded evidence | Still required |
 | --- | --- | --- |
 | Gateway/public route | ABIT-DEV-LINUX deployment; exact public /health returned service abit-remote/version0.1.0-preview; public authenticated console HTTP and WebSocket control passed | Longer-running edge/TLS renewal and general production recovery coverage. |
-| Account/OAuth/MFA | Synthetic public browser owner setup, TOTP enrollment and fresh login passed after the auth-form origin fix; SDK discovery/DCR, explicit consent and PKCE passed | Human owner password/MFA handover and actual ChatGPT callback/connection acceptance. |
+| Account/OAuth/MFA | Earlier local password/TOTP and SDK acceptance passed; real Google sign-in as jmkamran3@gmail.com, without separate ABiT TOTP, then actual ChatGPT consent/code exchange passed on 2026-12-16 | Additional real-account switching/revocation coverage; local password-owner handover is separate from the verified Google journey. |
 | Dashboard | Devices/Jobs/Audit component tests; real delegated-account dashboard/console; public login page visually checked | Owner browser journeys and client application UAT. |
 | Persistent device agents | DEV-02 Windows x64 LocalSystem service and Linux x64 jimran user service installed, online and reconnected with the same identities after individual idle service restarts | Host reboot, controlled upgrade and full rollback tests. |
 | Device rights/commands/files | Real public MCP identity, permitted DEV-02 shell, wrong-device denial, file create/read/edit, original backup, metadata preservation and stale-hash rejection passed; public MCP selection/identity verified on Linux as well | Full OS/version and client workload coverage. |
@@ -40,7 +40,7 @@ Current checkpoint: approved live pilot on 2026-12-15. Public protocol tests are
 | Managed browser | Public MCP prepared pinned Chromium on DEV-02; observed-reference fill/click/wait/snapshot verified fixture text and returned a valid JPEG; browser session closed | Application-specific QA login and client regression/UAT suites. |
 | Native desktop prototype | Linux production driver verified exact session 1 capture, typing/save with independent 63-byte file proof, and one mouse click with independent caret response. Public MCP view-only open/snapshot/close returned 1920 x 1080; feature enabled | Locked/UAC/multiuser edge cases, Linux desktop support and application UAT. |
 | Windows bootstrap privacy | Official package and settings hashes checked; real installation and post-install ACL hardening passed; executable access preserved; future private child inheritance verified | Upgrade/rollback and reboot verification. |
-| ChatGPT connection | Public MCP/OAuth SDK flow passed using an exact temporary QA callback | Actual connection creation in ChatGPT, owner consent and conversation-level device selection have not occurred. |
+| ChatGPT connection | Actual ABiT Remote connection as jmkamran3@gmail.com selected DEV-02 and ran PowerShell hostname; durable job 55165575-f326-48db-abd0-e192ff30ab0a completed with exitCode 0 and output DEV-02 | A second device and additional connected-account journeys; persistent authorization activation/long-idle regression evidence. |
 
 Historical foreground-agent pilots in section 15 installed no persistent service and are not the current deployment.
 The approved live pilot, its permanent agents and remaining gates are recorded in section 16.
@@ -57,7 +57,7 @@ Device requests carry explicit device IDs; no global last-selected device may re
 Full shell rights expose everything the selected OS identity can access; labels and path hints are not a sandbox.
 Restricted roles require structured operations plus actual OS/process/network enforcement.
 The deployed pilot uses a reviewed package scoped to an approved device group.
-The source candidate adds expiring browser-approved device codes, automatic private runtime installation and permanent certificate-bound service enrollment. It is not yet enabled on the public pilot; see section 17.
+The live hub exposes expiring browser-approved device codes and verified Windows installation assets for private runtime installation and permanent certificate-bound service enrollment. Fresh end-to-end one-command installation remains a separate gate; DEV-02 already had an agent and was adopted through a reviewed native grant. See section 17.
 
 ## 5. Generate an inactive release candidate
 
@@ -91,9 +91,9 @@ Generate private storage as the intended identity. Windows ACLs admit that ident
 Changing identity requires a deliberate ACL/ownership migration, never a broad Everyone/world grant.
 For a new deployment, keep listeners loopback and the public route disabled during the initial Mesh administrator bootstrap.
 Temporarily enable console.newAccounts only for that private bootstrap; create the first administrator, then restore false.
-The first Mesh account is privileged. Public self-registration stays disabled; create named operator accounts and explicit device-group rights.
+The first Mesh account is privileged. Public password self-registration stays disabled; create named operator accounts and explicit device-group rights. Google federation uses the separate verified identity flow described below.
 
-Ordinary account MFA enrollment now uses ABiT's /mfa/setup flow. After a password-verified login detects missing MFA, it creates a separate, limited enrollment session.
+Local password-account MFA enrollment uses ABiT's /mfa/setup flow. Ordinary Google sign-in does not require a separate ABiT authenticator. After a password-verified login detects missing MFA, it creates a separate, limited enrollment session.
 That session cannot access dashboard APIs, console/device tools or OAuth consent. The account owner adds the private setup key to an authenticator and verifies a current six-digit TOTP code.
 Successful setup clears enrollment state and returns to login; a fresh password+TOTP login is required before dashboard access or OAuth consent.
 Setup is bound to its account/session, same-origin CSRF checks, expiry and attempt limits. A new owner does not need a private Mesh-console tunnel just to enroll MFA.
@@ -110,11 +110,11 @@ ABiT login verifies Mesh userinfo, displays the account and obtains explicit AI-
 Dashboard sign-out, OAuth grant revocation and device revocation are separate operations; test each.
 A valid ABiT refresh token cannot repair an expired/revoked upstream Mesh login session; require a fresh authenticated login.
 
-### Google sign-in registration and inactive configuration
+### Google sign-in registration and configuration
 
-Google federation is an explicit opt-in candidate. No Google credentials have been activated and no real Google-account login has been recorded at this checkpoint. Preparing configuration or passing synthetic tests does not complete Google registration, owner-account linking, or ChatGPT connection acceptance.
+Google federation was activated and a real sign-in as jmkamran3@gmail.com completed on the approved hub. The Google callback and subsequent ChatGPT consent/token exchange were independently verified on 2026-12-16; see section 9. Configuration generation remains a separate inactive preparation step and must not be mistaken for successful account authentication.
 
-Prepared-state verification passed the combined 121/121 release checks with zero skipped tests, covering the Google relay, authentication, platform, console-session lifecycle, native/configuration security and actual Chromium form flows. A separate isolated run of pinned MeshCentral completed real Google discovery and produced the expected authorization redirect with the exact callback, state, nonce, PKCE S256, account chooser and minimal scopes. Its safe receipt is `.runtime/abit-remote-release/google-native-start-acceptance.json`. This proves the authorization-start boundary; it does not prove Google account sign-in, callback completion, account linking or a live ChatGPT connection.
+Historical prepared-state verification passed the combined 121/121 release checks with zero skipped tests, covering the Google relay, authentication, platform, console-session lifecycle, native/configuration security and actual Chromium form flows. A separate isolated run of pinned MeshCentral completed real Google discovery and produced the expected authorization redirect with the exact callback, state, nonce, PKCE S256, account chooser and minimal scopes. Its safe receipt is `.runtime/abit-remote-release/google-native-start-acceptance.json`. This proves the authorization-start boundary; it does not prove Google account sign-in, callback completion, account linking or a live ChatGPT connection.
 
 Use an authorized ABiT-owned Google Cloud project and create an OAuth client of type **Web application**. Configure the audience as **External** to admit consumer Gmail and Google Workspace accounts. Authentication uses only `openid profile email`; Gmail mailbox access is outside this sign-in feature. See [Google Web client setup](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid) and [application audience/publishing rules](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview).
 
@@ -214,9 +214,10 @@ Dashboard CSP permits its inline stylesheet/self-hosted script; do not impose th
 
 ## 9. ChatGPT connector and callback policy
 
-Public discovery and a real SDK OAuth/MCP flow have passed at https://mcp.abit.ai/mcp. The exact temporary https://mcp.abit.ai/qa/callback was used only for the owned QA client; it is not a ChatGPT callback.
-After QA acceptance, that temporary callback was removed. The live exact redirect allowlist is empty; configure only the callback actually displayed for the owner's ChatGPT connection.
-The owner's actual ChatGPT connection has not been created. Its observed management callback, owner login/consent and real tool invocation remain required; do not infer connection success from SDK acceptance.
+Public discovery and the earlier SDK OAuth/MCP flow passed at https://mcp.abit.ai/mcp. The temporary https://mcp.abit.ai/qa/callback belonged only to the owned QA client and was removed after that acceptance.
+The actual ChatGPT management page supplied https://chatgpt.com/connector/oauth/3M9Jf9hAPTnw. That exact URI is configured; no wildcard or synthetic diagnostic callback is allowed.
+The owner created the ABiT Remote plugin and connected jmkamran3@gmail.com through normal Google sign-in and explicit ABiT consent. The actual ChatGPT public OAuth client uses token_endpoint_auth_method=none. Consent CSP was corrected in 29193c5 to permit only the validated callback origin on that consent response; state, CSRF, exact redirects and PKCE remain enforced.
+An ordinary ChatGPT conversation then selected DEV-02 and submitted PowerShell hostname. The live job 55165575-f326-48db-abd0-e192ff30ab0a records the same principal and device, queued/running/completed transitions, exitCode 0 and output DEV-02. It completed at 07:17:07 UAE on 2026-12-16. This is actual ChatGPT tool execution, separate from the earlier SDK or direct-backend tests. The private activation receipt is .runtime/abit-remote-release/oauth-consent-csp-activation-29193c5.json.
 Protected metadata: /.well-known/oauth-protected-resource/mcp; authorization metadata: /.well-known/oauth-authorization-server.
 Use DCR, authorization-code PKCE S256 and exact resource binding; CIMD/private_key_jwt are not implemented here.
 Copy the complete redirect URI displayed on ChatGPT's MCP management page into the exact HTTPS allowlist.
@@ -227,6 +228,23 @@ With SDK1.32.2, this candidate does not implement RFC9207 issuer identification 
 Therefore new callback-specific connections may require an explicit allowlist update; keep each registered client durable.
 Verify user switching, different account permissions, expiry, rotated refresh, revocation and a new conversation/device selection.
 Browser same-origin CSRF rules protect dashboard mutations; backend MCP/OAuth calls remain bearer/protocol authenticated.
+
+### Account and server mapping
+
+A Google identity owns, or has explicitly granted access to, its permitted devices. Pairing several servers with the same Google account makes those servers available through one ChatGPT connection for that account. A different Google account is a separate owner and must be connected as an additional account to the same ABiT Remote plugin, unless an administrator has explicitly granted the first account access. A public device-sharing UI is not implied by this permission model.
+The Windows/RDP username and ChatGPT's own sign-in email do not have to match the Google identity used for ABiT Remote. Each call uses the selected ABiT account's credentials and an explicit device ID. No new public MCP backend or plugin is required for each server. See [OpenAI multi-account authentication](https://developers.openai.com/plugins/build/auth#support-multiple-accounts).
+
+### Persistent connector authorization
+
+Release status: this policy is a source change in review; its activation and verification must be recorded separately. The following describes the intended behavior after that activation.
+
+The platform opts into persistentAuthorization=true; the lower-level createRemoteAuth default remains bounded unless explicitly enabled. Persistent grants and rotating refresh tokens use expires_at=0 as an explicit no-time-expiry value accepted only in persistent mode. There is no recurring seven-day approval or inactivity deadline for that connector authorization. Access tokens still expire after 10 minutes, and ChatGPT obtains replacements through the refresh flow. Dashboard sessions remain limited to eight hours, so the website may ask for Google sign-in again without disconnecting the installed agent or the separate ChatGPT authorization.
+
+Startup migration is transactional and idempotent. It upgrades only unrevoked, unexpired legacy grants for the configured resource/scope, with an existing registered client and an unused, unexpired refresh token bound to the same grant, client, resource and scope. It preserves account/device ownership, token hashes, encrypted upstream credentials, IDs and consumed-token history. Expired or revoked grants and unused consent records are not resurrected. Valid pending authorization codes may complete their normal checked exchange and acquire the current policy; code expiry, CSRF, PKCE and client binding are still required.
+
+Refresh tokens remain single-use and rotate on every refresh. Reuse of a consumed refresh token revokes its grant family, including historical consumed tokens after their old deadline. Access, authorization-code and dashboard-session expiries remain finite. Disconnect/revocation, lost device rights, or an invalid upstream Mesh session can still require fresh authentication; persistent authorization does not repair a revoked provider session or bypass device permissions.
+
+An old gateway version, or explicit bounded mode, rejects zero-expiry grants rather than accepting them without checks. For rollback, preserve consumed-token and revocation history; do not restore a pre-migration auth database over a connection that has since refreshed. Reconnection or a separately reviewed forward migration is required to return such grants to bounded mode safely.
 
 ## 10. Jobs, browser and native-session correctness
 
@@ -300,7 +318,7 @@ The start:mesh launcher verifies the Node minimum, exact platform dependencies a
 
 The full Windows integration used a real verified Mesh native agent and ordinary operator account. Its ten phases passed: OAuth/PKCE, device grants, selected-host shell and duplicate-request idempotency, large-file creation/backup/replacement/stale-hash denial, observed child cancellation, cross-user job denial, browser installation/health, target-local browser fill/click/screenshot, authenticated native console HTTP200, and the real-account dashboard. Cleanup confirmed the pilot processes stopped.
 
-That earlier pilot alone did not verify native desktop image/input, persistent service installation, public TLS routing, a live ChatGPT connection, or production publication. Later live installation/public-route and native evidence is recorded separately in section 16; actual ChatGPT connection remains a separate gate. The ingress changes also have separate HTTP regression coverage.
+That earlier pilot alone did not verify native desktop image/input, persistent service installation, public TLS routing, a live ChatGPT connection, or production publication. Later live installation/public-route and native evidence is recorded separately in section 16; the subsequently completed actual ChatGPT connection is recorded in section 9. The ingress changes also have separate HTTP regression coverage.
 
 ### Historical verification record
 
@@ -310,7 +328,7 @@ The real Windows OAuth-to-agent integration separately passed all ten phases. Th
 
 ## 16. Approved live pilot checkpoint - 2026-12-15
 
-The user approved this pilot's public activation and permanent device enrollment. This section records observed deployment results; it does not turn incomplete gates into a general production or owner-connection acceptance.
+The user approved this pilot's public activation and permanent device enrollment. This section preserves the historical 2026-12-15 deployment results and remaining steps at that time; the 2026-12-16 Google/ChatGPT acceptance and current pairing status are recorded in sections 9 and 17. Historical evidence does not turn incomplete gates into general production acceptance.
 
 ### Hub and public route
 
@@ -408,7 +426,7 @@ Owner account/MFA handover, the exact callback observed in the owner's ChatGPT m
 Application-specific browser/native UAT, locked/UAC/multiuser edge cases, Linux desktop capability, reboot/upgrade/restore and the remaining operational gates in section 11 remain separate acceptance items.
 
 
-## 17. Self-service Windows pairing candidate - 2026-12-15
+## 17. Self-service Windows pairing - prepared 2026-12-15, live status 2026-12-16
 
 ### Intended operator journey
 
@@ -421,7 +439,7 @@ The public hub and ChatGPT connector remain central. A Windows server does not h
 5. It reports Connected only after the native service accepts that certificate and the owning account's Mesh readback confirms the exact group/node online.
 6. Authorize the ChatGPT ABiT Remote connector using the same Google identity. ChatGPT's own account email may be different. Device selection remains explicit on every tool call.
 
-After successful enrollment, the server service starts with Windows and reconnects automatically. Closing PowerShell or signing out of an RDP desktop does not itself stop the installed service. The machine, service and network must remain available. Interactive desktop input still requires an appropriate available OS session. OAuth dashboard/ChatGPT grants can expire independently of persistent native enrollment.
+After successful enrollment, the server service starts with Windows and reconnects automatically. Closing PowerShell or signing out of an RDP desktop does not itself stop the installed service. The machine, service and network must remain available. Interactive desktop input still requires an appropriate available OS session. Dashboard sessions and ChatGPT authorization are separate from persistent native enrollment; the connector's persistence policy is described in section 9.
 
 There is no ABiT monthly tool-credit counter. Short request limits, approval expiry, bounded output, job timeouts and concurrency caps protect resources and correctness; they are not purchased usage credits. Host capacity and the user's ChatGPT plan remain external limits.
 
@@ -468,8 +486,8 @@ The Windows installer has nine verified scenarios: eight passed in its final ful
 
 ### Remaining external acceptance
 
-No real Google callback, public one-command installation, host reboot or actual ChatGPT connector connection has been completed by this candidate.
+Google Web OAuth registration, the real Google callback, exact ChatGPT callback configuration, explicit consent and actual DEV-02 tool invocation completed on the approved hub. Google sign-in uses only openid/profile/email. Private provider credentials remain in protected runtime storage.
 
-Google MFA has been enabled by the human operator. The cloud browser still could not open Google Cloud's OAuth registration page (HTTP403); no Google project/client creation or credential delivery has been observed. Finish the normal Google web OAuth registration in the authorized operator's own Google Cloud session and place its client JSON only in the protected server location. Register the exact callback https://mcp.abit.ai/console/auth-oidc-callback with openid/profile/email scopes.
+The public installation page/scripts and pinned native/Node assets were verified. DEV-02 already had a Mesh Agent, and the one-command installer correctly stopped with EXISTING_AGENT_REQUIRES_REVIEW. A reviewed native direct-device grant made that existing DEV-02 agent available to jmkamran3@gmail.com without replacing its service or granting access to the Linux device or entire pilot group. This was adoption of an existing agent, not a fresh installer acceptance test.
 
-The exact ChatGPT management callback is still to be observed and allowlisted. After registration and release approval, verify a real Google sign-in, a new server pairing, explicit ChatGPT consent/tool invocation, network recovery, host reboot and rollback. Existing DEV-02 and Linux pilot agents remain in their current groups throughout candidate preparation.
+Fresh end-to-end one-command installation on an approved clean Windows target, controlled network recovery, host reboot and full rollback remain pending. DEV-02 was the user's selected target; no alternate server was installed to bypass its existing-agent guard. Application-specific browser/native UAT and the remaining operational gates in section 11 also remain separate.

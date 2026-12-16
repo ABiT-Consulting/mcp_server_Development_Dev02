@@ -273,6 +273,231 @@ test('expiry applies to access, dashboard session, authorization code and refres
   assert.equal(refresh.status, 400);
 });
 
+
+function refreshTokens(f, client, token, overrides = {}) {
+  return f.call('/token', { method: 'POST', form: {
+    grant_type: 'refresh_token', client_id: client.client_id, client_secret: client.client_secret,
+    refresh_token: token, resource: f.resource, ...overrides
+  } });
+}
+function withAuthDatabase(f, run) {
+  const database = new DatabaseSync(f.options.dbPath);
+  try { return run(database); } finally { database.close(); }
+}
+function snapshotAuthRecords(f) {
+  return withAuthDatabase(f, database => Object.fromEntries([
+    'auth_meta', 'auth_clients', 'auth_sessions', 'auth_login_forms', 'auth_login_rate',
+    'auth_requests', 'auth_grants', 'auth_codes', 'auth_tokens'
+  ].map(table => [table, JSON.parse(JSON.stringify(database.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all()))])));
+}
+
+test('persistent authorization requires an explicit boolean policy', async t => {
+  for (const persistentAuthorization of ['true', 1, 0, null]) {
+    await assert.rejects(fixture(t, { persistentAuthorization }), /persistentAuthorization must be a boolean/);
+  }
+});
+
+test('persistent authorization refreshes on day 8, day 31 and after a year idle across restarts', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f);
+  assert.match(alice.p.html, /renews automatically until its access is revoked/);
+  let tokens = alice.tokens;
+  assert.equal(tokens.expires_in, 600);
+  for (const idleDays of [8, 23, 365]) {
+    f.advance(idleDays * 86400);
+    f.restart();
+    assert.equal((await f.call('/who', { headers: bearer(tokens.access_token) })).status, 401);
+    assert.equal((await f.call('/session', { jar: alice.jar })).status, 401);
+    const renewed = await refreshTokens(f, alice.client, tokens.refresh_token);
+    assert.equal(renewed.status, 200, renewed.text);
+    assert.notEqual(renewed.data.refresh_token, tokens.refresh_token);
+    assert.equal(renewed.data.expires_in, 600);
+    tokens = renewed.data;
+    assert.equal((await f.call('/who', { headers: bearer(tokens.access_token) })).data.userId, 'user//alice');
+    const ctx = await f.auth.authenticateBearer({ headers: { authorization: 'Bearer ' + tokens.access_token } });
+    assert.equal(ctx.expiresAt, Math.floor(f.options.now() / 1000) + 600);
+  }
+  const records = snapshotAuthRecords(f);
+  assert.equal(records.auth_grants[0].expires_at, 0);
+  assert.ok(records.auth_tokens.filter(row => row.kind === 'refresh').every(row => row.expires_at === 0));
+  assert.ok(records.auth_tokens.filter(row => row.kind === 'access').every(row => row.expires_at > 0));
+});
+
+test('persistent grants keep authorization codes, dashboard sessions and access tokens short lived', async t => {
+  const f = await fixture(t, { persistentAuthorization: true, accessTtlSeconds: 2, sessionTtlSeconds: 5, codeTtlSeconds: 1, refreshTtlSeconds: 10 });
+  const alice = await grant(f), p = await pending(f, alice.jar, alice.client), { code } = await approve(f, alice.jar, p);
+  f.advance(3);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await f.call('/session', { jar: alice.jar })).status, 200);
+  assert.equal((await exchange(f, p, code)).status, 400);
+  f.advance(8);
+  assert.equal((await f.call('/session', { jar: alice.jar })).status, 401);
+  const renewed = await refreshTokens(f, alice.client, alice.tokens.refresh_token);
+  assert.equal(renewed.status, 200, renewed.text);
+  assert.equal(renewed.data.expires_in, 2);
+});
+
+test('persistent refresh still enforces client, resource, scope and explicit family revocation', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f), bob = await grant(f, 'bob');
+  for (const [client, overrides] of [
+    [bob.client, {}],
+    [alice.client, { resource: f.base + '/different' }],
+    [alice.client, { scope: 'ungranted-scope' }]
+  ]) {
+    assert.equal((await refreshTokens(f, client, alice.tokens.refresh_token, overrides)).status, 400);
+  }
+  assert.equal((await f.call('/revoke', { method: 'POST', form: { client_id: bob.client.client_id, token: alice.tokens.refresh_token } })).status, 200);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 200);
+  const renewed = await refreshTokens(f, alice.client, alice.tokens.refresh_token);
+  assert.equal(renewed.status, 200, renewed.text);
+  assert.equal((await f.call('/revoke', { method: 'POST', form: { client_id: alice.client.client_id, token: renewed.data.refresh_token } })).status, 200);
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(renewed.data.access_token) })).status, 401);
+  assert.equal((await refreshTokens(f, alice.client, renewed.data.refresh_token)).status, 400);
+  assert.equal((await f.call('/who', { headers: bearer(bob.tokens.access_token) })).data.userId, 'user//bob');
+});
+
+
+test('persistent refresh rejects mismatched stored bindings without consuming or revoking the real family', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f), other = await register(f);
+  const tokenHash = createHash('sha256').update(alice.tokens.refresh_token).digest('hex');
+  const original = withAuthDatabase(f, db => db.prepare('SELECT * FROM auth_tokens WHERE token_hash=?').get(tokenHash));
+  for (const [field, value, client] of [
+    ['client_id', other.client_id, other],
+    ['resource', f.base + '/different', alice.client],
+    ['scope', 'ungranted-scope', alice.client]
+  ]) {
+    withAuthDatabase(f, db => db.prepare('UPDATE auth_tokens SET ' + field + '=? WHERE token_hash=?').run(value, tokenHash));
+    assert.equal((await refreshTokens(f, client, alice.tokens.refresh_token)).status, 400);
+    withAuthDatabase(f, db => db.prepare('UPDATE auth_tokens SET ' + field + '=? WHERE token_hash=?').run(original[field], tokenHash));
+    assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 200);
+  }
+  const saved = withAuthDatabase(f, db => db.prepare('SELECT consumed FROM auth_tokens WHERE token_hash=?').get(tokenHash));
+  assert.equal(saved.consumed, 0);
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 200);
+});
+
+test('persistent replay revokes only its family after long idle and gateway restart', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f), bob = await grant(f, 'bob');
+  const firstRotation = await refreshTokens(f, alice.client, alice.tokens.refresh_token);
+  assert.equal(firstRotation.status, 200);
+  f.advance(31 * 86400);
+  f.restart();
+  const aliceRenewed = await refreshTokens(f, alice.client, firstRotation.data.refresh_token);
+  const bobRenewed = await refreshTokens(f, bob.client, bob.tokens.refresh_token);
+  assert.equal(aliceRenewed.status, 200);
+  assert.equal(bobRenewed.status, 200);
+  const replay = await refreshTokens(f, alice.client, alice.tokens.refresh_token);
+  assert.equal(replay.status, 400);
+  assert.equal(replay.data.error, 'invalid_grant');
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(aliceRenewed.data.access_token) })).status, 401);
+  assert.equal((await refreshTokens(f, alice.client, aliceRenewed.data.refresh_token)).status, 400);
+  assert.equal((await f.call('/who', { headers: bearer(bobRenewed.data.access_token) })).data.userId, 'user//bob');
+});
+
+test('persistent mode never treats a zero access deadline as an unlimited access token', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f);
+  withAuthDatabase(f, db => db.prepare("UPDATE auth_tokens SET expires_at=0 WHERE kind='access'").run());
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 200);
+});
+
+test('deleting a registered client invalidates its persistent grant immediately', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f);
+  withAuthDatabase(f, db => db.prepare('DELETE FROM auth_clients WHERE client_id=?').run(alice.client.client_id));
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).data.error, 'invalid_client');
+});
+
+test('bounded mode fails closed on persistent records without changing them', async t => {
+  const f = await fixture(t, { persistentAuthorization: true }), alice = await grant(f), before = snapshotAuthRecords(f);
+  f.options.persistentAuthorization = false;
+  f.restart();
+  assert.deepEqual(snapshotAuthRecords(f), before);
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 401);
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 400);
+  f.options.persistentAuthorization = true;
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(alice.tokens.access_token) })).status, 200);
+});
+
+test('legacy migration preserves identities, secrets, hashes, finite tokens and consumed replay history', async t => {
+  const f = await fixture(t), alice = await grant(f);
+  const rotated = await refreshTokens(f, alice.client, alice.tokens.refresh_token);
+  assert.equal(rotated.status, 200);
+  const before = snapshotAuthRecords(f), expected = structuredClone(before);
+  expected.auth_grants[0].expires_at = 0;
+  for (const row of expected.auth_tokens) if (row.kind === 'refresh' && row.consumed === 0) row.expires_at = 0;
+  f.options.persistentAuthorization = true;
+  f.restart();
+  assert.deepEqual(snapshotAuthRecords(f), expected);
+  f.restart();
+  assert.deepEqual(snapshotAuthRecords(f), expected);
+  assert.equal((await f.call('/who', { headers: bearer(rotated.data.access_token) })).data.userId, 'user//alice');
+  f.advance(8 * 86400);
+  f.restart();
+  assert.equal((await f.call('/who', { headers: bearer(rotated.data.access_token) })).status, 401);
+  const renewed = await refreshTokens(f, alice.client, rotated.data.refresh_token);
+  assert.equal(renewed.status, 200, renewed.text);
+  assert.equal((await f.call('/who', { headers: bearer(renewed.data.access_token) })).data.userId, 'user//alice');
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 400);
+  assert.equal((await f.call('/who', { headers: bearer(renewed.data.access_token) })).status, 401);
+});
+
+
+test('legacy migration excludes expired, revoked and incorrectly bound authorization', async t => {
+  const cases = [
+    ['grant at expiry boundary', (db, f, a) => db.prepare('UPDATE auth_grants SET expires_at=? WHERE client_id=?').run(Math.floor(f.options.now() / 1000), a.client.client_id)],
+    ['revoked grant', (db, _f, a) => db.prepare('UPDATE auth_grants SET revoked=1 WHERE client_id=?').run(a.client.client_id)],
+    ['deleted client', (db, _f, a) => db.prepare('DELETE FROM auth_clients WHERE client_id=?').run(a.client.client_id)],
+    ['consumed refresh only', (db, _f, a) => db.prepare("UPDATE auth_tokens SET consumed=1 WHERE client_id=? AND kind='refresh'").run(a.client.client_id)],
+    ['refresh at expiry boundary', (db, f, a) => db.prepare("UPDATE auth_tokens SET expires_at=? WHERE client_id=? AND kind='refresh'").run(Math.floor(f.options.now() / 1000), a.client.client_id)],
+    ['foreign refresh client', (db, _f, a) => db.prepare("UPDATE auth_tokens SET client_id='missing-client' WHERE client_id=? AND kind='refresh'").run(a.client.client_id)],
+    ['foreign refresh resource', (db, _f, a) => db.prepare("UPDATE auth_tokens SET resource='https://foreign.invalid/mcp' WHERE client_id=? AND kind='refresh'").run(a.client.client_id)],
+    ['foreign refresh scope', (db, _f, a) => db.prepare("UPDATE auth_tokens SET scope='foreign' WHERE client_id=? AND kind='refresh'").run(a.client.client_id)],
+    ['foreign grant resource', (db, _f, a) => db.prepare("UPDATE auth_grants SET resource='https://foreign.invalid/mcp' WHERE client_id=?").run(a.client.client_id)],
+    ['foreign grant scope', (db, _f, a) => db.prepare("UPDATE auth_grants SET scope='foreign' WHERE client_id=?").run(a.client.client_id)]
+  ];
+  for (const [name, change] of cases) await t.test(name, async t => {
+    const f = await fixture(t), alice = await grant(f);
+    withAuthDatabase(f, db => change(db, f, alice));
+    const before = snapshotAuthRecords(f);
+    f.options.persistentAuthorization = true;
+    f.restart();
+    assert.deepEqual(snapshotAuthRecords(f), before);
+    assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 400);
+  });
+});
+
+test('legacy migration is atomic if a database update fails', async t => {
+  const f = await fixture(t), alice = await grant(f), before = snapshotAuthRecords(f);
+  withAuthDatabase(f, db => db.exec("CREATE TRIGGER reject_persistent_migration BEFORE UPDATE OF expires_at ON auth_grants WHEN NEW.expires_at=0 BEGIN SELECT RAISE(ABORT,'synthetic migration failure'); END;"));
+  f.options.persistentAuthorization = true;
+  assert.throws(() => f.restart(), /synthetic migration failure/);
+  assert.deepEqual(snapshotAuthRecords(f), before);
+  withAuthDatabase(f, db => db.exec('DROP TRIGGER reject_persistent_migration'));
+  f.restart();
+  assert.equal((await refreshTokens(f, alice.client, alice.tokens.refresh_token)).status, 200);
+});
+
+test('a valid legacy authorization code adopts persistent policy only on its authenticated exchange', async t => {
+  const f = await fixture(t), jar = new Map(), client = await register(f);
+  await login(f, jar);
+  const p = await pending(f, jar, client), { code } = await approve(f, jar, p), before = snapshotAuthRecords(f);
+  f.options.persistentAuthorization = true;
+  f.restart();
+  assert.deepEqual(snapshotAuthRecords(f), before);
+  assert.equal((await exchange(f, p, code, { code_verifier: 'incorrect' })).status, 400);
+  assert.deepEqual(snapshotAuthRecords(f), before);
+  const tokens = await exchange(f, p, code);
+  assert.equal(tokens.status, 200, tokens.text);
+  assert.equal(snapshotAuthRecords(f).auth_grants[0].expires_at, 0);
+  assert.equal((await exchange(f, p, code)).status, 400);
+  f.advance(31 * 86400);
+  f.restart();
+  assert.equal((await refreshTokens(f, client, tokens.data.refresh_token)).status, 200);
+});
+
 test('consent is session-bound, and explicit account switching changes the granted identity', async t => {
   const f = await fixture(t), alice = await grant(f), bobJar = new Map();
   await login(f, bobJar, 'bob');

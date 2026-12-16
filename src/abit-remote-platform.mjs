@@ -48,6 +48,7 @@ export function createRemotePlatform(options={}){
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
       googleClientId:options.googleClientId,googleMesh:options.googleMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
     });
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});

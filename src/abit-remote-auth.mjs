@@ -78,7 +78,7 @@ function appendPrivateDiagnostic(path, line) {
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
   googleClientId, googleMesh, onSessionEnded, devicePairing,
-  allowedRedirectUris = [], now = () => Date.now(),
+  allowedRedirectUris = [], now = () => Date.now(), persistentAuthorization = false,
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
   if (!dbPath || !keyFile || !publicUrl || !meshBaseUrl) throw new Error('Auth storage, public URL and Mesh URL are required');
@@ -97,6 +97,7 @@ export function createRemoteAuth({
     if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.href !== value) throw new Error('Configured redirects must be exact canonical HTTPS URLs');
     return value;
   }));
+  if (typeof persistentAuthorization !== 'boolean') throw new Error('persistentAuthorization must be a boolean');
   const ttl = {
     session: seconds(sessionTtlSeconds, 8 * 3600, 7 * 86400),
     access: seconds(accessTtlSeconds, 600, 3600),
@@ -151,6 +152,29 @@ export function createRemoteAuth({
     try { const value = fn(); db.exec('COMMIT'); return value; }
     catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  function persistentGrant(grant) { return persistentAuthorization && grant.expires_at === 0; }
+  function migratePersistentGrants() {
+    if (!persistentAuthorization) return;
+    // Zero is an explicit persistent-grant/refresh sentinel. Never revive expired
+    // grants or extend access tokens, codes, dashboard sessions or consumed history.
+    transaction(() => {
+      const cutoff = time();
+      const eligible = db.prepare(`SELECT g.gid,g.client_id FROM auth_grants g
+        WHERE g.revoked=0 AND g.expires_at>? AND g.resource=? AND g.scope=?
+          AND EXISTS (SELECT 1 FROM auth_clients c WHERE c.client_id=g.client_id)
+          AND EXISTS (SELECT 1 FROM auth_tokens r WHERE r.grant_id=g.gid AND r.client_id=g.client_id
+            AND r.kind='refresh' AND r.consumed=0 AND r.expires_at>? AND r.resource=g.resource AND r.scope=g.scope)`)
+        .all(cutoff, resource, SCOPE, cutoff);
+      const extendRefresh = db.prepare(`UPDATE auth_tokens SET expires_at=0
+        WHERE grant_id=? AND client_id=? AND kind='refresh' AND consumed=0 AND expires_at>? AND resource=? AND scope=?`);
+      const extendGrant = db.prepare('UPDATE auth_grants SET expires_at=0 WHERE gid=?');
+      for (const grant of eligible) {
+        if (extendRefresh.run(grant.gid, grant.client_id, cutoff, resource, SCOPE).changes < 1) throw new Error('Persistent authorization migration lost its active refresh token');
+        extendGrant.run(grant.gid);
+      }
+    });
+  }
+  try { migratePersistentGrants(); } catch (error) { db.close(); key.fill(0); throw error; }
   function setCookie(res, name, value, lifetime) {
     res.append('Set-Cookie', name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + lifetime + (secure ? '; Secure' : ''));
   }
@@ -254,15 +278,22 @@ export function createRemoteAuth({
   function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p><p><a href="/login">Open Sign in again</a></p>')); }
   function readGrant(gid) {
     const grant = db.prepare('SELECT * FROM auth_grants WHERE gid=?').get(gid);
-    if (!grant || grant.revoked || grant.expires_at <= time() || grant.resource !== resource || grant.scope !== SCOPE) throw new InvalidGrantError('Grant is unavailable');
+    if (!grant || grant.revoked || (!persistentGrant(grant) && grant.expires_at <= time()) || grant.resource !== resource || grant.scope !== SCOPE ||
+        !db.prepare('SELECT 1 FROM auth_clients WHERE client_id=?').get(grant.client_id)) throw new InvalidGrantError('Grant is unavailable');
     return grant;
   }
   function issueTokens(grant) {
+    // A still-valid pre-upgrade authorization code may first be redeemed after
+    // startup migration. Its authenticated exchange adopts the current policy.
+    if (persistentAuthorization && grant.expires_at !== 0) {
+      db.prepare('UPDATE auth_grants SET expires_at=0 WHERE gid=?').run(grant.gid);
+      grant = { ...grant, expires_at: 0 };
+    }
     const t = time(), access = 'ar_at_' + random(), refresh = 'ar_rt_' + random();
-    const accessExpiry = Math.min(t + ttl.access, grant.expires_at);
+    const accessExpiry = persistentGrant(grant) ? t + ttl.access : Math.min(t + ttl.access, grant.expires_at);
     const add = db.prepare('INSERT INTO auth_tokens(token_hash,kind,grant_id,client_id,scope,resource,expires_at) VALUES (?,?,?,?,?,?,?)');
     add.run(sha(access), 'access', grant.gid, grant.client_id, grant.scope, resource, accessExpiry);
-    add.run(sha(refresh), 'refresh', grant.gid, grant.client_id, grant.scope, resource, Math.min(t + ttl.refresh, grant.expires_at));
+    add.run(sha(refresh), 'refresh', grant.gid, grant.client_id, grant.scope, resource, persistentGrant(grant) ? 0 : Math.min(t + ttl.refresh, grant.expires_at));
     return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: accessExpiry - t, scope: grant.scope };
   }
   const registrationRedirects = new AsyncLocalStorage();
@@ -332,6 +363,7 @@ export function createRemoteAuth({
         const row = db.prepare('SELECT * FROM auth_codes WHERE code_hash=?').get(sha(code));
         if (!row || row.client_id !== client.client_id || row.used || row.expires_at <= time() || !redirectUri || redirectUri !== row.redirect_uri) throw new InvalidGrantError('Authorization code is unavailable');
         const grant = readGrant(row.grant_id);
+        if (grant.client_id !== row.client_id) throw new InvalidGrantError('Authorization code is unavailable');
         db.prepare('UPDATE auth_codes SET used=1 WHERE code_hash=?').run(row.code_hash);
         return issueTokens(grant);
       });
@@ -340,12 +372,17 @@ export function createRemoteAuth({
       checkResource(target); scopeOf(scopes);
       const outcome = transaction(() => {
         const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=? AND kind=?').get(sha(token), 'refresh');
-        if (!row || row.client_id !== client.client_id || row.expires_at <= time() || row.resource !== resource) throw new InvalidGrantError('Refresh token is unavailable');
+        if (!row || row.client_id !== client.client_id || row.resource !== resource || row.scope !== SCOPE) throw new InvalidGrantError('Refresh token is unavailable');
+        const grant = readGrant(row.grant_id);
+        if (grant.client_id !== row.client_id) throw new InvalidGrantError('Refresh token is unavailable');
         if (row.consumed) {
+          // Retain replay detection for migrated families even after a consumed
+          // legacy token's historical deadline, without changing that record.
+          if (!persistentGrant(grant) && row.expires_at <= time()) throw new InvalidGrantError('Refresh token is unavailable');
           db.prepare('UPDATE auth_grants SET revoked=1 WHERE gid=?').run(row.grant_id);
           return { replay: true };
         }
-        const grant = readGrant(row.grant_id);
+        if (!(persistentGrant(grant) && row.expires_at === 0) && row.expires_at <= time()) throw new InvalidGrantError('Refresh token is unavailable');
         db.prepare('UPDATE auth_tokens SET consumed=1 WHERE token_hash=?').run(row.token_hash);
         return { tokens: issueTokens(grant) };
       });
@@ -371,7 +408,7 @@ export function createRemoteAuth({
     if (typeof h !== 'string' || !/^Bearer ar_at_[A-Za-z0-9_-]{43}$/i.test(h)) return null;
     try {
       const verified = await provider.verifyAccessToken(h.slice(7));
-      return principal(readGrant(verified.extra.grantId), 'grant', SCOPE);
+      return { ...principal(readGrant(verified.extra.grantId), 'grant', SCOPE), expiresAt: verified.expiresAt };
     } catch (error) {
       if (error instanceof InvalidTokenError || error instanceof InvalidGrantError) return null;
       throw error;
@@ -523,7 +560,8 @@ export function createRemoteAuth({
       const csrf = dashboardCsrf(req);
       res.set('Content-Security-Policy', formCsp(target.origin));
       res.type('html').send(page('Connect an AI client', '<p>Signed in as <strong>' + escapeHtml(session.display_name) + '</strong></p><p>' + escapeHtml(session.email) +
-        '</p><p>Client: <strong>' + escapeHtml(client.client_name) + '</strong></p><p>Access: tools on devices permitted to this account.</p><p class="detail">Resource: ' + escapeHtml(resource) +
+        '</p><p>Client: <strong>' + escapeHtml(client.client_name) + '</strong></p><p>Access: tools on devices permitted to this account.</p>' +
+        (persistentAuthorization ? '<p>This connection renews automatically until its access is revoked.</p>' : '') + '<p class="detail">Resource: ' + escapeHtml(resource) +
         '<br>Return address: ' + escapeHtml(params.redirectUri) + '</p><form method="post" action="/consent"><input type="hidden" name="request" value="' + request +
         '"><input type="hidden" name="csrf" value="' + csrf + '"><button name="decision" value="allow">Allow connection</button><button name="decision" value="deny">Deny</button></form><p><a href="/login?returnTo=' +
         encodeURIComponent('/consent?request=' + request) + '">Use a different account</a></p>'));
@@ -545,7 +583,7 @@ export function createRemoteAuth({
         if (req.body.decision === 'deny') return true;
         const gid = randomUUID();
         const meshCookie = decrypt(session.cookie_enc, 'session:' + session.sid + ':' + session.user_id);
-        db.prepare('INSERT INTO auth_grants(gid,client_id,user_id,display_name,email,cookie_enc,scope,resource,expires_at) VALUES (?,?,?,?,?,?,?,?,?)').run(gid, row.client_id, session.user_id, session.display_name, session.email, encrypt(meshCookie, 'grant:' + gid + ':' + session.user_id), SCOPE, resource, time() + ttl.refresh);
+        db.prepare('INSERT INTO auth_grants(gid,client_id,user_id,display_name,email,cookie_enc,scope,resource,expires_at) VALUES (?,?,?,?,?,?,?,?,?)').run(gid, row.client_id, session.user_id, session.display_name, session.email, encrypt(meshCookie, 'grant:' + gid + ':' + session.user_id), SCOPE, resource, persistentAuthorization ? 0 : time() + ttl.refresh);
         db.prepare('INSERT INTO auth_codes(code_hash,grant_id,client_id,redirect_uri,challenge,expires_at) VALUES (?,?,?,?,?,?)').run(sha(code), gid, row.client_id, params.redirectUri, params.challenge, time() + ttl.code);
         return true;
       });

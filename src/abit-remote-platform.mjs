@@ -16,6 +16,7 @@ import {NativeDesktopBridge} from './abit-native-desktop.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
 import {REMOTE_BRAND} from './abit-remote-brand.mjs';
+import {validateAdConfiguration} from './abit-ad-profile.mjs';
 import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
@@ -35,6 +36,19 @@ function acquireLock(directory){
   writeFileSync(lock,JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
   return ()=>{try{const value=JSON.parse(readFileSync(lock,'utf8'));if(value.pid===process.pid)unlinkSync(lock);}catch{}};
 }
+export function adOptionsFromEnvironment(environment={}){
+  const configured=Object.keys(environment).some(name=>name.startsWith('ABIT_AD_')&&environment[name]!==undefined);
+  if(!configured)return {ad:undefined,adGoogleMigration:false};
+  if(environment.ABIT_AD_ENABLED!=='1')throw new Error('AD configuration requires ABIT_AD_ENABLED=1');
+  if(environment.ABIT_AD_GOOGLE_MIGRATION!==undefined&&!['0','1'].includes(environment.ABIT_AD_GOOGLE_MIGRATION))throw new Error('Invalid ABIT_AD_GOOGLE_MIGRATION');
+  const ad=validateAdConfiguration({
+    realm:environment.ABIT_AD_REALM,upnSuffix:environment.ABIT_AD_UPN_SUFFIX,
+    dcHostname:environment.ABIT_AD_DC_HOSTNAME,searchBase:environment.ABIT_AD_SEARCH_BASE,
+    domainSid:environment.ABIT_AD_DOMAIN_SID,netbiosDomain:environment.ABIT_AD_NETBIOS_DOMAIN,
+    requiredGroupSids:(environment.ABIT_AD_REQUIRED_GROUP_SIDS||'').split(',').map(value=>value.trim()).filter(Boolean)
+  });
+  return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
+}
 export function createRemotePlatform(options={}){
   const publicUrl=validatePublicUrl(options.publicUrl||'http://127.0.0.1:3895');
   const meshBaseUrl=options.meshBaseUrl||'http://127.0.0.1:3896/console/';
@@ -46,21 +60,30 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,proxy,agentProxy;
+  let auth,jobs,proxy,agentProxy,nativeBridge;
   try{
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      onWorkIdentityEnded:userId=>nativeBridge?.closeOwner(userId).catch(()=>{}),
       persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
     });
+    if(options.ad&&typeof auth.requireWorkIdentity!=='function')throw new Error('AD directory status verification is required');
+    const requireWorkIdentity=ctx=>typeof auth.requireWorkIdentity==='function'?auth.requireWorkIdentity(ctx):Promise.resolve(null);
+    const authenticateDashboard=async req=>{
+      const ctx=await auth.authenticateDashboard(req);
+      if(!ctx)return null;
+      const status=await requireWorkIdentity(ctx);
+      return status?.expiresAt===undefined?ctx:{...ctx,expiresAt:Math.min(ctx.expiresAt??Infinity,status.expiresAt)};
+    };
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
     const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
     const service=new RemoteService({jobs,meshFactory,journalDirectory:options.remoteJournalDirectory});
     const browserBridge=options.browserBridgeFactory?options.browserBridgeFactory({service,jobs}):new BrowserBridge({service,jobs,remoteRoot:options.remoteBrowserRoot});
     if(options.pollIntervalMs)service.pollIntervalMs=options.pollIntervalMs;
-    const nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
+    nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
     const app=express();app.disable('x-powered-by');app.set('trust proxy',options.trustLoopbackProxy===true?'loopback':false);
     app.use((req,res,next)=>{
       res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});
@@ -78,11 +101,11 @@ export function createRemotePlatform(options={}){
     app.get(REMOTE_BRAND.logoPath,(_req,res)=>res.set({'Cache-Control':'public, max-age=3600','Access-Control-Allow-Origin':'*'}).type('image/png').sendFile(path.join(sourceDirectory,'abit-remote-ar.png')));
     app.get(brandIconAliases,(_req,res)=>res.set('Access-Control-Allow-Origin','*').redirect(308,REMOTE_BRAND.logoPath));
     auth.install(app);
-    proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>auth.authenticateDashboard(req),tlsCa:options.tlsCa});
+    proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>authenticateDashboard(req),tlsCa:options.tlsCa});
     if(options.meshAgentBaseUrl){
       agentProxy=createAgentProxy({publicUrl,meshAgentBaseUrl:options.meshAgentBaseUrl,tlsCa:options.tlsCa});
       app.use(async(req,res,next)=>{
-        if(agentProxy.matchesHttp(req)&&!await auth.authenticateDashboard(req))return agentProxy.middleware(req,res,next);
+        if(agentProxy.matchesHttp(req)&&!await authenticateDashboard(req))return agentProxy.middleware(req,res,next);
         next();
       });
     }
@@ -91,7 +114,7 @@ export function createRemotePlatform(options={}){
     const api=express.Router();
     api.use(async(req,res,next)=>{
       try{
-        const ctx=await auth.authenticateDashboard(req);
+        const ctx=await authenticateDashboard(req);
         if(!ctx)return res.status(401).json({error:{code:'AUTH_REQUIRED',message:'Sign in to ABiT Remote'}});
         if(req.headers['x-abit-session']&&req.headers['x-abit-session']!==ctx.sessionId)return res.status(401).json({error:{code:'SESSION_CHANGED',message:'This browser changed accounts. Reload to continue with the selected account.'}});
         req.abitPrincipal=ctx;next();
@@ -121,7 +144,7 @@ export function createRemotePlatform(options={}){
       let mcp,transport;
       try{
         const ctx=req.abitPrincipal;
-        mcp=createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,nativeBridge});
+        mcp=createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,nativeBridge,requireWorkIdentity});
         transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
         res.on('close',()=>{transport.close().catch(()=>{});mcp.close().catch(()=>{});});
         await mcp.connect(transport);
@@ -132,9 +155,9 @@ export function createRemotePlatform(options={}){
     app.get('/assets/app.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-ui.js')));
     app.get('/assets/connect.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-connect.js')));
     app.get('/connect',async(req,res)=>{
-      const principal=await auth.authenticateDashboard(req);
+      const principal=await authenticateDashboard(req);
       res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
-      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),googleEnabled:Boolean(options.googleClientId||options.entra)}));
+      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing)}));
     });
     for(const [route,filename,key] of [
       ['/install/windows.ps1','abit-connect-windows.ps1','installer'],
@@ -149,7 +172,7 @@ export function createRemotePlatform(options={}){
         .type('application/zip').send(nodeArchiveBytes);
     });
     app.get('/',async(req,res)=>{
-      if(!await auth.authenticateDashboard(req))return res.redirect(303,'/login');
+      if(!await authenticateDashboard(req))return res.redirect(303,'/login');
       res.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
       res.sendFile(path.join(sourceDirectory,'abit-remote-ui.html'));
     });
@@ -166,7 +189,7 @@ export function createRemotePlatform(options={}){
     const server=http.createServer(app);
     server.on('upgrade',async(req,socket,head)=>{
       try{
-        if(agentProxy?.matchesUpgrade(req)&&!await auth.authenticateDashboard(req)){await agentProxy.upgrade(req,socket,head);return;}
+        if(agentProxy?.matchesUpgrade(req)&&!await authenticateDashboard(req)){await agentProxy.upgrade(req,socket,head);return;}
         if(!await proxy.upgrade(req,socket,head))socket.destroy();
       }catch{socket.destroy();}
     });
@@ -193,16 +216,17 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     requiredGroupIds:(process.env.ABIT_ENTRA_REQUIRED_GROUP_IDS||'').split(',').map(value=>value.trim()).filter(Boolean),
     upnDomains:(process.env.ABIT_ENTRA_UPN_DOMAINS||'abitcons.com').split(',').map(value=>value.trim()).filter(Boolean)
   }:undefined;
+  const {ad,adGoogleMigration}=adOptionsFromEnvironment(process.env);
   const devicePairingRelease=process.env.ABIT_DEVICE_PAIRING_ENABLED==='1'?await loadDevicePairingRelease({
     publicUrl,runtimeDirectory:process.env.ABIT_RUNTIME_DIR,meshConfigPath:process.env.ABIT_MESH_CONFIG,
-    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,entra,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,entra,ad,adGoogleMigration,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
   }):undefined;
   const platform=createRemotePlatform({
     publicUrl,devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
-    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,ad,adGoogleMigration,
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],

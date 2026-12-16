@@ -287,3 +287,24 @@ test('routed Mesh protocol numbers retain native text coercion while binary payl
   assert.throws(()=>socket.send(throwingPayload),error=>error===underlyingError);
   assert.equal(calls.length,before);
 });
+
+test('ending one work identity closes only its native desktop sessions',async t=>{
+  const ended=[];
+  const makeContext=name=>({userId:'user/console/'+name,meshCookie:'fixture-cookie-'+name});
+  const alice=makeContext('alice'),bob=makeContext('bob');
+  const service={permittedDevice:async(context,id,operation)=>operation({identity:{_id:context.userId}},{_id:id,conn:1,agent:{caps:1}})};
+  const bridge=new NativeDesktopBridge({service,meshBaseUrl:'https://mesh.example/console/',driverFactory:async({ctx:owner})=>({
+    osSession:{...fixtureSession},permissions:async()=>({view:true,input:true}),
+    capture:async()=>({width:800,height:600,mimeType:'image/jpeg',data:Buffer.from(owner.userId)}),
+    send:async()=>{},close:async()=>{ended.push(owner.userId);}
+  })});
+  t.after(()=>bridge.close());
+  const a=await bridge.action(alice,{device_id:deviceId,action:'open',os_session_id:1});
+  const b=await bridge.action(bob,{device_id:deviceId,action:'open',os_session_id:1});
+  assert.equal(await bridge.closeOwner(alice.userId),1);
+  assert.deepEqual(ended,[alice.userId]);
+  await assert.rejects(bridge.action(alice,{device_id:deviceId,action:'snapshot',session_id:a.sessionId}),hasCode('DESKTOP_SESSION_DENIED'));
+  const stillOpen=await bridge.action(bob,{device_id:deviceId,action:'snapshot',session_id:b.sessionId});
+  assert.equal(stillOpen.sessionId,b.sessionId);
+  assert.equal(await bridge.closeOwner(alice.userId),0);
+});

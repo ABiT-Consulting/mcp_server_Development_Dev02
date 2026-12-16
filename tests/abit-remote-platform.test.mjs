@@ -5,7 +5,7 @@ import {gzipSync} from 'node:zlib';
 import {mkdtempSync,rmSync} from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
+import {createRemotePlatform,adOptionsFromEnvironment} from '../src/abit-remote-platform.mjs';
 import {createConsoleProxy} from '../src/abit-console-proxy.mjs';
 import {WINDOWS_NODE_ARCHIVE} from '../src/abit-device-pairing-release.mjs';
 import {WebSocket,WebSocketServer} from 'ws';
@@ -30,6 +30,7 @@ async function fixture(options={}){
     requireDashboardCsrf(req){if(req.headers['x-csrf-token']!=='fixture-csrf'||req.headers.origin!==publicUrl)throw Object.assign(new Error('Bad CSRF'),{code:'CSRF_INVALID',status:403});},
     close(){}
   };
+  if(options.requireWorkIdentity)auth.requireWorkIdentity=options.requireWorkIdentity;
   const meshFactory=ctx=>({
     async connect(){return {_id:ctx.userId};},
     async listDevices(){return ctx.userId.endsWith('/alice')?[{_id:'node/console/one',name:'Test device',meshid:'mesh/console/qa',osdesc:'Windows 2022',conn:1,agent:{id:4}}]:[];},
@@ -302,4 +303,76 @@ test('public Node mirror serves only captured verified bytes at its exact versio
   const missing=await fixture();
   try{assert.equal((await fetch(missing.publicUrl+WINDOWS_NODE_ARCHIVE.route)).status,404);}
   finally{await missing.close();}
+});
+
+const adEnvironmentFixture={
+  ABIT_AD_ENABLED:'1',ABIT_AD_REALM:'COMPANY.EXAMPLE',ABIT_AD_UPN_SUFFIX:'company.example',
+  ABIT_AD_DC_HOSTNAME:'dc.company.example',ABIT_AD_SEARCH_BASE:'DC=company,DC=example',
+  ABIT_AD_DOMAIN_SID:'S-1-5-21-1-2-3',ABIT_AD_NETBIOS_DOMAIN:'COMPANY',
+  ABIT_AD_REQUIRED_GROUP_SIDS:'S-1-5-21-1-2-3-513'
+};
+test('AD startup configuration fails closed for partial or ambiguous provider flags',()=>{
+  assert.deepEqual(adOptionsFromEnvironment({}),{ad:undefined,adGoogleMigration:false});
+  const enabled=adOptionsFromEnvironment(adEnvironmentFixture);
+  assert.equal(enabled.ad.realm,'COMPANY.EXAMPLE');
+  assert.deepEqual(enabled.ad.requiredGroupSids,['S-1-5-21-1-2-3-513']);
+  assert.equal(enabled.adGoogleMigration,false);
+  assert.equal(adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_GOOGLE_MIGRATION:'1'}).adGoogleMigration,true);
+  assert.equal(adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_GOOGLE_MIGRATION:'0'}).adGoogleMigration,false);
+  for(const flag of ['', 'true', 'yes', '0', undefined]){
+    assert.throws(()=>adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_ENABLED:flag}),/ABIT_AD_ENABLED/);
+  }
+  assert.throws(()=>adOptionsFromEnvironment({ABIT_AD_REALM:'COMPANY.EXAMPLE'}),/ABIT_AD_ENABLED/);
+  assert.throws(()=>adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_GOOGLE_MIGRATION:'true'}),/ABIT_AD_GOOGLE_MIGRATION/);
+  assert.throws(()=>adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_REQUIRED_GROUP_SIDS:''}),/configuration is invalid/);
+  assert.throws(()=>adOptionsFromEnvironment({...adEnvironmentFixture,ABIT_AD_DC_HOSTNAME:'outside.example'}),/configuration is invalid/);
+});
+test('gateway passes the reviewed AD policy to its actual sign-in page and exposes Google only in explicit migration',async()=>{
+  const ad=adOptionsFromEnvironment(adEnvironmentFixture).ad;
+  for(const migration of [false,true]){
+    const port=await reservePort(),publicUrl='http://127.0.0.1:'+port;
+    const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-ad-platform-'));
+    let platform;
+    try{
+      platform=createRemotePlatform({publicUrl,runtimeDirectory:runtime,ad,adGoogleMigration:migration,
+        googleClientId:migration?'1234567890-platform-fixture.apps.googleusercontent.com':undefined});
+      await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
+      const response=await fetch(publicUrl+'/login');
+      assert.equal(response.status,200);
+      const html=await response.text();
+      assert.match(html,/Use your own ABiT Windows Active Directory account/);
+      assert.match(html,/Windows account password/);
+      assert.match(html,/src="\/assets\/ar-logo\.png"/);
+      assert.equal(html.includes('action="/login/google"'),migration);
+      assert.doesNotMatch(html,/name="token"|Continue with Microsoft|Sign in with an administrator account/);
+    }finally{if(platform)await platform.close();rmSync(runtime,{recursive:true,force:true});}
+  }
+});
+
+test('directory status denial blocks every MCP tool and dashboard action before device work',async()=>{
+  let admitted=true,work=0;
+  const f=await fixture({requireWorkIdentity:async context=>{
+    assert.equal(context.userId,'user/console/alice');
+    if(!admitted)throw Object.assign(new Error('Company account is unavailable'),{code:'WORK_IDENTITY_DENIED',status:403});
+    return {expiresAt:Math.floor(Date.now()/1000)+300};
+  }});
+  try{
+    f.platform.service.listDevices=async()=>{work++;return[];};
+    f.platform.service.submitShell=async()=>{work++;return{unexpected:true};};
+    assert.equal((await rpc(f,'alice','list_devices')).body.result.isError,undefined);
+    assert.equal(work,1);
+    admitted=false;
+    for(const [name,args] of [
+      ['who_am_i',{}],['list_devices',{}],['list_jobs',{}],
+      ['run_shell',{device_id:'node/console/one',request_id:'denied-operation-1',command:'hostname'}],
+      ['browser_action',{device_id:'node/console/one',request_id:'denied-operation-2',client_id:'qa',environment_id:'fixture',action:'open',options:{url:'https://example.test'}}]
+    ]){
+      const denied=await rpc(f,'alice',name,args);
+      assert.equal(denied.body.result.isError,true,name);
+      assert.equal(denied.result.error.code,'WORK_IDENTITY_DENIED',name);
+    }
+    const api=await fetch(f.publicUrl+'/api/jobs',{method:'POST',headers:{'x-test-account':'alice','x-csrf-token':'fixture-csrf',Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify({device_id:'node/console/one',request_id:'denied-operation-3',command:'hostname'})});
+    assert.equal(api.status,403);
+    assert.equal(work,1,'No denied operation may reach the device service');
+  }finally{await f.close();}
 });

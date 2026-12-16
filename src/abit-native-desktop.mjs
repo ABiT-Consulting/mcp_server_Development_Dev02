@@ -433,6 +433,12 @@ export class NativeDesktopBridge {
       }
     });
   }
+  async closeOwner(userId){
+    if(typeof userId!=='string'||!userId)return 0;
+    const sessions=[...this.#sessions.values()].filter(session=>session.ownerId===userId);
+    await Promise.allSettled(sessions.map(session=>this.#drop(session)));
+    return sessions.length;
+  }
   async close(){await Promise.allSettled([...this.#sessions.values()].map(session=>this.#drop(session)));}
   register({register,ctx,device}){
     register('native_desktop_action','Prototype: operate the selected device through its authenticated native-agent desktop. List OS sessions first and supply the observed os_session_id when opening a Windows target. No other user is selected automatically. Open is view-only by default. Read the returned image; input requires that exact account/device/session/frame, unchanged pixels and a fresh frame. Input receipt means sent, not verified success. Unavailable native capture returns an explicit error; no local gateway desktop fallback.',{

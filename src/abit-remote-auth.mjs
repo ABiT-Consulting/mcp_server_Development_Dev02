@@ -196,6 +196,16 @@ export function createRemoteAuth({
     if (configuredRedirects.has(value)) return true;
     return development && LOOPBACK.has(url.hostname) && (url.protocol === 'http:' || url.protocol === 'https:');
   }
+  function consentRedirect(client, redirectUri) {
+    if (!client || !Array.isArray(client.redirect_uris) || !client.redirect_uris.includes(redirectUri) || !redirectAllowed(redirectUri)) return null;
+    return new URL(redirectUri);
+  }
+  function formCsp(callbackOrigin) {
+    const targets = ["'self'"];
+    if (googleClientId) targets.push('https://accounts.google.com');
+    if (callbackOrigin && callbackOrigin !== origin && !targets.includes(callbackOrigin)) targets.push(callbackOrigin);
+    return "default-src 'none'; style-src 'unsafe-inline'; form-action " + targets.join(' ') + "; frame-ancestors 'none'; base-uri 'none'";
+  }
   function sessionRecord(req) {
     const raw = cookie(req, sessionCookie);
     if (!raw) return null;
@@ -432,7 +442,7 @@ export function createRemoteAuth({
     const forms = express.Router();
     forms.use(['/login', '/consent', '/logout', '/mfa/setup', '/mfa/cancel', '/setup', '/api/setup/approve', GOOGLE_CALLBACK], (req, res, next) => {
       // Native form POSTs serialize Origin as null under no-referrer; preserve it for same-origin CSRF checks.
-      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'" + (googleClientId ? ' https://accounts.google.com' : '') + "; frame-ancestors 'none'; base-uri 'none'" });
+      res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': formCsp() });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
     google?.install(forms);
@@ -507,9 +517,11 @@ export function createRemoteAuth({
         const bound = db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND sid IS NULL').run(session.sid, row.request_hash);
         if (bound.changes !== 1) return safeError(res, 403, 'Authorization request is already bound.');
       }
-      const client = clientsStore.getClient(row.client_id);
-      if (!client) return safeError(res, 400, 'Client is unavailable.');
-      const params = JSON.parse(row.params), csrf = dashboardCsrf(req);
+      const client = clientsStore.getClient(row.client_id), params = JSON.parse(row.params);
+      const target = consentRedirect(client, params.redirectUri);
+      if (!target) return safeError(res, 403, 'Authorization callback is unavailable.');
+      const csrf = dashboardCsrf(req);
+      res.set('Content-Security-Policy', formCsp(target.origin));
       res.type('html').send(page('Connect an AI client', '<p>Signed in as <strong>' + escapeHtml(session.display_name) + '</strong></p><p>' + escapeHtml(session.email) +
         '</p><p>Client: <strong>' + escapeHtml(client.client_name) + '</strong></p><p>Access: tools on devices permitted to this account.</p><p class="detail">Resource: ' + escapeHtml(resource) +
         '<br>Return address: ' + escapeHtml(params.redirectUri) + '</p><form method="post" action="/consent"><input type="hidden" name="request" value="' + request +
@@ -522,7 +534,8 @@ export function createRemoteAuth({
       if (typeof request !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(request)) return safeError(res, 400, 'Invalid authorization request.');
       const row = db.prepare('SELECT * FROM auth_requests WHERE request_hash=?').get(sha(request));
       if (!row || row.used || row.expires_at <= time() || row.sid !== session.sid) return safeError(res, 403, 'Authorization request is unavailable for this session.');
-      const params = JSON.parse(row.params), target = new URL(params.redirectUri);
+      const params = JSON.parse(row.params), target = consentRedirect(clientsStore.getClient(row.client_id), params.redirectUri);
+      if (!target) return safeError(res, 403, 'Authorization callback is unavailable.');
       if (params.state) target.searchParams.set('state', params.state);
       if (!['allow', 'deny'].includes(req.body.decision)) return safeError(res, 400, 'Choose Allow or Deny.');
       const code = 'ar_code_' + random();
@@ -539,6 +552,7 @@ export function createRemoteAuth({
       if (!accepted) return safeError(res, 403, 'Authorization request was already used.');
       if (req.body.decision === 'deny') target.searchParams.set('error', 'access_denied');
       else target.searchParams.set('code', code);
+      res.set('Content-Security-Policy', formCsp(target.origin));
       res.redirect(303, target.href);
     });
     forms.post('/logout', (req, res) => {

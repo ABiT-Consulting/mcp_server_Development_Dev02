@@ -303,6 +303,120 @@ test('explicit denial and consent replay issue no authorization code', async t =
   assert.equal((await f.call('/consent', { method: 'POST', jar, form: { csrf: p.csrf, request: p.request, decision: 'allow' } })).status, 403);
 });
 
+test('consent policies permit only the active registered callback origin for both decisions', async t => {
+  for (const googleEnabled of [false, true]) for (const decision of ['allow', 'deny']) {
+    await t.test((googleEnabled ? 'Google enabled ' : 'Local sign-in ') + decision, async t => {
+      const callback = 'https://chatgpt.com/connector/oauth/consent_policy_fixture';
+      const unselected = 'https://unselected.example.invalid/callback';
+      const f = await fixture(t, {
+        publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [callback, unselected],
+        googleClientId: googleEnabled ? '123456789-syntheticclient.apps.googleusercontent.com' : undefined,
+        googleMesh: { begin() { throw new Error('No external Google call expected'); }, complete() { throw new Error('No external Google call expected'); } }
+      });
+      const jar = new Map(), client = await register(f, { redirect_uris: [callback, unselected] });
+      const base = (await f.call('/login')).headers.get('content-security-policy');
+      assert.equal(base, googleEnabled
+        ? "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'"
+        : "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+      await login(f, jar);
+      const p = await pending(f, jar, client), page = await f.call(p.path, { jar });
+      const consentPolicy = page.headers.get('content-security-policy');
+      const directives = policy => policy.split(';').map(value => value.trim());
+      const formTargets = policy => directives(policy).find(value => value.startsWith('form-action ')).split(/\s+/).slice(1);
+      assert.deepEqual(formTargets(consentPolicy), [...formTargets(base), 'https://chatgpt.com']);
+      assert.deepEqual(directives(consentPolicy).filter(value => !value.startsWith('form-action ')), directives(base).filter(value => !value.startsWith('form-action ')));
+      assert.ok(!consentPolicy.includes('unselected.example.invalid'));
+      const result = await approve(f, jar, p, decision);
+      assert.equal(result.response.headers.get('content-security-policy'), consentPolicy);
+      const target = new URL(result.response.location);
+      assert.equal(target.origin + target.pathname, callback);
+      assert.equal(target.searchParams.get('state'), 'fixture-state');
+      if (decision === 'allow') assert.equal((await exchange(f, p, result.code)).status, 200);
+      else { assert.equal(result.code, null); assert.equal(result.error, 'access_denied'); }
+      for (const path of ['/login', '/mfa/setup', '/setup']) {
+        assert.equal((await f.call(path, { jar })).headers.get('content-security-policy'), base, path);
+      }
+      const badLogout = await f.call('/logout', { method: 'POST', jar, form: { csrf: 'invalid' } });
+      assert.equal(badLogout.status, 403);
+      assert.equal(badLogout.headers.get('content-security-policy'), base);
+    });
+  }
+});
+
+test('invalid consent submissions retain the base policy and cannot replace stored OAuth state or callback', async t => {
+  const callback = 'https://chatgpt.com/connector/oauth/consent_guard_fixture';
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [callback] });
+  const jar = new Map(), client = await register(f, { redirect_uris: [callback] });
+  await login(f, jar);
+  const base = (await f.call('/login')).headers.get('content-security-policy');
+  const p = await pending(f, jar, client), form = { request: p.request, csrf: p.csrf, decision: 'allow' };
+  const other = new Map();
+  await login(f, other, 'bob');
+  const otherSession = await f.call('/session', { jar: other });
+  const denied = [
+    await f.call('/consent', { method: 'POST', jar, form, headers: { Origin: 'https://evil.example.invalid' } }),
+    await f.call('/consent', { method: 'POST', jar, form: { ...form, csrf: 'wrong' } }),
+    await f.call('/consent', { method: 'POST', jar, form: { ...form, request: randomBytes(32).toString('base64url') } }),
+    await f.call('/consent', { method: 'POST', jar: other, form: { ...form, csrf: otherSession.data.csrf } }),
+    await f.call(p.path, { jar: other })
+  ];
+  for (const result of denied) {
+    assert.equal(result.status, 403);
+    assert.equal(result.location, null);
+    assert.equal(result.headers.get('content-security-policy'), base);
+  }
+  const database = new DatabaseSync(f.options.dbPath, { readOnly: true });
+  try {
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM auth_codes').get().count, 0);
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM auth_grants').get().count, 0);
+    assert.equal(database.prepare('SELECT used FROM auth_requests').get().used, 0);
+  } finally { database.close(); }
+  const result = await f.call('/consent', { method: 'POST', jar, form: { ...form, state: 'attacker-state', redirect_uri: 'https://evil.example.invalid/callback' } });
+  assert.equal(result.status, 303);
+  const target = new URL(result.location);
+  assert.equal(target.origin + target.pathname, callback);
+  assert.equal(target.searchParams.get('state'), 'fixture-state');
+  assert.ok(!result.headers.get('content-security-policy').includes('evil.example.invalid'));
+  const replay = await f.call('/consent', { method: 'POST', jar, form });
+  assert.equal(replay.status, 403);
+  assert.equal(replay.headers.get('content-security-policy'), base);
+});
+
+test('consent rechecks current registration and exact allowlist before policy expansion or code issuance', async t => {
+  for (const change of ['allowlist removal', 'client removal', 'registered redirect removal']) {
+    await t.test(change, async t => {
+      const callback = 'https://chatgpt.com/connector/oauth/consent_revocation_fixture';
+      const other = 'https://unselected.example.invalid/callback';
+      const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [callback, other] });
+      const jar = new Map(), client = await register(f, { redirect_uris: [callback, other] });
+      await login(f, jar);
+      const base = (await f.call('/login')).headers.get('content-security-policy');
+      const p = await pending(f, jar, client);
+      if (change === 'allowlist removal') { f.options.allowedRedirectUris = [other]; f.restart(); }
+      else {
+        const database = new DatabaseSync(f.options.dbPath);
+        try {
+          if (change === 'client removal') database.prepare('DELETE FROM auth_clients WHERE client_id=?').run(client.client_id);
+          else database.prepare('UPDATE auth_clients SET metadata=? WHERE client_id=?').run(JSON.stringify({ ...client, redirect_uris: [other] }), client.client_id);
+        } finally { database.close(); }
+      }
+      const page = await f.call(p.path, { jar });
+      const submitted = await f.call('/consent', { method: 'POST', jar, form: { request: p.request, csrf: p.csrf, decision: 'allow' } });
+      for (const result of [page, submitted]) {
+        assert.equal(result.status, 403);
+        assert.equal(result.location, null);
+        assert.equal(result.headers.get('content-security-policy'), base);
+      }
+      const database = new DatabaseSync(f.options.dbPath, { readOnly: true });
+      try {
+        assert.equal(database.prepare('SELECT COUNT(*) AS count FROM auth_codes').get().count, 0);
+        assert.equal(database.prepare('SELECT COUNT(*) AS count FROM auth_grants').get().count, 0);
+        assert.equal(database.prepare('SELECT used FROM auth_requests').get().used, 0);
+      } finally { database.close(); }
+    });
+  }
+});
+
 test('production registration is exact-HTTPS allowlisted and cookies are Secure', async t => {
   const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: ['https://client.example.invalid/callback'] });
   for (const redirect of ['http://127.0.0.1:48999/callback', 'https://unknown.example.invalid/callback', 'https://client.example.invalid/callback/extra', 'https://client.example.invalid/callback#fragment']) {

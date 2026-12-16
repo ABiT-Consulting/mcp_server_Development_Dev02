@@ -462,3 +462,117 @@ catch{
   Assert-True (-not $_.Exception.Data['AbitNodeTransportFailure']) 'Non-transport error was marked for retry'
 }
 `));
+
+
+const bootstrapPrelude='$bootstrap='+quoted(path.join(root,'scripts','abit-device-bootstrap.ps1'))+'\n$testNode='+quoted(process.execPath)+'\n';
+
+test('Windows bootstrap passes an explicit native install path as one argument with uppercase environment keys',windows,t=>run(t,bootstrapPrelude+String.raw`
+$programData=Join-Path $Fixture 'ProgramData'
+New-AbitPrivateDirectory $programData
+$env:ProgramData=$programData
+$agent=Join-Path $Fixture 'argument-observer.exe'
+Add-Type -OutputAssembly $agent -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Text;
+public static class ArgumentObserver {
+  public static int Main(string[] args) {
+    Console.WriteLine("ARGC="+args.Length);
+    foreach (string arg in args) Console.WriteLine("ARG="+Convert.ToBase64String(Encoding.UTF8.GetBytes(arg)));
+    bool upper=false, mixed=false;
+    foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables()) {
+      string key=(string)entry.Key;
+      if (String.Equals(key,"PROGRAMFILES",StringComparison.Ordinal)) upper=true;
+      if (String.Equals(key,"ProgramFiles",StringComparison.Ordinal)) mixed=true;
+    }
+    Console.WriteLine("UPPER="+upper);
+    Console.WriteLine("MIXED="+mixed);
+    return 0;
+  }
+}
+'@
+$nativeFolder=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+[Environment]::SetEnvironmentVariable('ProgramFiles',$null,'Process')
+[Environment]::SetEnvironmentVariable('PROGRAMFILES',$nativeFolder,'Process')
+[Environment]::SetEnvironmentVariable('ProgramW6432',$nativeFolder,'Process')
+$keys=@([Environment]::GetEnvironmentVariables().Keys)
+Assert-True ($keys -ccontains 'PROGRAMFILES') 'Test did not reproduce uppercase PROGRAMFILES'
+Assert-True (-not ($keys -ccontains 'ProgramFiles')) 'Mixed-case ProgramFiles unexpectedly remained'
+$serviceName='ABiT Bootstrap Fixture '+[Guid]::NewGuid().ToString('N')
+$expected=Join-Path $nativeFolder $serviceName
+Assert-True (-not (Test-Path -LiteralPath $expected)) 'Synthetic service destination already exists'
+$pair=New-TestPair
+$settings=Join-Path $Fixture 'argument-observer.msh'
+[IO.File]::WriteAllText($settings,[Text.Encoding]::UTF8.GetString($pair.Settings)+[Environment]::NewLine+'meshServiceName='+$serviceName)
+$agentHash=(Get-FileHash -LiteralPath $agent -Algorithm SHA384).Hash
+$settingsHash=(Get-FileHash -LiteralPath $settings -Algorithm SHA384).Hash
+function Get-Command {param($Name,$CommandType) if($Name -cne 'node.exe'){throw 'Unexpected executable lookup'};return [pscustomobject]@{Source=$testNode}}
+function Get-CimInstance {param($ClassName) if($ClassName -cne 'Win32_Service'){throw 'Unexpected CIM read'};return @()}
+try {
+  $null=& $bootstrap -AgentPath $agent -SettingsPath $settings -ExpectedSHA384 $agentHash -ExpectedSettingsSHA384 $settingsHash -PublicUrl 'https://mcp.abit.ai' -Install
+  throw 'Expected the no-service confirmation guard'
+} catch {
+  Assert-True ($_.Exception.Message.Contains('a single running service was not confirmed')) 'Bootstrap did not reach the expected no-service guard after the harmless child'
+}
+$stage=Join-Path $programData 'ABiT-Remote-Bootstrap'
+$lines=@([IO.File]::ReadAllLines((Join-Path $stage 'install.stdout.log')))
+Assert-True ($lines -contains 'ARGC=3') 'The native child did not receive exactly three arguments'
+$arguments=@($lines | Where-Object { $_.StartsWith('ARG=') } | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_.Substring(4))) })
+Assert-True ($arguments[0] -ceq '-fullinstall' -and $arguments[1] -ceq '--copy-msh=1') 'Existing native install switches changed'
+Assert-True ($arguments[2] -ceq ('--installPath='+$expected)) 'Spaces or quoting changed the exact native destination'
+Assert-True ($lines -contains 'UPPER=True' -and $lines -contains 'MIXED=False') 'The actual child did not retain the uppercase environment reproduction'
+Assert-True (-not (Test-Path -LiteralPath $expected)) 'The harmless native observer changed the real Program Files directory'
+Assert-True ((Get-Item -LiteralPath (Join-Path $stage 'install.stderr.log')).Length -eq 0) 'The native observer reported an unexpected error'
+`));
+
+test('Windows bootstrap rejects conflicting or reused native paths before launch and before ACL changes',windows,t=>run(t,bootstrapPrelude+String.raw`
+$tokens=$null;$parseErrors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($bootstrap,[ref]$tokens,[ref]$parseErrors)
+Assert-True ($parseErrors.Count -eq 0) 'Bootstrap parser errors'
+foreach($name in @('Get-MeshNativeProgramFiles','Get-MeshInstallDirectory','Get-VerifiedFile','Protect-MeshServiceState')){
+  $function=$ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
+  Assert-True ($function.Count -eq 1) 'Bootstrap function was not uniquely found'
+  Invoke-Expression $function[0].Extent.Text
+}
+function Assert-BootstrapFailure([string]$Text,[scriptblock]$Action){
+  try {$null=& $Action;throw 'Expected bootstrap path failure'}
+  catch {Assert-True ($_.Exception.Message.Contains($Text)) ('Wrong bootstrap guard: '+$_.Exception.Message)}
+}
+$known=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+[Environment]::SetEnvironmentVariable('ProgramW6432',$known,'Process')
+Assert-True ((Get-MeshNativeProgramFiles).Equals($known.TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase)) 'Native known-folder resolution changed'
+[Environment]::SetEnvironmentVariable('ProgramW6432',$Fixture,'Process')
+Assert-BootstrapFailure 'conflicts with the Windows known folder' {Get-MeshNativeProgramFiles}
+[Environment]::SetEnvironmentVariable('ProgramW6432',$known,'Process')
+$script:NativeParent=Join-Path $Fixture 'Native Program Files'
+New-AbitPrivateDirectory $script:NativeParent
+function Get-MeshNativeProgramFiles {return $script:NativeParent}
+$destination=Get-MeshInstallDirectory 'Mesh Agent'
+Assert-True ($destination -ceq (Join-Path $script:NativeParent 'Mesh Agent')) 'Default service target changed'
+Assert-True (-not (Test-Path -LiteralPath $destination)) 'Path resolution created the native target'
+New-AbitPrivateDirectory $destination
+Assert-BootstrapFailure 'already exists' {Get-MeshInstallDirectory 'Mesh Agent'}
+Write-AbitPrivateBytes (Join-Path $script:NativeParent 'Existing file') ([Text.Encoding]::UTF8.GetBytes('preserve'))
+Assert-BootstrapFailure 'already exists' {Get-MeshInstallDirectory 'Existing file'}
+Assert-BootstrapFailure 'Unsupported service installation directory' {Get-MeshInstallDirectory '..\escape'}
+Assert-BootstrapFailure 'Unsupported service installation directory' {Get-MeshInstallDirectory 'Trailing '}
+$junction=Join-Path $Fixture 'Native junction'
+$null=New-Item -ItemType Junction -Path $junction -Value $script:NativeParent
+$originalParent=$script:NativeParent
+$script:NativeParent=$junction
+Assert-BootstrapFailure 'only regular directories' {Get-MeshInstallDirectory 'New service'}
+$script:NativeParent=$originalParent
+$destinationLink=Join-Path $script:NativeParent 'Linked service'
+$null=New-Item -ItemType Junction -Path $destinationLink -Value $Fixture
+Assert-BootstrapFailure 'already exists' {Get-MeshInstallDirectory 'Linked service'}
+$other=Join-Path $Fixture 'Different service'
+New-AbitPrivateDirectory $other
+$binary=Join-Path $other 'MeshAgent.exe'
+Write-AbitPrivateBytes $binary ([Text.Encoding]::UTF8.GetBytes('synthetic-native'))
+$hash=(Get-FileHash -LiteralPath $binary -Algorithm SHA384).Hash
+$before=(Get-Acl -LiteralPath $binary).Sddl
+$service=[pscustomobject]@{StartName='LocalSystem';PathName=('"'+$binary+'"')}
+Assert-BootstrapFailure 'does not match the verified target' {Protect-MeshServiceState $service $hash $Fixture $destination}
+Assert-True ((Get-Acl -LiteralPath $binary).Sddl -ceq $before) 'Unexpected native target ACL was changed'
+Assert-True (@(Get-ChildItem -LiteralPath $Fixture -Filter 'agent-acl-before-*.json').Count -eq 0) 'Unexpected target crossed the ACL mutation boundary'
+`));

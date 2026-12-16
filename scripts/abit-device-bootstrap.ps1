@@ -22,13 +22,35 @@ if ($env:OS -ne 'Windows_NT') { throw 'Use the Linux bootstrap helper on Linux.'
 if ($PublicUrl.Scheme -ne 'https' -or $PublicUrl.UserInfo -or $PublicUrl.Query -or $PublicUrl.Fragment -or $PublicUrl.AbsolutePath -ne '/') {
   throw 'PublicUrl must be the approved bare HTTPS origin.'
 }
+function Get-MeshNativeProgramFiles {
+  if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { throw 'Run the bootstrap from native Windows PowerShell.' }
+  $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+  if (-not $known -or $known -notmatch '^[A-Za-z]:\\' -or $known -match '[\x00-\x1f"<>|?*]' -or $known.Substring(2).Contains(':')) { throw 'The native Program Files directory could not be verified.' }
+  $known=[IO.Path]::GetFullPath($known).TrimEnd('\')
+  $native=[Environment]::GetEnvironmentVariable('ProgramW6432')
+  if ($native -and -not ([IO.Path]::GetFullPath($native).TrimEnd('\')).Equals($known,[StringComparison]::OrdinalIgnoreCase)) { throw 'The native Program Files environment conflicts with the Windows known folder.' }
+  return $known
+}
+function Get-MeshInstallDirectory([string]$ServiceName) {
+  if ($ServiceName -notmatch '^[A-Za-z0-9 _-]{1,80}$' -or $ServiceName -cne $ServiceName.Trim() -or -not $ServiceName.Trim()) { throw 'Unsupported service installation directory name.' }
+  $parent=Get-Item -LiteralPath (Get-MeshNativeProgramFiles) -Force
+  for ($current=$parent; $null -ne $current; $current=$current.Parent) {
+    if ($current -isnot [IO.DirectoryInfo] -or ($current.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'The native Program Files path must contain only regular directories.' }
+  }
+  $destination=Join-Path $parent.FullName $ServiceName
+  $existing=$null
+  try { $existing=Get-Item -LiteralPath $destination -Force -ErrorAction Stop }
+  catch [System.Management.Automation.ItemNotFoundException] {}
+  if ($null -ne $existing) { throw 'The native service directory already exists. Review its previous identity before installation.' }
+  return $destination
+}
 function Get-VerifiedFile([string]$Value,[string]$ExpectedHash) {
   $item=Get-Item -LiteralPath $Value
   if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Package inputs must be regular local files.' }
   if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA384).Hash -ne $ExpectedHash) { throw 'The package hash does not match the approved record.' }
   return $item.FullName
 }
-function Protect-MeshServiceState($Service,[string]$ExpectedHash,[string]$BackupDirectory) {
+function Protect-MeshServiceState($Service,[string]$ExpectedHash,[string]$BackupDirectory,[string]$ExpectedDirectory) {
   if ($Service.StartName -ne 'LocalSystem') { throw 'Review a non-System agent service before changing its state permissions.' }
   $command=$Service.PathName.Trim()
   if ($command -match '^"([^"\r\n]+\.exe)"(?:\s.*)?$') { $binaryPath=$matches[1] }
@@ -36,6 +58,7 @@ function Protect-MeshServiceState($Service,[string]$ExpectedHash,[string]$Backup
   else { throw 'The installed service executable path could not be verified.' }
   $binaryPath=Get-VerifiedFile $binaryPath $ExpectedHash
   $directory=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($binaryPath))
+  if (-not $directory.FullName.Equals($ExpectedDirectory,[StringComparison]::OrdinalIgnoreCase)) { throw 'The installed service directory does not match the verified target.' }
   $programDirectories=@($env:ProgramFiles,[Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
   if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $directory.Parent.FullName -notin $programDirectories) {
     throw 'The new service must own a dedicated regular directory directly below Program Files.'
@@ -136,6 +159,8 @@ $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Installing the native service requires an authorized elevated administrator session.' }
 if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME,'Install the verified Mesh native device service')) { return }
+$installName=if ($customName) { $customName } else { 'Mesh Agent' }
+$installDirectory=Get-MeshInstallDirectory $installName
 $stage=Join-Path $env:ProgramData 'ABiT-Remote-Bootstrap'
 if (Test-Path -LiteralPath $stage) { throw 'The private staging path already exists. Review its previous outcome before another installation.' }
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -154,10 +179,13 @@ Copy-Item -LiteralPath $agent -Destination $stagedAgent
 Copy-Item -LiteralPath $settingsFile -Destination $stagedSettings
 $null=Get-VerifiedFile $stagedAgent $ExpectedSHA384
 $null=Get-VerifiedFile $stagedSettings $ExpectedSettingsSHA384
-$process=Start-Process -FilePath $stagedAgent -WorkingDirectory $stage -ArgumentList @('-fullinstall','--copy-msh=1') -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stage 'install.stdout.log') -RedirectStandardError (Join-Path $stage 'install.stderr.log')
+# The legacy native runtime reads environment keys case-sensitively. Use the
+# verified known folder explicitly; quote the whole argument for Start-Process.
+$installArguments=@('-fullinstall','--copy-msh=1',('"--installPath='+$installDirectory+'"'))
+$process=Start-Process -FilePath $stagedAgent -WorkingDirectory $stage -ArgumentList $installArguments -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stage 'install.stdout.log') -RedirectStandardError (Join-Path $stage 'install.stderr.log')
 if ($process.ExitCode -ne 0) { throw 'The native installer failed. Inspect the private installation logs; do not retry an uncertain installation automatically.' }
 $installed=@(Find-MeshService)
 if ($installed.Count -ne 1 -or $installed[0].State -ne 'Running') { throw 'The installer returned, but a single running service was not confirmed. Inspect the service before retrying.' }
-$statePrivacy=Protect-MeshServiceState $installed[0] $ExpectedSHA384 $stage
+$statePrivacy=Protect-MeshServiceState $installed[0] $ExpectedSHA384 $stage $installDirectory
 if ((Get-Service -Name $installed[0].Name).Status -ne 'Running') { throw 'Agent state was protected but the service is no longer running; inspect its private logs.' }
 [pscustomobject]@{ StatePrivacy=$statePrivacy.StatePrivacy; AclBackup=$statePrivacy.AclBackup; Status='Installed'; Host=$env:COMPUTERNAME; ServiceRunning=$true; Identity=$installed[0].StartName; OnlineVerification='Pending in the authorized dashboard'; NodeServicePathVerification='Pending'; PrivateLogs=$stage }

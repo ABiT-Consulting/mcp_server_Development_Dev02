@@ -294,8 +294,9 @@ async function remoteRuntime(p) {
         fs.writeFileSync(descriptor, (p.shell === 'powershell' ? '\ufeff' : '') + p.command, 'utf8');
         fs.fsyncSync(descriptor);
       } finally { fs.closeSync(descriptor); }
+      // Scope the policy to this private generated script process; Group Policy still takes precedence.
       argumentsForShell = p.shell === 'node' ? [commandFile] : p.shell === 'powershell'
-        ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', commandFile]
+        ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', commandFile]
         : p.shell === 'cmd' ? ['/d', '/s', '/c', '""' + commandFile + '""'] : ['--noprofile', '--norc', commandFile];
     }
     const executable = p.shell === 'node' ? process.execPath : p.shell === 'powershell' ? 'powershell.exe' : p.shell === 'cmd' ? 'cmd.exe' : '/bin/bash';

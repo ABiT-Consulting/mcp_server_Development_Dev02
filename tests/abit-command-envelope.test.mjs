@@ -483,3 +483,75 @@ test('runtime resolution keeps staged file workers and their receipts on the pri
   assert.equal(cancel.status, 'completed');
   assert.equal(cancel.replayed, true);
 });
+
+
+test('staged PowerShell runs under a Restricted parent without changing persistent execution policies', { skip: !isWindows }, async t => {
+  const root = await fixture(t);
+  const parentPolicy = process.env.PSExecutionPolicyPreference;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PSEXECUTIONPOLICYPREFERENCE'));
+  env.PSExecutionPolicyPreference = 'Restricted';
+  const policySource = "$ProgressPreference='SilentlyContinue';$policy=[ordered]@{Effective=(Get-ExecutionPolicy).ToString()};foreach($entry in Get-ExecutionPolicy -List){$policy[$entry.Scope.ToString()]=$entry.ExecutionPolicy.ToString()};$policy | ConvertTo-Json -Compress";
+  const before = JSON.parse(await runtimeShellCommand(policySource, env));
+  if (before.MachinePolicy !== 'Undefined' || before.UserPolicy !== 'Undefined') {
+    t.skip('Group Policy controls execution; this test does not change or override it');
+    return;
+  }
+  assert.equal(before.Effective, 'Restricted');
+  assert.equal(before.Process, 'Restricted');
+  const probe = path.join(root, 'blocked-probe.ps1');
+  await fs.writeFile(probe, "Write-Output 'restricted-probe-must-not-run'\n");
+  const executable = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await assert.rejects(executeFile(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', probe], {
+    env, timeout: 15000, maxBuffer: 1048576, windowsHide: true
+  }), error => error.code === 1 && /PSSecurityException|UnauthorizedAccess/.test(error.stderr));
+  for (const exitCode of [0, 7]) {
+    const command = "[Console]::Out.WriteLine('policy-stdout-proof');[Console]::Error.WriteLine('policy-stderr-proof');" +
+      "$snapshot=& {" + policySource + "};[Console]::Out.WriteLine('POLICY='+$snapshot);exit " + exitCode;
+    const job = buildCommandEnvelope({ jobId: 'restricted-powershell-' + exitCode, command, shell: 'powershell', platform: 'win32', journalDirectory: root, staged: true, timeoutMs: 20000 });
+    const prepared = job.parsePrepare(await runtimeShellCommand(job.prepareCommand, env));
+    assert.equal(prepared.status, 'prepared', JSON.stringify(prepared));
+    for (const file of job.stagedFiles) {
+      const target = prepared.files.find(entry => entry.kind === file.kind);
+      await fs.writeFile(target.path, file.content, { mode: 0o600 });
+    }
+    const invoke = async key => job.parse(await runtimeShellCommand(job[key], env));
+    cleanup(root, async () => {
+      const state = await invoke('cancelCommand');
+      if (!terminal.has(state.status) && state.code !== 'NOT_FOUND') {
+        const deadline = Date.now() + 20000;
+        do {
+          const current = await invoke('statusCommand');
+          if (terminal.has(current.status)) return;
+          await new Promise(resolve => setTimeout(resolve, 150));
+        } while (Date.now() < deadline);
+        assert.fail('Restricted-parent worker did not finish during cleanup');
+      }
+    });
+    assert.equal((await invoke('command')).status, 'running');
+    let completed;
+    const deadline = Date.now() + 30000;
+    do {
+      completed = await invoke('statusCommand');
+      if (terminal.has(completed.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    } while (Date.now() < deadline);
+    assert.equal(completed.status, exitCode === 0 ? 'completed' : 'failed', JSON.stringify(completed));
+    assert.equal(completed.code, exitCode === 0 ? 'OK' : 'COMMAND_EXIT_NONZERO');
+    assert.equal(completed.exitCode, exitCode);
+    assert.match(completed.output, /policy-stdout-proof/);
+    assert.match(completed.output, /policy-stderr-proof/);
+    const snapshot = completed.output.match(/^POLICY=(\{[^\r\n]+\})/m);
+    assert.ok(snapshot, completed.output);
+    const childPolicy = JSON.parse(snapshot[1]);
+    assert.equal(childPolicy.Effective, 'Bypass');
+    assert.equal(childPolicy.Process, 'Bypass');
+    for (const scope of ['MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine']) assert.equal(childPolicy[scope], before[scope], scope);
+    await assert.rejects(fs.access(path.join(prepared.directory, 'command.ps1')), { code: 'ENOENT' });
+    const replay = await invoke('command');
+    assert.equal(replay.status, completed.status);
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.exitCode, exitCode);
+  }
+  assert.deepEqual(JSON.parse(await runtimeShellCommand(policySource, env)), before);
+  assert.equal(process.env.PSExecutionPolicyPreference, parentPolicy);
+});

@@ -541,8 +541,8 @@ test('consent policies permit only the active registered callback origin for bot
       const jar = new Map(), client = await register(f, { redirect_uris: [callback, unselected] });
       const base = (await f.call('/login')).headers.get('content-security-policy');
       assert.equal(base, googleEnabled
-        ? "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'"
-        : "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+        ? "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'"
+        : "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
       await login(f, jar);
       const p = await pending(f, jar, client), page = await f.call(p.path, { jar });
       const consentPolicy = page.headers.get('content-security-policy');

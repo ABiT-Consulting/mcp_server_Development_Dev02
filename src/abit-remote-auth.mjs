@@ -1,5 +1,6 @@
 import express from 'express';
 import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './abit-google-signin.mjs';
+import { remoteBrandHead, remoteBrandStyles, renderRemoteBrand } from './abit-remote-brand.mjs';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { createOwnerInvitation } from './abit-remote-invitation.mjs';
 import { createDevicePairing } from './abit-device-pairing.mjs';
@@ -228,7 +229,7 @@ export function createRemoteAuth({
     const targets = ["'self'"];
     if (googleClientId) targets.push('https://accounts.google.com');
     if (callbackOrigin && callbackOrigin !== origin && !targets.includes(callbackOrigin)) targets.push(callbackOrigin);
-    return "default-src 'none'; style-src 'unsafe-inline'; form-action " + targets.join(' ') + "; frame-ancestors 'none'; base-uri 'none'";
+    return "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action " + targets.join(' ') + "; frame-ancestors 'none'; base-uri 'none'";
   }
   function sessionRecord(req) {
     const raw = cookie(req, sessionCookie);
@@ -263,7 +264,7 @@ export function createRemoteAuth({
     return true;
   }
   function page(title, content) {
-    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + ' — ABiT Remote</title><style>body{font:16px system-ui;max-width:620px;margin:4rem auto;padding:0 1.2rem;color:#142238;background:#f5f7fb}main{background:white;border:1px solid #dbe2ed;border-radius:14px;padding:1.7rem}label{display:block;margin:1rem 0 .3rem}input{box-sizing:border-box;width:100%;padding:.7rem;border:1px solid #9aa8bb;border-radius:6px}button{margin:.8rem .5rem 0 0;padding:.7rem 1rem;border:0;border-radius:6px;background:#174ba0;color:white}a{color:#174ba0}.error{color:#a32020}.detail{overflow-wrap:anywhere;color:#4b5870}small{display:block;margin:.8rem 0}</style></head><body><main><h1>' + escapeHtml(title) + '</h1>' + content + '</main></body></html>';
+    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + remoteBrandHead + '<title>' + escapeHtml(title) + ' - ABiT Remote</title><style>' + remoteBrandStyles + 'body{font:16px system-ui;max-width:620px;margin:4rem auto;padding:0 1.2rem;color:#142238;background:#f5f7fb}main{background:white;border:1px solid #dbe2ed;border-radius:14px;padding:1.7rem}label{display:block;margin:1rem 0 .3rem}input{box-sizing:border-box;width:100%;padding:.7rem;border:1px solid #9aa8bb;border-radius:6px}button{margin:.8rem .5rem 0 0;padding:.7rem 1rem;border:0;border-radius:6px;background:#174ba0;color:white}a{color:#174ba0}.error{color:#a32020}.detail{overflow-wrap:anywhere;color:#4b5870}small{display:block;margin:.8rem 0}</style></head><body><main>' + renderRemoteBrand() + '<h1>' + escapeHtml(title) + '</h1>' + content + '</main></body></html>';
   }
   function showLogin(req, res, returnTo, message = '', status = 200) {
     cleanup();

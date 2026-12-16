@@ -39,6 +39,8 @@ DC_HOSTNAME = "devserver16.abitcons.com"
 MAX_LDIF_BYTES = 262144
 MAX_RESPONSE_BYTES = 524288
 PRINCIPAL = "host/abit-dev-linux.abitcons.com@ABITCONS.COM"
+# AD machine AS credentials use the computer account; kvno keeps the host service SPN.
+MACHINE_CLIENT_PRINCIPAL = "ABIT-DEV-LINUX$@ABITCONS.COM"
 REALM = "ABITCONS.COM"
 DC_ADDRESS = "192.168.1.198"
 CALLER_UID = 722237112
@@ -487,7 +489,7 @@ def directory_status(request, parent, deadline, command_runner=run_fixed, captur
             if value <= 0:
                 raise ValueError("unavailable")
             return value
-        if not command_runner([KINIT, "-F", "-P", "-l", "2m", "-k", "-t", KEYTAB, "-c", cache_name, PRINCIPAL],
+        if not command_runner([KINIT, "-F", "-P", "-l", "10m", "-k", "-t", KEYTAB, "-c", cache_name, MACHINE_CLIENT_PRINCIPAL],
                               environment, directory, remaining()):
             raise ValueError("unavailable")
         lookup = "userPrincipalName" in request

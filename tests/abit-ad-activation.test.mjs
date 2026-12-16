@@ -6,8 +6,10 @@ import {
   AD_RELEASE_POLICY, AD_REQUIRED_TESTS, AD_IDENTITY_AUTHORIZATION_FIELDS,
   buildAdTransition, parseAdReleaseArguments, validateAdTestEvidence,
   validateAdRollbackState, validateAdActivationEvidence, createAdAttemptReceipt,
-  summarizeAdIdentityState, AD_RECOVERY_IDENTITY, reviewAdRecoveryIdentity
+  summarizeAdIdentityState, AD_RECOVERY_IDENTITY, reviewAdRecoveryIdentity,
+  classifyAdHelperInstallation
 } from '../scripts/abit-ad-activate.mjs';
+import { AD_VERIFIER, AD_VERIFIER_FILES } from '../src/abit-ad-auth.mjs';
 
 // Pure release fixtures only. No prepare/activate/rollback execution, live files,
 // service commands, directory calls, root sockets or native-module patching.
@@ -453,4 +455,54 @@ test('recovery digest ignores activity, delivery challenges, hardware counters a
   reordered.otphkeys[0]=Object.fromEntries(Object.entries(reordered.otphkeys[0]).reverse());
   assert.deepEqual(reviewAdRecoveryIdentity(recoveryRows([reordered]),googleFixture()),baseline);
   assert.equal(baseline.realUserRecoverySignInVerified,false);
+});
+
+const PREVIOUS_HELPER_SHA256='e68b5f6c981daeca049a4233c04f8e1c9ff6d9e2ce67c2a3d998a19aaa6e4113';
+function installedHelperFixture(){
+  return [
+    {path:AD_VERIFIER.helper,exists:true,regular:true,uid:0,gid:0,mode:0o755,sha256:AD_VERIFIER.sha256},
+    ...AD_VERIFIER_FILES.map(item=>({path:item.path,exists:true,regular:true,uid:0,gid:0,mode:0o644,sha256:item.sha256}))
+  ];
+}
+test('protected-helper preparation distinguishes absent, exact current and the reviewed installed predecessor without changing evidence',()=>{
+  const current=installedHelperFixture(),previous=clone(current),absent=current.map(({path})=>({path,exists:false}));
+  previous[0].sha256=PREVIOUS_HELPER_SHA256;
+  assert.notEqual(AD_VERIFIER.sha256,PREVIOUS_HELPER_SHA256,'the reviewed correction must have a distinct helper pin');
+  for(const [observed,expected]of [[absent,'install'],[current,'current'],[previous,'upgrade']]){
+    const before=clone(observed);
+    assert.equal(classifyAdHelperInstallation(observed),expected);
+    assert.deepEqual(observed,before,'classification is read-only and cannot repair a partial installation');
+  }
+});
+test('protected-helper preparation rejects missing, duplicate, foreign or unsafe artifact metadata before offering an administrator action',()=>{
+  const mutations=[
+    a=>{a.pop();},a=>{a.push({...a[0]});},a=>{a[1]={...a[0]};},
+    a=>{a[0].path='/usr/local/libexec/unreviewed-helper';},
+    a=>{a[0].exists='true';},a=>{delete a[0].exists;},
+    a=>{a[0].regular=false;},a=>{delete a[0].regular;},
+    a=>{a[0].uid=722237112;},a=>{a[0].gid=722237112;},
+    a=>{a[0].mode=0o777;},a=>{a[1].mode=0o666;},
+    a=>{a[0].sha256=sha('unreviewed helper');},a=>{a[0].sha256=a[0].sha256.toUpperCase();},
+    a=>{a[1].sha256=sha('unreviewed unit');},
+    a=>{a[1]={path:a[1].path,exists:false};}
+  ];
+  for(const mutate of mutations){
+    const observed=installedHelperFixture();mutate(observed);const before=clone(observed);
+    assert.throws(()=>classifyAdHelperInstallation(observed),coded('AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION'));
+    assert.deepEqual(observed,before);
+  }
+  for(const invalid of [null,{},[],undefined]){
+    assert.throws(()=>classifyAdHelperInstallation(invalid),coded('AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION'));
+  }
+});
+test('protected-helper upgrade requires every unchanged unit and only the exact previously reviewed helper',()=>{
+  for(const mutate of [
+    a=>{a[0].sha256=sha('a different old helper');},
+    a=>{a[2].sha256=sha('same helper with different service');},
+    a=>{a[3]={path:a[3].path,exists:false};},
+    a=>{a[4].uid=722237112;},a=>{a[5].mode=0o600;}
+  ]){
+    const observed=installedHelperFixture();observed[0].sha256=PREVIOUS_HELPER_SHA256;mutate(observed);
+    assert.throws(()=>classifyAdHelperInstallation(observed),coded('AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION'));
+  }
 });

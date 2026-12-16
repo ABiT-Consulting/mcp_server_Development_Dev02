@@ -31,12 +31,18 @@ SYSTEMCTL = "/usr/bin/systemctl"
 TMPFILES = "/usr/bin/systemd-tmpfiles"
 KLIST = "/usr/bin/klist.mit"
 HOST_PRINCIPAL = "host/abit-dev-linux.abitcons.com@ABITCONS.COM"
+MACHINE_CLIENT_PRINCIPAL = "ABIT-DEV-LINUX$@ABITCONS.COM"
+PREVIOUS_INSTALL = {
+    "sourceCommit": "e64ded323f7c7a190a3fea624592958a756d1b54", "ciRunId": "11228",
+    "receipt": "/var/lib/abit-ad-install-11228-e64ded323f7c.json",
+    "helperSHA256": "e68b5f6c981daeca049a4233c04f8e1c9ff6d9e2ce67c2a3d998a19aaa6e4113",
+}
 SOCKETS = ("abit-ad-verify-tgt.socket", "abit-ad-status.socket")
 SOCKET_PATHS = ("/run/abit-ad-verifier.sock", "/run/abit-ad-status.sock")
 MANIFEST_FINALIZED = True
 ARTIFACTS = (
     {"source": "scripts/abit-ad-verify-tgt.py", "path": "/usr/local/libexec/abit-ad-verify-tgt", "mode": 0o755,
-     "sha256": "e68b5f6c981daeca049a4233c04f8e1c9ff6d9e2ce67c2a3d998a19aaa6e4113"},
+     "sha256": "eb8b518d59b075e0657fbd3a9fc2cd247b124423f9dc527344ef1b0e87897790"},
     {"source": "scripts/abit-ad-verify-tgt.socket", "path": "/etc/systemd/system/abit-ad-verify-tgt.socket", "mode": 0o644,
      "sha256": "0e0b3b569dd6fdbb74cd0dc7f95b91629a17c23375e48822f87f34bc5c3cc145"},
     {"source": "scripts/abit-ad-verify-tgt@.service", "path": "/etc/systemd/system/abit-ad-verify-tgt@.service", "mode": 0o644,
@@ -48,6 +54,8 @@ ARTIFACTS = (
     {"source": "scripts/abit-ad-verifier.tmpfiles", "path": "/etc/tmpfiles.d/abit-ad-verifier.conf", "mode": 0o644,
      "sha256": "02e3ddcae62e76abf2b4cb6dedba391887492d0c9be9f079eb1c3a8f9c85b2a7"},
 )
+PREVIOUS_ARTIFACTS = tuple(dict(item, sha256=PREVIOUS_INSTALL["helperSHA256"]) if index == 0 else dict(item)
+                           for index, item in enumerate(ARTIFACTS))
 REQUIRED_TESTS = (
     "tests/abit-ad-auth.test.mjs", "tests/abit-ad-authorization.test.mjs",
     "tests/abit-ad-native.test.mjs", "tests/abit-ad-signin.test.mjs",
@@ -136,7 +144,7 @@ def root_parents(filename):
 def root_file(filename, expected_hash=None, expected_mode=None, executable=False):
     root_parents(filename)
     info = pathlib.Path(filename).lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == 0 and not info.st_mode & 0o022,
             "UNTRUSTED_ROOT_FILE")
     if expected_mode is not None:
         require(stat.S_IMODE(info.st_mode) == expected_mode, "ROOT_FILE_MODE_MISMATCH")
@@ -223,6 +231,58 @@ def create_exact_file(target, data, mode):
             pass
 
 
+
+def replace_exact_file(target, data, mode, old_hash):
+    """Replace only the reviewed old helper; all service units remain unchanged."""
+    require(str(target) == ARTIFACTS[0]["path"] and mode == ARTIFACTS[0]["mode"] and
+            old_hash == PREVIOUS_INSTALL["helperSHA256"] and sha256(data) == ARTIFACTS[0]["sha256"],
+            "EXACT_HELPER_UPGRADE_REQUIRED")
+    root_file(target, old_hash, mode)
+    temporary = pathlib.Path(str(target) + ".abit-ad-upgrade-" + str(os.getpid()) + ".tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, mode)
+        root_file(target, old_hash, mode)
+        os.replace(temporary, target)
+        root_file(target, ARTIFACTS[0]["sha256"], mode)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def verified_prior_install():
+    filename = pathlib.Path(PREVIOUS_INSTALL["receipt"])
+    root_parents(filename)
+    data = safe_read(filename, 1048576, owner=0, mode=0o600)
+    value = json.loads(data)
+    require(value.get("schema") == 1 and value.get("phase") == "installed_verified" and
+            value.get("action") == "install" and value.get("sourceCommit") == PREVIOUS_INSTALL["sourceCommit"] and
+            value.get("ciRunId") == PREVIOUS_INSTALL["ciRunId"] and
+            value.get("artifactManifest") == list(PREVIOUS_ARTIFACTS) and
+            value.get("keytabMetadataUnchanged") is True and
+            value.get("applicationServicesRestarted") is False and value.get("mutationAttempted") is True,
+            "EXACT_PRIOR_INSTALL_RECEIPT_REQUIRED")
+    return {"path": str(filename), "sha256": sha256(data),
+            "sourceCommit": value["sourceCommit"], "ciRunId": value["ciRunId"]}
+
+
+def wait_for_helpers():
+    deadline = time.monotonic() + 15
+    while True:
+        active = run_fixed([SYSTEMCTL, "list-units", "--no-legend", "--plain", "--state=active,activating",
+                            "abit-ad-verify-tgt@*.service", "abit-ad-status@*.service"]).strip()
+        if not active:
+            return
+        require(time.monotonic() < deadline, "ACTIVE_HELPER_INSTANCE_REQUIRES_RECONCILIATION")
+        time.sleep(0.5)
+
+
 def gateway_is_google():
     """Rollback removes helpers only after a separately reviewed app rollback."""
     filename = RUNTIME / "config.json"
@@ -245,12 +305,17 @@ def verified_live_rollback(arguments):
             value.get("provider") == "google" and value.get("protectedFilesUnchanged") is True and
             value.get("identityKeysUnchanged") is True and value.get("identityAuthorizationUnchanged") is True,
             "LIVE_GOOGLE_ROLLBACK_REQUIRED")
+    live_google()
+    return {"path": str(filename), "sha256": sha256(data), "liveGoogleVerified": True}
+
+
+def live_google():
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, request, response, code, message, headers, url):
             return None
     opener = urllib.request.build_opener(NoRedirect())
     def public(path):
-        request = urllib.request.Request("https://mcp.abit.ai" + path, headers={"Cache-Control": "no-store"})
+        request = urllib.request.Request("https://mcp.abit.ai" + path, headers={"Cache-Control": "no-store", "User-Agent": "Mozilla/5.0"})
         with opener.open(request, timeout=10) as response:
             require(response.status == 200 and response.url == "https://mcp.abit.ai" + path, "LIVE_ROLLBACK_HTTP_FAILED")
             body = response.read(262145)
@@ -261,7 +326,7 @@ def verified_live_rollback(arguments):
     require(health.get("status") == "ok" and health.get("service") == "abit-remote" and
             'action="/login/google"' in login and '>Company account<' not in login and
             "Windows Active Directory account" not in login, "LIVE_GOOGLE_ROLLBACK_REQUIRED")
-    return {"path": str(filename), "sha256": sha256(data), "liveGoogleVerified": True}
+    return {"liveGoogleVerified": True}
 
 
 def sockets_ready():
@@ -278,8 +343,8 @@ def sockets_ready():
 
 
 def approved_arguments(argv):
-    parser = argparse.ArgumentParser(description="Install/remove the reviewed fixed ABiT AD verifier only.")
-    parser.add_argument("action", choices=("manifest", "install", "remove"))
+    parser = argparse.ArgumentParser(description="Install, upgrade or remove the reviewed fixed ABiT AD verifier only.")
+    parser.add_argument("action", choices=("manifest", "install", "upgrade", "remove"))
     parser.add_argument("--expected-commit")
     parser.add_argument("--ci-run-id")
     parser.add_argument("--ci-evidence-sha256")
@@ -318,7 +383,9 @@ def main(argv):
     keytab_before = metadata(KEYTAB)
     require(not keytab_before["mode"] & 0o077, "PRIVATE_KEYTAB_REQUIRED")
     listing = run_fixed([KLIST, "-k", str(KEYTAB)])
-    require(any(line.split() and line.split()[-1] == HOST_PRINCIPAL for line in listing.splitlines()), "HOST_PRINCIPAL_METADATA_REQUIRED")
+    principals = {line.split()[-1] for line in listing.splitlines() if line.split()}
+    require(HOST_PRINCIPAL in principals, "HOST_PRINCIPAL_METADATA_REQUIRED")
+    require(MACHINE_CLIENT_PRINCIPAL in principals, "MACHINE_CLIENT_PRINCIPAL_METADATA_REQUIRED")
     del listing
     ci = checked_ci(arguments)
     os.umask(0o077)
@@ -363,6 +430,39 @@ def main(argv):
                 root_file(item["path"], item["sha256"], item["mode"])
             sockets_ready()
             record["phase"] = "installed_verified"
+        elif arguments.action == "upgrade":
+            gateway_is_google()
+            live_google()
+            prior = verified_prior_install()
+            contents = source_bytes()
+            for item in PREVIOUS_ARTIFACTS:
+                root_file(item["path"], item["sha256"], item["mode"])
+            sockets_ready()
+            helper = ARTIFACTS[0]
+            previous_bytes = safe_read(helper["path"], 131072, owner=0, mode=helper["mode"])
+            require(sha256(previous_bytes) == PREVIOUS_INSTALL["helperSHA256"], "PREVIOUS_HELPER_CHANGED")
+            backup = pathlib.Path(str(receipt) + ".helper.before.py")
+            require(not backup.exists() and not backup.is_symlink(), "PRIOR_UPGRADE_BACKUP_REQUIRES_RECONCILIATION")
+            record.update({"priorInstallation": prior, "previousArtifactManifest": PREVIOUS_ARTIFACTS,
+                           "helperBackup": {"path": str(backup), "sha256": sha256(previous_bytes)},
+                           "phase": "upgrading", "mutationAttempted": True})
+            root_record(receipt, record)
+            create_exact_file(backup, previous_bytes, 0o600)
+            run_fixed([SYSTEMCTL, "stop", *SOCKETS])
+            wait_for_helpers()
+            for item in PREVIOUS_ARTIFACTS:
+                root_file(item["path"], item["sha256"], item["mode"])
+            replace_exact_file(pathlib.Path(helper["path"]), contents[helper["path"]],
+                               helper["mode"], PREVIOUS_INSTALL["helperSHA256"])
+            run_fixed([SYSTEMCTL, "start", *SOCKETS])
+            for item in ARTIFACTS:
+                root_file(item["path"], item["sha256"], item["mode"])
+            sockets_ready()
+            gateway_is_google()
+            live_google()
+            require(verified_prior_install() == prior, "PRIOR_INSTALL_RECEIPT_CHANGED")
+            record["phase"] = "upgraded_verified"
+            record["unchangedUnitsRetained"] = True
         else:
             gateway_is_google()
             record["rollbackEvidence"] = verified_live_rollback(arguments)
@@ -371,14 +471,7 @@ def main(argv):
             record["phase"] = "removing"; record["mutationAttempted"] = True
             root_record(receipt, record)
             run_fixed([SYSTEMCTL, "disable", "--now", *SOCKETS])
-            deadline = time.monotonic() + 15
-            while True:
-                active = run_fixed([SYSTEMCTL, "list-units", "--no-legend", "--plain", "--state=active,activating",
-                                    "abit-ad-verify-tgt@*.service", "abit-ad-status@*.service"]).strip()
-                if not active:
-                    break
-                require(time.monotonic() < deadline, "ACTIVE_HELPER_INSTANCE_REQUIRES_RECONCILIATION")
-                time.sleep(0.5)
+            wait_for_helpers()
             for item in ARTIFACTS:
                 root_file(item["path"], item["sha256"], item["mode"])
                 pathlib.Path(item["path"]).unlink()

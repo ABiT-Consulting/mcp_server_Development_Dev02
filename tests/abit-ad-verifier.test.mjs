@@ -36,6 +36,8 @@ GROUP = module.DOMAIN_SID + "-513"
 DN = "CN=Synthetic Fixture,OU=Testing," + module.SEARCH_BASE
 REQUEST = {"sid": SID, "requiredGroupSids": [GROUP]}
 UNAVAILABLE = {"version": 1, "error": "unavailable"}
+HOST_PROOF = "host/abit-dev-linux.abitcons.com@ABITCONS.COM"
+MACHINE_CLIENT = "ABIT-DEV-LINUX$@ABITCONS.COM"
 
 def account(sid=SID, dn=DN):
     return (("dn: " + dn + "\nobjectSid:: " + base64.b64encode(module.sid_bytes(sid)).decode("ascii")
@@ -66,7 +68,7 @@ class VerifierFixtures(unittest.TestCase):
             self.assertEqual(list(pathlib.Path(parent).iterdir()), [])
         args = seen[0][0]
         self.assertEqual(args[:2], [module.KVNO, "-q"])
-        self.assertEqual(args[-3:], ["-k", module.KEYTAB, module.PRINCIPAL])
+        self.assertEqual(args[-3:], ["-k", module.KEYTAB, HOST_PROOF])
         self.assertEqual(seen[-1][0][0], module.KDESTROY)
         self.assertEqual(seen[-1][0][-1], seen[0][1]["KRB5CCNAME"])
 
@@ -132,7 +134,7 @@ class VerifierFixtures(unittest.TestCase):
             captures = []
             def command(args, *rest):
                 commands.append(args)
-                return True
+                return args[0] != module.KINIT or (args[-1] == MACHINE_CLIENT and args[args.index("-l") + 1] == "10m")
             def capture(args, *rest):
                 captures.append(args)
                 return principal
@@ -142,6 +144,8 @@ class VerifierFixtures(unittest.TestCase):
             self.assertIn("(userPrincipalName=synthetic.fixture@abitcons.com)", " ".join(captures[0]))
             self.assertEqual(captures[0][-2:], ["objectSid", "userPrincipalName"])
             self.assertEqual(commands[0][0], module.KINIT)
+            self.assertEqual(commands[0][-1], MACHINE_CLIENT)
+            self.assertEqual(commands[0][commands[0].index("-l") + 1], "10m")
             self.assertIn("-k", commands[0])
             self.assertEqual(list(pathlib.Path(parent).iterdir()), [])
 
@@ -165,7 +169,7 @@ class VerifierFixtures(unittest.TestCase):
                 commands.append((args, env, directory))
                 self.assertNotIn("KRB5_TRACE", env)
                 self.assertEqual(env["LDAPNOINIT"], "1")
-                return True
+                return args[0] != module.KINIT or (args[-1] == MACHINE_CLIENT and args[args.index("-l") + 1] == "10m")
             def capture(args, env, directory, timeout):
                 captures.append(args)
                 self.assertEqual(args[0], module.LDAPSEARCH)
@@ -183,13 +187,37 @@ class VerifierFixtures(unittest.TestCase):
         initial = commands[0][0]
         self.assertEqual(initial[0], module.KINIT)
         self.assertEqual(initial[initial.index("-t") + 1], module.KEYTAB)
-        self.assertEqual(initial[-1], module.PRINCIPAL)
+        self.assertEqual(initial[-1], MACHINE_CLIENT)
+        self.assertEqual(initial[initial.index("-l") + 1], "10m")
+        self.assertIn("-F", initial)
+        self.assertIn("-P", initial)
+        self.assertNotIn("-r", initial)
+        self.assertEqual(module.TOTAL_TIMEOUT, 9.0)
         self.assertIn("-k", initial)
         self.assertEqual(commands[-1][0][0], module.KDESTROY)
         self.assertEqual(captures[0][captures[0].index("-s") + 1], "sub")
         self.assertEqual(captures[1][captures[1].index("-s") + 1], "base")
         self.assertEqual(captures[1][captures[1].index("-b") + 1], DN)
         self.assertIn("tokenGroups", captures[1])
+
+    def test_machine_as_rejection_never_falls_back_to_host_service_principal(self):
+        commands = []
+        capture = mock.Mock()
+        with tempfile.TemporaryDirectory() as parent:
+            def command(args, *rest):
+                commands.append(args)
+                return args[0] != module.KINIT
+            result = module.directory_status({"userPrincipalName": "synthetic.fixture@abitcons.com"},
+                                             parent, time.monotonic() + 9, command, capture)
+            self.assertEqual(result, UNAVAILABLE)
+            attempts = [args for args in commands if args[0] == module.KINIT]
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0][-1], MACHINE_CLIENT)
+            self.assertEqual(attempts[0][attempts[0].index("-l") + 1], "10m")
+            self.assertNotIn(HOST_PROOF, attempts[0])
+            capture.assert_not_called()
+            self.assertEqual(commands[-1][0], module.KDESTROY)
+            self.assertEqual(list(pathlib.Path(parent).iterdir()), [])
 
     def test_deleted_account_differs_from_transport_or_incomplete_proof(self):
         cases = [("missing", {"version": 1, "found": False}), ("kdc", UNAVAILABLE),

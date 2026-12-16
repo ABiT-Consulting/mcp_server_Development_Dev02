@@ -43,6 +43,62 @@ const canonicalCommit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.t
 const approval = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$/.test(value);
 const quoted = value => "'" + String(value).replaceAll("'", "'\"'\"'") + "'";
 
+
+export const AD_HELPER_PREVIOUS = Object.freeze({
+  sourceCommit:'e64ded323f7c7a190a3fea624592958a756d1b54',ciRunId:'11228',
+  receipt:'/var/lib/abit-ad-install-11228-e64ded323f7c.json',
+  helperSHA256:'e68b5f6c981daeca049a4233c04f8e1c9ff6d9e2ce67c2a3d998a19aaa6e4113',
+});
+export const AD_HELPER_INSTALLATION_ARTIFACTS = Object.freeze([
+  Object.freeze({path:AD_VERIFIER.helper,sha256:AD_VERIFIER.sha256,mode:0o755}),
+  ...AD_VERIFIER_FILES.map(item=>Object.freeze({path:item.path,sha256:item.sha256,mode:0o644})),
+]);
+
+export function classifyAdHelperInstallation(observed) {
+  const code='AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION';
+  requireValue(Array.isArray(observed) && observed.length===AD_HELPER_INSTALLATION_ARTIFACTS.length,code);
+  const byPath=new Map(observed.map(item=>[item?.path,item]));
+  requireValue(byPath.size===observed.length && AD_HELPER_INSTALLATION_ARTIFACTS.every(item=>byPath.has(item.path)),code);
+  if(observed.every(item=>item.exists===false))return 'install';
+  requireValue(AD_HELPER_INSTALLATION_ARTIFACTS.every(item=>{
+    const actual=byPath.get(item.path);
+    return actual.exists===true && actual.regular===true && actual.uid===0 && actual.gid===0 &&
+      actual.mode===item.mode && /^[a-f0-9]{64}$/.test(actual.sha256||'');
+  }),code);
+  if(AD_HELPER_INSTALLATION_ARTIFACTS.every(item=>byPath.get(item.path).sha256===item.sha256))return 'current';
+  requireValue(AD_HELPER_INSTALLATION_ARTIFACTS.every(item=>byPath.get(item.path).sha256===
+    (item.path===AD_VERIFIER.helper?AD_HELPER_PREVIOUS.helperSHA256:item.sha256)),code);
+  return 'upgrade';
+}
+
+function helperInstallation() {
+  const observed=AD_HELPER_INSTALLATION_ARTIFACTS.map(item=>{
+    let descriptor;
+    try {
+      g.noLinks(item.path);
+      descriptor=fs.openSync(item.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+      const info=fs.fstatSync(descriptor);
+      requireValue(info.isFile() && info.nlink===1 && info.size>0 && info.size<=131072,
+        'AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION');
+      const content=Buffer.alloc(info.size+1),count=fs.readSync(descriptor,content,0,content.length,0),after=fs.fstatSync(descriptor);
+      requireValue(count===info.size && info.size===after.size && info.mtimeMs===after.mtimeMs && info.ctimeMs===after.ctimeMs,
+        'AD_HELPER_INSTALLATION_REQUIRES_RECONCILIATION');
+      return {path:item.path,exists:true,regular:true,uid:info.uid,gid:info.gid,mode:info.mode&0o777,sha256:sha(content.subarray(0,count))};
+    } catch(error) {
+      if(error.code==='ENOENT')return {path:item.path,exists:false};
+      throw error;
+    } finally {if(descriptor!==undefined)fs.closeSync(descriptor);}
+  });
+  const action=classifyAdHelperInstallation(observed);
+  if(action==='upgrade'){
+    g.noLinks(AD_HELPER_PREVIOUS.receipt);
+    const info=fs.lstatSync(AD_HELPER_PREVIOUS.receipt);
+    requireValue(info.isFile() && info.nlink===1 && info.uid===0 && info.gid===0 &&
+      (info.mode&0o777)===0o600 && info.size>0 && info.size<=1048576,'PRIOR_ROOT_INSTALL_RECEIPT_REQUIRED');
+  }
+  return {action,observed,...(action==='upgrade'?{previous:AD_HELPER_PREVIOUS}:{})};
+}
+
 function names(runId,commit) {
   requireValue(canonicalRun(runId) && canonicalCommit(commit),'RELEASE_ID_REQUIRED');
   const prefix=path.join(g.runtime,'ar-ad-'+runId+'-'+commit.slice(0,12));
@@ -230,7 +286,10 @@ function unaffected(before,after) {
     before.gatewayUnitSHA256===after.gatewayUnitSHA256 && before.meshUnitSHA256===after.meshUnitSHA256 &&
     before.managerEnvironmentSHA256===after.managerEnvironmentSHA256;
 }
-function administratorCommand(commit,runId,ciHash,installerHash) {
+function administratorCommand(commit,runId,ciHash,installerHash,action) {
+  requireValue(['install','upgrade','current'].includes(action),'REVIEWED_HELPER_ACTION_REQUIRED');
+  if(action==='current')return '# Exact protected artifact pins match; this does not prove a privileged operation completed.\n'+
+    '# Do not repeat installation. Before authorizing activation, the operator must observe a completed root installed_verified or upgraded_verified receipt and independently reconcile files, sockets, directory readiness and live application state.\n';
   const filename=path.join(g.repository,'scripts/abit-ad-install.py');
   const code=[
     'import os,stat,hashlib,sys',
@@ -246,9 +305,9 @@ function administratorCommand(commit,runId,ciHash,installerHash) {
     'sys.argv=[p,*sys.argv[1:]]',
     'exec(compile(b,p,"exec"),{"__name__":"__main__","__file__":p})',
   ].join('\n');
-  return '# Review and approve this exact one-time administrator installation first.\n'+
+  return '# Review this exact one-time administrator '+action+' before execution.\n'+
     '# Run in an authorized root session. No sudo policy or audit exception is created.\n'+
-    '/usr/bin/python3 -I -B -c '+quoted(code)+' install --expected-commit '+commit+
+    '/usr/bin/python3 -I -B -c '+quoted(code)+' '+action+' --expected-commit '+commit+
     ' --ci-run-id '+runId+' --ci-evidence-sha256 '+ciHash+' --script-sha256 '+installerHash+
     ' --approval-reference '+quoted('REPLACE_WITH_PRODUCTION_SECURITY_APPROVAL_REFERENCE')+'\n';
 }
@@ -267,26 +326,29 @@ export async function prepareAdRelease({expectedCommit,runId}) {
   const web=fs.readFileSync(path.join(g.repository,WEB)),user=fs.readFileSync(path.join(g.repository,USER));
   const expectedWeb=sha(patchMeshAdSource(web)),expectedUser=sha(patchMeshAdUserSource(user));
   const before=frozenState(),recoveryIdentityBefore=recoveryIdentity(),services=g.servicesState();g.assertActive(services);
-  const installer=path.join(g.repository,'scripts/abit-ad-install.py'),installerHash=g.hashFile(installer);
+  const installer=path.join(g.repository,'scripts/abit-ad-install.py'),installerHash=g.hashFile(installer),installation=helperInstallation();
   const plan={schema:1,phase:'prepared',sourceCommit:expectedCommit,runId,createdAt:new Date().toISOString(),
     ciEvidence:{path:evidence.path,sha256:evidence.sha256,testSummary:evidence.ci.testSummary},
     policy:AD_RELEASE_POLICY,before,recoveryIdentityBefore,servicesBefore:services,paths,identityAuthorizationFields:AD_IDENTITY_AUTHORIZATION_FIELDS,
     expected:{configSHA256:sha(change.configurationBytes),envSHA256:sha(change.environmentBytes),
       nativeWebSHA256:expectedWeb,nativeUserSHA256:expectedUser},
     protectedHelper:{helper:AD_VERIFIER.helper,sha256:AD_VERIFIER.sha256,files:AD_VERIFIER_FILES},
-    installerSHA256:installerHash,
+    installerSHA256:installerHash,helperInstallation:installation,
+    supervisedRootOutcomeReconciliationRequired:true,rootOutcomeVerifiedByPreparation:false,
     mutations:['Prepare only the durable AD attempt table in the existing auth.sqlite; retain all other rows and keys.',
       'Patch only the reviewed native webserver.js and meshuser.js bytes.',
       'Preserve only existing imran management recovery with original password proof, mandatory MFA/enrollment, unchanged rights and no plugin authority.',
       'Replace only the explicit AD fields in config.json and append the approved ABIT_AD_ metadata to gateway.env.',
       'Stop/start only Mesh and gateway once; retain tunnel/agent processes and existing device IDs.'],
-    pending:['Production/security approval reference supplied at activation','Exact administrator helper installation','Private user AD sign-in acceptance',
+    pending:['Production/security approval reference supplied at activation',installation.action==='current'?'Current helper pins alone do not prove a completed privileged operation':'Exact administrator helper '+installation.action,
+      'Observe a completed root installed_verified/upgraded_verified receipt and independently reconcile files, sockets, directory readiness and live application state before authorizing an activation queue.',
+      'Private user AD sign-in acceptance',
       'Existing imran recovery MFA enrollment, if needed, and fresh password-plus-MFA sign-in acceptance'],
     rollback:'Restore the exact private config/env and reviewed Google native pins; retain auth/jobs databases, budgets, grants, keys and identities. Root helper removal is a separately approved post-rollback action.',
     realADPasswordSignInVerified:false,realUserRecoverySignInVerified:false};
   writePrivate(paths.configBefore,beforeConfig);writePrivate(paths.envBefore,beforeEnv);
   writePrivate(paths.configAfter,change.configurationBytes);writePrivate(paths.envAfter,change.environmentBytes);
-  writePrivate(paths.administrator,administratorCommand(expectedCommit,runId,evidence.sha256,installerHash));
+  writePrivate(paths.administrator,administratorCommand(expectedCommit,runId,evidence.sha256,installerHash,installation.action));
   writePrivate(paths.plan,JSON.stringify(plan,null,2)+'\n');
   return {phase:'prepared',planPath:paths.plan,planSha256:sha(bytes(paths.plan)),administratorCommandPath:paths.administrator};
 }
@@ -303,6 +365,9 @@ function reviewedPlan(expectedCommit,expectedHash) {
     equal(plan.policy,AD_RELEASE_POLICY) && equal(plan.identityAuthorizationFields,AD_IDENTITY_AUTHORIZATION_FIELDS) &&
     plan.recoveryIdentityBefore?.schema===1 && plan.recoveryIdentityBefore.userId===AD_RECOVERY_IDENTITY &&
     plan.recoveryIdentityBefore.recoveryEligible===true && plan.recoveryIdentityBefore.realUserRecoverySignInVerified===false,'REVIEWED_PLAN_INVALID');
+  requireValue(plan.supervisedRootOutcomeReconciliationRequired===true && plan.rootOutcomeVerifiedByPreparation===false &&
+    ['install','upgrade','current'].includes(plan.helperInstallation?.action) &&
+    (plan.helperInstallation.action!=='upgrade'||equal(plan.helperInstallation.previous,AD_HELPER_PREVIOUS)),'REVIEWED_HELPER_ACTION_REQUIRED');
   const prior=readCi(expectedCommit,plan.runId);
   requireValue(prior.sha256===plan.ciEvidence.sha256,'REVIEWED_CI_EVIDENCE_CHANGED');
   for(const [key,expected] of [['configBefore',plan.before.protectedHashes['config.json']],['envBefore',plan.before.protectedHashes['gateway.env']],

@@ -165,6 +165,12 @@ test('online AD success uses sealed authenticated identity, a separate BASE grou
     assert.deepEqual(value.calls.map((call) => path.basename(call.command)),
       ['kinit.mit', 'ldapwhoami', 'ldapsearch', 'ldapsearch', 'kdestroy.mit']);
     const first = value.calls[0];
+    assert.equal(first.args[first.args.indexOf('-l') + 1], '10m');
+    assert.ok(first.args.includes('-F'));
+    assert.ok(first.args.includes('-P'));
+    assert.ok(!first.args.includes('-r'));
+    assert.match(first.configText, /ticket_lifetime = 10m/);
+    assert.match(first.configText, /renew_lifetime = 0/);
     assert.equal(first.inputText, PASSWORD + '\n');
     assert.equal(first.cacheBefore, '');
     assert.match(first.configText, /dns_lookup_kdc = false/);

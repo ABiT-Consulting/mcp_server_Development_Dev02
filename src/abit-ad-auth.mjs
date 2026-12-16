@@ -251,7 +251,7 @@ export function createAdProcessRunner({ spawnProcess = spawn } = {}) {
 
 export const AD_VERIFIER = Object.freeze({
   helper: '/usr/local/libexec/abit-ad-verify-tgt',
-  sha256: 'e68b5f6c981daeca049a4233c04f8e1c9ff6d9e2ce67c2a3d998a19aaa6e4113',
+  sha256: 'eb8b518d59b075e0657fbd3a9fc2cd247b124423f9dc527344ef1b0e87897790',
   socket: '/run/abit-ad-verifier.sock',
   statusSocket: '/run/abit-ad-status.sock',
   privateDirectory: '/run/abit-ad-verifier',
@@ -349,7 +349,7 @@ function krbConfiguration(configuration) {
   return [
     '[libdefaults]', ' default_realm = ' + configuration.realm, ' dns_lookup_kdc = false',
     ' dns_lookup_realm = false', ' rdns = false', ' dns_canonicalize_hostname = false',
-    ' forwardable = false', ' proxiable = false', ' ticket_lifetime = 5m',
+    ' forwardable = false', ' proxiable = false', ' ticket_lifetime = 10m',
     ' renew_lifetime = 0', ' udp_preference_limit = 1', '',
     '[realms]', ' ' + configuration.realm + ' = {',
     '  kdc = ' + configuration.dcHostname, '  kpasswd_server = ' + configuration.dcHostname, ' }', '',
@@ -430,7 +430,7 @@ export function createAdAuthenticator({
       passwordInput.write(password, 0, 'utf8');
       passwordInput[passwordInput.length - 1] = 10;
       await step(BINARIES.kinit, [
-        '-F', '-P', '-l', '5m', '-c', cacheName,
+        '-F', '-P', '-l', '10m', '-c', cacheName,
         ...(requested.enterprise ? ['-E'] : []), requested.principal,
       ], { input: passwordInput, maxOutputBytes: 8192 });
       passwordInput.fill(0);

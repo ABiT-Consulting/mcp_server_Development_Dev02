@@ -507,3 +507,43 @@ Google Web OAuth registration, the real Google callback, exact ChatGPT callback 
 The public installation page/scripts and pinned native/Node assets were verified. DEV-02 already had a Mesh Agent, and the one-command installer correctly stopped with EXISTING_AGENT_REQUIRES_REVIEW. A reviewed native direct-device grant made that existing DEV-02 agent available to jmkamran3@gmail.com without replacing its service or granting access to the Linux device or entire pilot group. This was adoption of an existing agent, not a fresh installer acceptance test.
 
 JAM's fresh native installation, correct Google ownership, online device visibility, actual CMD/PowerShell commands and repeat-install idempotency are accepted as recorded above. An uninterrupted run of the final one-command installer on a clean Windows target, controlled network recovery, host reboot, upgrade and full rollback remain pending. The earlier DEV-02 test adopted its existing agent; JAM was later explicitly selected by the user. JAM browser/native-session QA, application UAT and the remaining operational gates in section 11 remain separate.
+
+## 18. AR branding and direct Windows AD transition - 2026-12-16
+
+### Verified live branding
+
+The public login, connection and approval pages use the AR mark, with the same public PNG available for connection metadata and favicons. The gateway MCP serverInfo advertises that icon. The website logo was visually verified in a real browser after deployment. A custom icon saved in ChatGPT's own app-management UI remains a separate setting and has not been verified changed.
+
+The reviewed branding revision deployed on Linux is a69d279479e2cc6703b2986acb2f70d8096571e3. Its logo SHA256 is e98f4d8be54ac26a28e78f908825ab1eb64a6daab507bce14ac0cc4fb8a5454e. Public health, login, connection page and the exact PNG were verified. Both DEV-02 and JAM remained online under the existing Google account.
+
+ADO pipeline 207 (ABiT-Remote) runs in the existing Linux checkout as jimran@abitcons.com. Run 11224 passed its focused tests (271 passed, one platform skip, zero failures) and restarted only the gateway. The pipeline subsequently reported failure because its service-definition fingerprint included changing ExecStart process metadata. Independent reconciliation verified the actual static unit, private configuration/key/native hashes, unchanged Mesh/tunnel/Linux-agent processes, changed gateway process and public postconditions. The run must not be represented as successful. The private reconciliation receipt is ar-branding-reconciliation-11224-a69d279479e2.json; static fingerprinting was corrected separately in 359a18c without a further deployment or restart.
+
+### Company identity model
+
+The requested provider is the existing on-premises Windows Active Directory. Microsoft 365 or Entra administrator access is not required by this path. Users enter their full company UPN (for example jam.kamran@abitcons.com or jamal.nasir@abitcons.com) and their Windows domain password on the HTTPS ABiT login page. Passwords are not accepted through chat and are not stored as connector credentials.
+
+Each authenticated AD user has a native identity based on the verified directory domain SID and immutable user SID. Email/UPN is a display and sign-in value, never an automatic account-linking or server-permission key. New AD users receive no site-administrator or pre-existing server rights. An individual can enroll a server through the same browser-approved installer and then authorize the central ChatGPT connector under that individual AD identity. Device selection and existing group/device authorization remain enforced for each operation.
+
+A new domain user does not need a separate MCP deployment. The one central connector serves separate user grants. Installed server certificates and Automatic Windows services remain independent of browser sessions and OAuth refresh tokens. Server operation still depends on machine, network and service availability; an interactive desktop additionally requires an appropriate OS session.
+
+The AD candidate preserves the existing rotating persistent OAuth authorization policy. It adds no seven-day renewal fee or monthly tool-credit counter. Directory access checks and resource limits are separate from purchased usage credits.
+
+### Authentication and revocation boundaries
+
+The candidate pins the company realm, domain controller, search base, company UPN suffix, domain SID and permitted directory groups. Authentication uses a fresh Kerberos password exchange and sealed GSSAPI directory queries. Independent service-ticket verification against the host keytab establishes KDC trust. Plain LDAP password binds, cached PAM authentication and certificate-validation bypasses are not used.
+
+The application continues to run as the existing unprivileged service user. A separately reviewed, root-owned local socket helper performs only fixed host-keytab verification and bounded directory status/UPN lookups. The keytab remains root-private. Helper/source/unit hashes, socket peer identity, process deadlines, private credential-cache cleanup and exact response framing are verified before AD login is enabled.
+
+The existing domain locks an account after four incorrect credentials within its fifteen-minute observation window. The AD adapter therefore requires a shared durable per-SID budget before any password exchange: at most two attempts in a rolling fifteen-minute window, including concurrent attempts. Exact company UPN resolution prevents alternate names from multiplying the same account's budget. Normal authorized commands, cookie access and OAuth refresh do not consume password-attempt slots. This limit reduces attempts originating through ABiT; it cannot prevent unrelated clients from locking the same domain account.
+
+Online directory authorization is positively cached for at most 300 seconds. Disabled, locked, expired or no-longer-authorized accounts lose access when a new check observes the change; a directory outage fails closed after the last positive proof expires. The gateway checks browser routes, authorization-code exchange, access/refresh tokens and individual tools. Console socket lifetimes are capped to that proof, and native sessions are closed on observed loss of authority. Commands already dispatched and purpose-bound in-progress transfers are separate outcomes and are not claimed cancelled automatically.
+
+### Deliberate migration and remaining activation
+
+Direct AD is a prepared source change, not an accepted live login. Enabling it requires the protected helper installation, verification-only ADO evidence for the exact candidate, reviewed private configuration/native changes, required production approval and an actual private AD sign-in. No Windows password has been tested through the new provider yet.
+
+A temporary, explicit AD/Google transition option permits only already-existing Google identities. It does not provision new Google users or merge accounts by matching email. Keep the existing connection until the corresponding AD identity has authenticated and its specific device access has been verified.
+
+The intended first transition is the existing jmkamran3@gmail.com connection to the verified jam.kamran@abitcons.com SID. DEV-02 is currently visible through an individual device grant; JAM is in a separate private pairing group. Transfer only those reviewed rights through an authorized administrative operation after target identity verification, preserving device certificates and identifiers. Do not grant the entire pilot group or infer ownership from an email address. Any ownership update for an already-connected pairing must also preserve its admission/revocation state and the original audit history. No such ownership transfer has been performed at this checkpoint.
+
+The Google transition flag should be retired only after the actual AD login, device visibility, a selected-device read-only command and the new ChatGPT authorization are accepted. Public AD activation, that account/device migration, the actual ChatGPT icon setting and the remaining installer/reboot/upgrade acceptance in section 17 remain unfinished at this checkpoint.

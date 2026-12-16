@@ -6,6 +6,15 @@ import https from 'node:https';
 const CLIENT_IDENTITY_HEADERS=new Set(["cf-connecting-ip","cf-connecting-ipv6","cf-pseudo-ipv4","cf-visitor","true-client-ip","x-real-ip","x-client-ip","x-cluster-client-ip","fastly-client-ip","x-envoy-external-address"]);
 
 const HOP_HEADERS = new Set(['connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade']);
+// The gateway's verified account is the sole user authority for this proxy.
+// Native query credentials otherwise override the injected session cookie.
+const USER_AUTH_QUERY = /(?:^|\[)(?:auth|user|pass|token)(?:$|\[|\])/i;
+function sessionBoundTarget(value, upstream) {
+  const target = new URL(value, upstream);
+  const keys = [...target.searchParams.keys()].filter(key => USER_AUTH_QUERY.test(key));
+  for (const key of keys) target.searchParams.delete(key);
+  return target;
+}
 export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
   const publicOrigin=new URL(publicUrl).origin,upstream=new URL(meshBaseUrl),connections=new Set(),sessions=new Map();
   let closed=false;
@@ -91,7 +100,7 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
       const ctx=await authenticate(req);
       if(!ctx)return res.redirect(303,'/login?returnTo='+encodeURIComponent('/console/'));
       if(!['GET','HEAD','OPTIONS'].includes(req.method)&&req.headers.origin!==publicOrigin)return res.status(403).json({error:{code:'ORIGIN_DENIED'}});
-      const target=new URL(req.originalUrl||req.url,upstream);
+      const target=sessionBoundTarget(req.originalUrl||req.url,upstream);
       if(target.origin!==upstream.origin)return res.status(400).end();
       const outgoingRequest=transport.request(target,{method:req.method,headers:outgoing(req,ctx),ca:tlsCa,rejectUnauthorized:true},upstreamResponse=>{
         res.writeHead(upstreamResponse.statusCode||502,replyHeaders(upstreamResponse.headers));
@@ -114,7 +123,7 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
       const ctx=await authenticate(req);
       if(!ctx){fail('401 Unauthorized');return true;}
       if(closed||socket.destroyed){fail('503 Service Unavailable');return true;}
-      const target=new URL(req.url,upstream);
+      const target=sessionBoundTarget(req.url,upstream);
       if(target.origin!==upstream.origin){fail('400 Bad Request');return true;}
       connection={socket,remote:null,request:null,sessionId:typeof ctx.sessionId==='string'&&ctx.sessionId?ctx.sessionId:null,timer:null,closed:false};
       connections.add(connection);

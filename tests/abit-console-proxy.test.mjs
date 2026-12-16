@@ -20,15 +20,15 @@ async function fixture(t,{holdTags=new Set(),onAuthenticate}={}){
     ['grant',{sessionId:'grant-A',userId:'user/console/alice',meshCookie:'synthetic-mesh-grant-A'}],
     ['unscoped',{userId:'user/console/private-helper',meshCookie:'synthetic-private-helper'}]
   ]);
-  const upstream=http.createServer((_req,res)=>res.writeHead(404).end());
-  const server=http.createServer((_req,res)=>res.writeHead(404).end());
+  const upstream=http.createServer((req,res)=>res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({url:req.url,cookie:req.headers.cookie,authorization:req.headers.authorization,meshAuth:req.headers['x-meshauth']})));
+  const server=http.createServer((req,res)=>{proxy.middleware(req,res,()=>res.writeHead(404).end()).catch(()=>res.writeHead(500).end());});
   const mesh=new WebSocketServer({noServer:true});
-  const held=new Map(),remotes=new Map(),clients=new Set(),calls=new Map();
+  const held=new Map(),remotes=new Map(),clients=new Set(),calls=new Map(),requests=new Map();
   function accept(req,socket,head){mesh.handleUpgrade(req,socket,head,ws=>mesh.emit('connection',ws,req));}
   mesh.on('connection',(ws,req)=>{
     const tag=new URL(req.url,'http://localhost').searchParams.get('tag');
     ws.on('error',()=>{});
-    remotes.set(tag,ws);
+    remotes.set(tag,ws);requests.set(tag,{url:req.url,cookie:req.headers.cookie});
     ws.on('message',(data,binary)=>{if(ws.readyState===WebSocket.OPEN)ws.send(data,{binary});});
   });
   upstream.on('upgrade',(req,socket,head)=>{
@@ -50,11 +50,11 @@ async function fixture(t,{holdTags=new Set(),onAuthenticate}={}){
     }
   });
   server.on('upgrade',(req,socket,head)=>{proxy.upgrade(req,socket,head).then(ok=>{if(!ok)socket.destroy();}).catch(()=>socket.destroy());});
-  function raw(key,tag){
-    const ws=new WebSocket(origin.replace('http:','ws:')+'/console/control.ashx?tag='+encodeURIComponent(tag),{headers:{Origin:origin,Cookie:'test-session='+key}});
+  function raw(key,tag,query='' ){
+    const ws=new WebSocket(origin.replace('http:','ws:')+'/console/control.ashx?tag='+encodeURIComponent(tag)+(query?'&'+query:''),{headers:{Origin:origin,Cookie:'test-session='+key}});
     clients.add(ws);ws.on('error',()=>{});ws.once('close',()=>clients.delete(ws));return ws;
   }
-  async function open(key,tag){const ws=raw(key,tag);await bounded(new Promise((resolve,reject)=>{ws.once('open',resolve);ws.once('error',reject);}), 'open');return ws;}
+  async function open(key,tag,query){const ws=raw(key,tag,query);await bounded(new Promise((resolve,reject)=>{ws.once('open',resolve);ws.once('error',reject);}), 'open');return ws;}
   function release(tag){const item=held.get(tag);assert.ok(item,'held upstream upgrade exists');held.delete(tag);accept(item.req,item.socket,item.head);}
   t.after(async()=>{
     proxy.close();
@@ -64,7 +64,7 @@ async function fixture(t,{holdTags=new Set(),onAuthenticate}={}){
     server.closeAllConnections();upstream.closeAllConnections();
     await Promise.all([new Promise(resolve=>server.close(resolve)),new Promise(resolve=>upstream.close(resolve)),new Promise(resolve=>mesh.close(resolve))]);
   });
-  return {proxy,active,held,remotes,calls,raw,open,release};
+  return {proxy,active,held,remotes,calls,raw,open,release,requests,origin};
 }
 function rejected(ws){
   return bounded(new Promise((resolve,reject)=>{
@@ -145,4 +145,27 @@ test('session expiry closes only that account and global shutdown closes all rem
   await bounded(stopped,'proxy shutdown');
   assert.equal(f.proxy.closeSession('browser-B'),0);
   assert.equal(await rejected(f.raw('b','after-shutdown')),503);
+});
+
+test('authenticated native sockets cannot replace the gateway identity through query credentials',async t=>{
+  const f=await fixture(t);
+  const query='auth=old-account-B&auth=another-B&%61uth=encoded-B&Auth=case-B&user=bob&pass=wrong&token=123456&[auth]=leading-B&auth[]=array-B&auth[x]=nested-B&auth[=unclosed-B&x[token]=nested-token&id=owned-relay&p=2&rauth=agent-side';
+  const ws=await f.open('a','query-bound',query);
+  const request=f.requests.get('query-bound'),url=new URL(request.url,f.origin);
+  assert.equal(request.cookie,'synthetic-mesh-A');
+  assert.deepEqual([...url.searchParams],[['tag','query-bound'],['id','owned-relay'],['p','2'],['rauth','agent-side']]);
+  await echo(ws,'verified account retained');
+});
+
+test('authenticated native HTTP uses only the verified delegated cookie',async t=>{
+  const f=await fixture(t);
+  const response=await fetch(f.origin+'/console/?auth=old-account-B&%75ser=bob&[pass]=secret&token=123456&view=devices',{
+    headers:{Cookie:'test-session=a',Authorization:'Bearer caller-token','X-MeshAuth':'caller-native-credential'}
+  });
+  assert.equal(response.status,200);
+  const request=await response.json(),url=new URL(request.url,f.origin);
+  assert.equal(request.cookie,'synthetic-mesh-A');
+  assert.deepEqual([...url.searchParams],[['view','devices']]);
+  assert.equal(request.authorization,undefined);
+  assert.equal(request.meshAuth,undefined);
 });

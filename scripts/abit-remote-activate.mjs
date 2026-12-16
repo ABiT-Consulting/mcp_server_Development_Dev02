@@ -23,6 +23,7 @@ const NATIVE_FILES = [
 ];
 const CORE_TEST_FILES = Object.freeze([
   'tests/abit-remote-ui.test.mjs',
+  'tests/abit-remote-auth-browser.test.mjs',
   'tests/abit-remote-platform.test.mjs',
   'tests/abit-remote-auth.test.mjs',
   'tests/abit-google-signin.test.mjs',

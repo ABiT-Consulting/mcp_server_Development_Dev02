@@ -21,7 +21,7 @@ pool:
 jobs:
 - job: VerifyABiTRemote
   displayName: Verify exact source and optionally publish AR branding
-  timeoutInMinutes: 20
+  timeoutInMinutes: 30
   cancelTimeoutInMinutes: 2
   steps:
   - checkout: none
@@ -31,6 +31,7 @@ jobs:
       import fcntl, hashlib, json, os, re, stat, subprocess, sys
       from datetime import datetime, timezone
       from pathlib import Path
+      from urllib.parse import urlparse
 
       repo = Path('/srv/abit-dev-linux/mcp_server_Development_Dev02')
       runtime = repo / '.runtime/abit-remote-release'
@@ -137,7 +138,7 @@ jobs:
           tap_path = runtime / ('ar-ci-' + stem + '.tap')
           require(not record_path.exists() and not tap_path.exists(), 'CI_EVIDENCE_ALREADY_EXISTS')
           record = {
-              'schema': 1, 'phase': 'testing', 'runId': run_id, 'commit': expected,
+              'schema': 1, 'phase': 'preparing_browser', 'runId': run_id, 'commit': expected,
               'sourceBefore': source_before, 'remoteHeadVerified': remote_head,
               'rollbackCommitRetainedInRemoteHistory': True,
               'startedAt': datetime.now(timezone.utc).isoformat(),
@@ -152,6 +153,69 @@ jobs:
           test_environment = {k: v for k, v in os.environ.items() if k in allowed or k.startswith('LC_')}
           test_environment['ABIT_RUN_NATIVE_INTEGRATION'] = '0'
           test_environment['NODE_ENV'] = 'test'
+          browser_cache = Path('/srv/abit-dev-linux/.cache/ms-playwright')
+          require(os.environ.get('PLAYWRIGHT_BROWSERS_PATH') == str(browser_cache), 'EXPLICIT_BROWSER_CACHE_REQUIRED')
+          require(browser_cache.resolve() == browser_cache and browser_cache.is_dir(), 'EXISTING_BROWSER_CACHE_REQUIRED')
+          require(os.access(browser_cache, os.W_OK | os.X_OK), 'BROWSER_CACHE_NOT_WRITABLE')
+          capacity = os.statvfs(browser_cache)
+          available_bytes = capacity.f_bavail * capacity.f_frsize
+          require(available_bytes >= 2 * 1024 ** 3, 'BROWSER_DOWNLOAD_CAPACITY_REQUIRED')
+          test_environment['PLAYWRIGHT_BROWSERS_PATH'] = str(browser_cache)
+          install_environment = dict(test_environment)
+          install_environment['PLAYWRIGHT_SKIP_BROWSER_GC'] = '1'
+          browser_metadata = [
+              'node_modules/playwright/package.json', 'node_modules/playwright/cli.js',
+              'node_modules/playwright-core/package.json', 'node_modules/playwright-core/browsers.json'
+          ]
+          browser_metadata_before = {name: file_hash(repo / name) for name in browser_metadata}
+          manifest = json.loads((repo / 'node_modules/playwright-core/browsers.json').read_text())
+          selected_browsers = [entry for entry in manifest['browsers']
+                              if entry['name'] in ('chromium', 'chromium-headless-shell', 'ffmpeg')]
+          require(len(selected_browsers) == 3, 'PINNED_BROWSER_MANIFEST_INVALID')
+          plan = run([node, 'node_modules/playwright/cli.js', 'install', '--dry-run', 'chromium'],
+                     timeout=30, env=install_environment).stdout
+          locations = re.findall(r'^  Install location:\s+(.+)$', plan, re.M)
+          urls = re.findall(r'^  Download (?:url|fallback [0-9]+):\s+(.+)$', plan, re.M)
+          require(len(locations) == 3 and len(set(locations)) == 3, 'BROWSER_INSTALL_PLAN_INVALID')
+          require(all(Path(item).resolve().parent == browser_cache for item in locations), 'BROWSER_INSTALL_PATH_MISMATCH')
+          official_hosts = {'cdn.playwright.dev', 'playwright.download.prss.microsoft.com'}
+          require(len(urls) >= 3 and all(urlparse(item).scheme == 'https' and
+                  urlparse(item).hostname in official_hosts and not urlparse(item).username and
+                  not urlparse(item).password for item in urls), 'OFFICIAL_BROWSER_DOWNLOAD_REQUIRED')
+          browser_log = runtime / ('ar-browser-install-' + stem + '.log')
+          record['browserRuntime'] = {
+              'cache': str(browser_cache), 'availableBytesBefore': available_bytes,
+              'playwrightVersion': json.loads((repo / 'node_modules/playwright/package.json').read_text())['version'],
+              'manifestSHA256': browser_metadata_before['node_modules/playwright-core/browsers.json'],
+              'metadataHashesBefore': browser_metadata_before, 'officialPlanSHA256': digest(plan.encode()),
+              'selectedBrowsers': selected_browsers, 'privateInstallLog': str(browser_log),
+              'garbageCollectionDisabled': True
+          }
+          atomic_record()
+          descriptor = os.open(browser_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'wb') as output:
+              installed = subprocess.run([node, 'node_modules/playwright/cli.js', 'install', 'chromium'],
+                                         cwd=repo, env=install_environment, stdout=output,
+                                         stderr=subprocess.STDOUT, timeout=600)
+              output.flush()
+              os.fsync(output.fileno())
+          record['browserRuntime']['installExitCode'] = installed.returncode
+          record['browserRuntime']['installLogSHA256'] = file_hash(browser_log)
+          atomic_record()
+          require(installed.returncode == 0, 'PINNED_BROWSER_INSTALL_FAILED')
+          require({name: file_hash(repo / name) for name in browser_metadata} == browser_metadata_before, 'BROWSER_PACKAGE_METADATA_CHANGED')
+          require(all(Path(item).is_dir() and not Path(item).is_symlink() for item in locations), 'PINNED_BROWSER_INSTALL_INCOMPLETE')
+          browser_probe = "import{chromium}from'playwright';const browser=await chromium.launch({headless:true});try{process.stdout.write(JSON.stringify({version:browser.version(),executable:chromium.executablePath()}));}finally{await browser.close();}"
+          browser_runtime = json.loads(run([node, '--input-type=module', '-e', browser_probe],
+                                           timeout=30, env=test_environment).stdout)
+          chromium_manifest = next(entry for entry in selected_browsers if entry['name'] == 'chromium')
+          require(browser_runtime['version'] == chromium_manifest['browserVersion'], 'PINNED_BROWSER_VERSION_MISMATCH')
+          require(browser_cache in Path(browser_runtime['executable']).resolve().parents, 'BROWSER_EXECUTABLE_PATH_MISMATCH')
+          record['browserRuntime']['verifiedVersion'] = browser_runtime['version']
+          record['browserRuntime']['executableSHA256'] = file_hash(Path(browser_runtime['executable']))
+          record['browserRuntime']['metadataUnchanged'] = True
+          record['phase'] = 'testing'
+          atomic_record()
           descriptor = os.open(tap_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           with os.fdopen(descriptor, 'wb') as output:
               result = subprocess.run([node, '--test', '--test-concurrency=1', '--test-reporter=tap', *tests],
@@ -202,4 +266,5 @@ jobs:
       DEPLOY_BRANDING: ${{ parameters.deployBranding }}
       CI_RUN_ID: $(Build.BuildId)
       GIT_TERMINAL_PROMPT: '0'
+      PLAYWRIGHT_BROWSERS_PATH: /srv/abit-dev-linux/.cache/ms-playwright
     displayName: Verify and optionally activate the reviewed commit

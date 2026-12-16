@@ -55,6 +55,17 @@ test('HTTP MCP requires an account, advertises discovery, and executes tools wit
     const unauthorized=await fetch(f.publicUrl+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     assert.equal(unauthorized.status,401);assert.match(unauthorized.headers.get('www-authenticate'),/oauth-protected-resource\/mcp/);
     const identity=await rpc(f,'alice','who_am_i');assert.equal(identity.response.status,200);assert.equal(identity.result.userId,f.principals.alice.userId);assert.equal(identity.result.meshCookie,undefined);
+    const initialize=await fetch(f.publicUrl+'/mcp',{method:'POST',headers:{Authorization:'Bearer alice','Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'branding-check',version:'1'}}})}).then(r=>r.json());
+    assert.equal(initialize.result.serverInfo.title,'ABiT Remote');
+    assert.equal(initialize.result.serverInfo.icons[0].src,f.publicUrl+'/assets/ar-logo.png');
+    const logo=await fetch(initialize.result.serverInfo.icons[0].src,{headers:{Origin:'https://chatgpt.com'}});
+    assert.equal(logo.status,200);assert.match(logo.headers.get('content-type'),/^image\/png/);
+    assert.equal(logo.headers.get('access-control-allow-origin'),'*');
+    const logoBytes=Buffer.from(await logo.arrayBuffer());
+    assert.equal(logoBytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+    assert.equal(logoBytes.length,1534026);
+    const assetWrite=await fetch(f.publicUrl+'/assets/ar-logo.png',{method:'POST',headers:{Origin:'https://chatgpt.com'}});
+    assert.equal(assetWrite.status,403,'Public image exception is GET/HEAD only');
     const devices=await rpc(f,'alice','list_devices');assert.equal(devices.result.length,1);
     const other=await rpc(f,'bob','list_devices');assert.deepEqual(other.result,[]);
     const groups=await rpc(f,'alice','list_device_groups');assert.equal(groups.result[0].privateField,undefined);

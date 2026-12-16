@@ -4,6 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import admission from './abit-device-admission.cjs';
 import { createMeshDeviceProvisioningBackend } from './abit-mesh-device-provisioning.mjs';
+import {remoteBrandHead,remoteBrandStyles,renderRemoteBrand} from './abit-remote-brand.mjs';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -27,7 +28,7 @@ function newCode() {
 }
 function page(title, body) {
   return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escape(title) +
-    ' | ABiT Remote</title><style>body{font:16px system-ui;max-width:650px;margin:3rem auto;padding:1rem;color:#142238;background:#f5f7fb}main{background:#fff;padding:2rem;border-radius:12px}label{display:block;margin:1rem 0}input,button{padding:.7rem;font:inherit}button{margin:1rem .5rem 0 0}code{font-size:1.3em}small{display:block;margin:1rem 0}.detail{overflow-wrap:anywhere}</style></head><body><main><h1>' +
+    ' | ABiT Remote</title>' + remoteBrandHead + '<style>' + remoteBrandStyles + 'body{font:16px system-ui;max-width:650px;margin:3rem auto;padding:1rem;color:#142238;background:#f5f7fb}main{background:#fff;padding:2rem;border-radius:12px}label{display:block;margin:1rem 0}input,button{padding:.7rem;font:inherit}button{margin:1rem .5rem 0 0}code{font-size:1.3em}small{display:block;margin:1rem 0}.detail{overflow-wrap:anywhere}</style></head><body><main>' + renderRemoteBrand() + '<h1>' +
     escape(title) + '</h1>' + body + '</main></body></html>';
 }
 
@@ -249,7 +250,7 @@ export function createDevicePairing({
 
   router.use(['/pair', '/api/device-pairings'], (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
     next();
   });
   const json = express.json({ limit: '4kb', strict: true, inflate: false });

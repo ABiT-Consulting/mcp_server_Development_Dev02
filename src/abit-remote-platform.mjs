@@ -15,6 +15,7 @@ import {BrowserBridge} from './abit-browser-bridge.mjs';
 import {NativeDesktopBridge} from './abit-native-desktop.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
+import {REMOTE_BRAND} from './abit-remote-brand.mjs';
 import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
@@ -42,6 +43,7 @@ export function createRemotePlatform(options={}){
   if(pairingRelease&&(!pairingRelease.verified||pairingRelease.publicUrl!==publicUrl||path.resolve(pairingRelease.databasePath)!==path.join(runtimeDirectory,'auth.sqlite')))throw new Error('Device pairing release does not match this gateway');
   if(pairingRelease?.nodeArchiveBytes!==undefined&&!Buffer.isBuffer(pairingRelease.nodeArchiveBytes))throw new Error('Invalid verified Node archive');
   const nodeArchiveBytes=pairingRelease?.nodeArchiveBytes?Buffer.from(pairingRelease.nodeArchiveBytes):undefined;
+  const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
   let auth,jobs,proxy,agentProxy;
@@ -49,7 +51,7 @@ export function createRemotePlatform(options={}){
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
       persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
     });
@@ -67,10 +69,14 @@ export function createRemotePlatform(options={}){
       const expected=new URL(publicUrl);
       const permittedHosts=new Set([expected.host.toLowerCase(),...(options.internalHosts||[])]);
       if(!permittedHosts.has(hostname))return res.status(421).json({error:{code:'HOST_DENIED'}});
-      if(req.headers.origin&&req.headers.origin!==publicUrl)return res.status(403).json({error:{code:'ORIGIN_DENIED'}});
+      const publicBrandAsset=['GET','HEAD'].includes(req.method)&&[REMOTE_BRAND.logoPath,...brandIconAliases].includes(req.path);
+      if(req.headers.origin&&req.headers.origin!==publicUrl&&!publicBrandAsset)return res.status(403).json({error:{code:'ORIGIN_DENIED'}});
       next();
     });
     app.get('/health',(_req,res)=>res.json({status:'ok',service:'abit-remote',version:PLATFORM_VERSION}));
+    // The same public asset identifies the website and MCP connection.
+    app.get(REMOTE_BRAND.logoPath,(_req,res)=>res.set({'Cache-Control':'public, max-age=3600','Access-Control-Allow-Origin':'*'}).type('image/png').sendFile(path.join(sourceDirectory,'abit-remote-ar.png')));
+    app.get(brandIconAliases,(_req,res)=>res.set('Access-Control-Allow-Origin','*').redirect(308,REMOTE_BRAND.logoPath));
     auth.install(app);
     proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>auth.authenticateDashboard(req),tlsCa:options.tlsCa});
     if(options.meshAgentBaseUrl){
@@ -127,8 +133,8 @@ export function createRemotePlatform(options={}){
     app.get('/assets/connect.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-connect.js')));
     app.get('/connect',async(req,res)=>{
       const principal=await auth.authenticateDashboard(req);
-      res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
-      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),googleEnabled:Boolean(options.googleClientId)}));
+      res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
+      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),googleEnabled:Boolean(options.googleClientId||options.entra)}));
     });
     for(const [route,filename,key] of [
       ['/install/windows.ps1','abit-connect-windows.ps1','installer'],
@@ -182,16 +188,21 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
   if(!['127.0.0.1','::1','localhost'].includes(host)&&process.env.ABIT_ALLOW_EXTERNAL_BIND!=='true')throw new Error('Use a loopback reverse proxy or explicitly configure ABIT_ALLOW_EXTERNAL_BIND');
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid ABIT_PORT');
   const publicUrl=process.env.ABIT_PUBLIC_URL||'http://127.0.0.1:'+port;
+  const entra=(process.env.ABIT_ENTRA_TENANT_ID||process.env.ABIT_ENTRA_CLIENT_ID)?{
+    tenantId:process.env.ABIT_ENTRA_TENANT_ID,clientId:process.env.ABIT_ENTRA_CLIENT_ID,
+    requiredGroupIds:(process.env.ABIT_ENTRA_REQUIRED_GROUP_IDS||'').split(',').map(value=>value.trim()).filter(Boolean),
+    upnDomains:(process.env.ABIT_ENTRA_UPN_DOMAINS||'abitcons.com').split(',').map(value=>value.trim()).filter(Boolean)
+  }:undefined;
   const devicePairingRelease=process.env.ABIT_DEVICE_PAIRING_ENABLED==='1'?await loadDevicePairingRelease({
     publicUrl,runtimeDirectory:process.env.ABIT_RUNTIME_DIR,meshConfigPath:process.env.ABIT_MESH_CONFIG,
-    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,entra,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
   }):undefined;
   const platform=createRemotePlatform({
     publicUrl,devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
-    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],

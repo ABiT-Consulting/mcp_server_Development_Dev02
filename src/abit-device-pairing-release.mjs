@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { preflightMesh } from '../scripts/abit-mesh-start.mjs';
+import { validateEntraConfiguration } from './abit-entra-profile.mjs';
+import { validateAdConfiguration, adConfigurationFromNative } from './abit-ad-profile.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WINDOWS_AGENT_PIN = Object.freeze({
@@ -19,7 +21,7 @@ export const WINDOWS_NODE_ARCHIVE = Object.freeze({
 });
 const hash = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
 const samePath = (a, b) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
-function fail() { throw new Error('Device pairing requires the reviewed Mesh admission configuration, Google sign-in and pinned installation artifacts.'); }
+function fail() { throw new Error('Device pairing requires the reviewed Mesh admission configuration, reviewed sign-in and pinned installation artifacts.'); }
 function regular(filename, maximum) {
   for (let current = path.resolve(filename); current !== path.dirname(current); current = path.dirname(current)) {
     if (existsSync(current) && lstatSync(current).isSymbolicLink()) fail();
@@ -45,16 +47,45 @@ export function renderWindowsInstaller(source, publicUrl) {
   if (source.indexOf(marker) < 0 || source.indexOf(marker) !== source.lastIndexOf(marker)) fail();
   return source.replace(marker, "$script:AbitPublicOrigin='" + origin.origin + "'");
 }
+export function verifyPairingIdentityProvider({ plan, config, googleClientId, entra, ad, adGoogleMigration = false }) {
+  if (typeof adGoogleMigration !== 'boolean') fail();
+  if (ad !== undefined) {
+    const expected = validateAdConfiguration(ad), domain = config.domains?.console;
+    if (entra !== undefined || plan.adAuth !== true || plan.entraOidc || domain?.auth !== 'abit-ad' ||
+        JSON.stringify(adConfigurationFromNative(domain.abitad)) !== JSON.stringify(expected) ||
+        JSON.stringify(plan.ad) !== JSON.stringify(expected) || plan.adGoogleMigration !== adGoogleMigration ||
+        (domain.abitad_google_migration === true) !== adGoogleMigration || (typeof googleClientId === 'string') !== adGoogleMigration ||
+        plan.googleOidc !== adGoogleMigration) fail();
+    if (adGoogleMigration && (domain.authstrategies?.oidc?.custom?.preset !== 'google' ||
+        domain.authstrategies.oidc.client?.client_id !== googleClientId)) fail();
+    return adGoogleMigration ? 'ad-google-migration' : 'ad';
+  }
+  if (adGoogleMigration || plan.adAuth || config.domains?.console?.auth === 'abit-ad') fail();
+  if (googleClientId !== undefined && entra !== undefined) fail();
+  const native = config.domains?.console?.authstrategies?.oidc;
+  if (entra !== undefined) {
+    const expected = validateEntraConfiguration(entra);
+    if (plan.entraOidc !== true || plan.googleOidc !== false || native?.custom?.preset !== 'azure' ||
+        native?.client?.client_id !== expected.clientId || native.custom.tenant_id !== expected.tenantId ||
+        JSON.stringify(native.custom.abit_required_groups) !== JSON.stringify(expected.requiredGroupIds) ||
+        JSON.stringify(native.custom.abit_upn_domains) !== JSON.stringify(expected.upnDomains) ||
+        JSON.stringify(plan.entra) !== JSON.stringify(expected)) fail();
+    return 'entra';
+  }
+  if (typeof googleClientId !== 'string' || plan.googleOidc !== true || plan.entraOidc ||
+      native?.custom?.preset !== 'google' || native?.client?.client_id !== googleClientId) fail();
+  return 'google';
+}
 export async function loadDevicePairingRelease({
-  publicUrl, runtimeDirectory, meshConfigPath, googleClientId, meshBaseUrl, meshAgentBaseUrl, root = repository
+  publicUrl, runtimeDirectory, meshConfigPath, googleClientId, entra, ad, adGoogleMigration = false, meshBaseUrl, meshAgentBaseUrl, root = repository
 }) {
-  if (typeof meshConfigPath !== 'string' || !path.isAbsolute(meshConfigPath) || typeof googleClientId !== 'string' || !runtimeDirectory) fail();
+  if (typeof meshConfigPath !== 'string' || !path.isAbsolute(meshConfigPath) || (typeof googleClientId !== 'string' && entra === undefined && ad === undefined) || !runtimeDirectory) fail();
   const plan = await preflightMesh({ configPath: meshConfigPath, root });
   const config = normalize(JSON.parse(regular(meshConfigPath, 1048576).toString('utf8')));
   const databasePath = path.join(path.resolve(runtimeDirectory), 'auth.sqlite');
-  if (!plan.googleOidc || plan.publicUrl !== new URL(publicUrl).origin ||
-      typeof config.settings?.abitdeviceadmissiondatabase !== 'string' || !samePath(config.settings.abitdeviceadmissiondatabase, databasePath) ||
-      config.domains?.console?.authstrategies?.oidc?.client?.client_id !== googleClientId) fail();
+  verifyPairingIdentityProvider({ plan, config, googleClientId, entra, ad, adGoogleMigration });
+  if (plan.publicUrl !== new URL(publicUrl).origin ||
+      typeof config.settings?.abitdeviceadmissiondatabase !== 'string' || !samePath(config.settings.abitdeviceadmissiondatabase, databasePath)) fail();
   const web = new URL(meshBaseUrl), agent = new URL(meshAgentBaseUrl);
   if (![web, agent].every(url => url.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(url.hostname) && url.pathname === '/console/' && !url.username && !url.password && !url.search && !url.hash) ||
       Number(web.port) !== plan.meshPort || Number(agent.port) !== plan.agentPort) fail();

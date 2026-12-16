@@ -1,5 +1,8 @@
 import express from 'express';
 import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './abit-google-signin.mjs';
+import { createEntraSignIn, validateEntraConfiguration } from './abit-entra-signin.mjs';
+import { validateAdConfiguration, isAdUpn, isAdNativeIdentity } from './abit-ad-profile.mjs';
+import { createAdAuthorization } from './abit-ad-authorization.mjs';
 import { remoteBrandHead, remoteBrandStyles, renderRemoteBrand } from './abit-remote-brand.mjs';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { createOwnerInvitation } from './abit-remote-invitation.mjs';
@@ -11,7 +14,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
-import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError, TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 
 const SCOPE = 'mcp:tools';
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -78,7 +81,7 @@ function appendPrivateDiagnostic(path, line) {
  */
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
-  googleClientId, googleMesh, onSessionEnded, devicePairing,
+  googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
   allowedRedirectUris = [], now = () => Date.now(), persistentAuthorization = false,
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -90,6 +93,13 @@ export function createRemoteAuth({
   if (issuer.protocol === 'http:' && issuer.hostname === '[::1]') throw new Error('Use localhost or 127.0.0.1 for HTTP SDK development');
   const origin = issuer.origin, resource = origin + '/mcp';
   if (googleClientId !== undefined) validateGoogleClientId(googleClientId);
+  const entraConfiguration = entra === undefined ? null : validateEntraConfiguration(entra);
+  const adConfiguration = ad === undefined ? null : validateAdConfiguration(ad);
+  if (typeof adGoogleMigration !== 'boolean' || (adGoogleMigration && (!adConfiguration || !googleClientId)) ||
+      (adConfiguration && !!googleClientId !== adGoogleMigration) ||
+      (entraConfiguration && (googleClientId || adConfiguration || adGoogleMigration))) {
+    throw new Error('Select one reviewed identity provider, or the explicit existing-Google-only AD migration profile.');
+  }
   const mesh = new URL(meshBaseUrl);
   if (mesh.username || mesh.password || mesh.search || mesh.hash || (mesh.protocol !== 'https:' && !(mesh.protocol === 'http:' && LOOPBACK.has(mesh.hostname)))) throw new Error('Mesh URL must use HTTPS or development loopback HTTP');
   if (!Array.isArray(allowedRedirectUris)) throw new Error('allowedRedirectUris must be an array');
@@ -133,6 +143,39 @@ export function createRemoteAuth({
   db.prepare('INSERT OR IGNORE INTO auth_meta(key,value) VALUES (?,?)').run('resource', resource);
   let closed = false, installed = false, meshLogin = loginMesh;
   const time = () => Math.floor(now() / 1000);
+  const notifyWorkIdentityEnded = userId => { try { onWorkIdentityEnded?.(userId); } catch { /* Authorization revocation is independent of resource cleanup. */ } };
+  const adAuthorization = adConfiguration ? createAdAuthorization({
+    configuration:adConfiguration, check:adStatusCheck, now,
+    onDenied:userId=>revokeWorkIdentity(userId,'directory-ineligible'),
+    onUnavailable:notifyWorkIdentityEnded
+  }) : null;
+  async function requireWorkUserId(userId) {
+    if (!adAuthorization) return null;
+    if (adGoogleMigration && typeof userId === 'string' && /^user\/console\/~oidc:[A-Za-z0-9_-]{1,255}$/.test(userId)) return null;
+    return adAuthorization.require(userId);
+  }
+  function activeWorkContext(context) {
+    if (!context || typeof context.userId !== 'string' || typeof context.sessionId !== 'string') return false;
+    if (context.scope === 'dashboard') return !!db.prepare('SELECT 1 FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at>?').get(context.sessionId,context.userId,time());
+    if (context.scope === SCOPE) {
+      try { return readGrant(context.sessionId).user_id === context.userId; } catch { return false; }
+    }
+    return false;
+  }
+  async function requireWorkIdentity(context) {
+    if (!adAuthorization) return null;
+    if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
+    const proof = await requireWorkUserId(context.userId);
+    if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
+    return proof;
+  }
+  async function requireWorkGrant(grant, TokenError) {
+    try { return await requireWorkUserId(grant.user_id); }
+    catch (error) {
+      if (error?.code === 'AD_DIRECTORY_UNAVAILABLE') throw new TemporarilyUnavailableError('Company directory authorization is temporarily unavailable.');
+      throw new TokenError('Account authority is no longer active.');
+    }
+  }
   const mac = value => createHmac('sha256', key).update(value).digest('base64url');
 
   function encrypt(value, aad) {
@@ -228,6 +271,7 @@ export function createRemoteAuth({
   function formCsp(callbackOrigin) {
     const targets = ["'self'"];
     if (googleClientId) targets.push('https://accounts.google.com');
+    if (entraConfiguration) targets.push('https://login.microsoftonline.com');
     if (callbackOrigin && callbackOrigin !== origin && !targets.includes(callbackOrigin)) targets.push(callbackOrigin);
     return "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action " + targets.join(' ') + "; frame-ancestors 'none'; base-uri 'none'";
   }
@@ -271,9 +315,21 @@ export function createRemoteAuth({
     const form = random(), csrf = random(), old = sessionRecord(req);
     db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha(form), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
     setCookie(res, loginCookie, form, ttl.request);
-    const googleForm = googleClientId ? '<p>Choose your Google account to sign in or create your account.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Google</button></form><small>No separate ABiT authenticator setup is required for Google sign-in.</small><details><summary>Sign in with an administrator account</summary>' : '<p>Use your account on the configured ABiT device service.</p>';
-    res.status(status).type('html').send(page('Sign in to ABiT Remote', (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') + googleForm +
-      '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>' + (googleClientId ? '</details>' : '')));
+    if (adConfiguration) {
+      const legacy = adGoogleMigration ? '<details><summary>Existing Google sign-in during migration</summary><p>Use this only for an existing ABiT Google account while its server access is being transferred.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with existing Google account</button></form></details>' : '';
+      return res.status(status).type('html').send(page('Sign in to ABiT Remote',
+        (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
+        '<p>Use your own ABiT Windows Active Directory account.</p><form method="post" action="/login">' +
+        '<input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Company account</label>' +
+        '<input id="username" name="username" autocomplete="username" placeholder="jam.kamran@' + escapeHtml(adConfiguration.upnSuffix) + '" required maxlength="256">' +
+        '<label for="password">Windows account password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
+        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + legacy));
+    }
+    const federatedForm = entraConfiguration
+      ? '<p>Sign in with your ABiT work account, such as <strong>jam.kamran@' + escapeHtml(entraConfiguration.upnDomains[0]) + '</strong>.</p><form method="post" action="/login/entra"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Microsoft</button></form><small>Use your own company account. Your organization manages sign-in and account access.</small><details><summary>Sign in with an administrator account</summary>'
+      : googleClientId ? '<p>Choose your Google account to sign in or create your account.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Google</button></form><small>No separate ABiT authenticator setup is required for Google sign-in.</small><details><summary>Sign in with an administrator account</summary>' : '<p>Use your account on the configured ABiT device service.</p>';
+    res.status(status).type('html').send(page('Sign in to ABiT Remote', (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') + federatedForm +
+      '<form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="256"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="token">Verification code (if required)</label><input id="token" name="token" autocomplete="one-time-code" maxlength="512"><small>Your password and verification code are used only for this sign-in.</small><button type="submit">Sign in</button></form>' + ((googleClientId || entraConfiguration) ? '</details>' : '')));
   }
 
   function safeError(res, status, message) { res.status(status).type('html').send(page('Request could not be completed', '<p role="alert">' + escapeHtml(message) + '</p><p><a href="/login">Open Sign in again</a></p>')); }
@@ -360,6 +416,13 @@ export function createRemoteAuth({
     },
     async exchangeAuthorizationCode(client, code, _verifier, redirectUri, target) {
       checkResource(target);
+      if (adAuthorization) {
+        const preview=db.prepare('SELECT * FROM auth_codes WHERE code_hash=?').get(sha(code));
+        if (!preview || preview.client_id!==client.client_id || preview.used || preview.expires_at<=time() || !redirectUri || preview.redirect_uri!==redirectUri) throw new InvalidGrantError('Authorization code is unavailable');
+        const grant=readGrant(preview.grant_id);
+        if (grant.client_id!==preview.client_id) throw new InvalidGrantError('Authorization code is unavailable');
+        await requireWorkGrant(grant,InvalidGrantError);
+      }
       return transaction(() => {
         const row = db.prepare('SELECT * FROM auth_codes WHERE code_hash=?').get(sha(code));
         if (!row || row.client_id !== client.client_id || row.used || row.expires_at <= time() || !redirectUri || redirectUri !== row.redirect_uri) throw new InvalidGrantError('Authorization code is unavailable');
@@ -371,6 +434,14 @@ export function createRemoteAuth({
     },
     async exchangeRefreshToken(client, token, scopes, target) {
       checkResource(target); scopeOf(scopes);
+      if (adAuthorization) {
+        const preview=db.prepare('SELECT * FROM auth_tokens WHERE token_hash=? AND kind=?').get(sha(token),'refresh');
+        if (!preview || preview.client_id!==client.client_id || preview.resource!==resource || preview.scope!==SCOPE) throw new InvalidGrantError('Refresh token is unavailable');
+        const grant=readGrant(preview.grant_id);
+        if (grant.client_id!==preview.client_id) throw new InvalidGrantError('Refresh token is unavailable');
+        // Replay still revokes immediately, even while the directory is unavailable.
+        if (!preview.consumed) await requireWorkGrant(grant,InvalidGrantError);
+      }
       const outcome = transaction(() => {
         const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=? AND kind=?').get(sha(token), 'refresh');
         if (!row || row.client_id !== client.client_id || row.resource !== resource || row.scope !== SCOPE) throw new InvalidGrantError('Refresh token is unavailable');
@@ -396,7 +467,10 @@ export function createRemoteAuth({
       let grant;
       try { grant = readGrant(row.grant_id); } catch { throw new InvalidTokenError('Access token is unavailable'); }
       if (grant.client_id !== row.client_id) throw new InvalidTokenError('Access token is unavailable');
-      return { token, clientId: row.client_id, scopes: [SCOPE], expiresAt: row.expires_at, resource: new URL(resource), extra: { grantId: grant.gid } };
+      const workProof=adAuthorization ? await requireWorkGrant(grant,InvalidTokenError) : null;
+      try { grant=readGrant(row.grant_id); } catch { throw new InvalidTokenError('Access token is unavailable'); }
+      if (row.expires_at<=time()) throw new InvalidTokenError('Access token is unavailable');
+      return { token, clientId: row.client_id, scopes: [SCOPE], expiresAt: workProof ? Math.min(row.expires_at,workProof.expiresAt) : row.expires_at, resource: new URL(resource), extra: { grantId: grant.gid } };
     },
     async revokeToken(client, request) {
       const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash=?').get(sha(request.token));
@@ -437,9 +511,13 @@ export function createRemoteAuth({
     setCookie(res, loginCookie, '', 0);
     return form;
   }
-  function finishLogin(req, res, result, form) {
+  async function finishLogin(req, res, result, form) {
+    if (adAuthorization) {
+      try { await requireWorkUserId(result.identity._id); }
+      catch (error) { return showLogin(req,res,form.return_to,error?.code==='AD_DIRECTORY_UNAVAILABLE'?'Company directory authorization is temporarily unavailable. Try again shortly.':'Your company account is not currently authorized.',error?.code==='AD_DIRECTORY_UNAVAILABLE'?503:403); }
+    }
     enrollment.clear(req, res);
-    google?.clear(req, res);
+    google?.clear(req, res); entraSignIn?.clear(req, res);
     const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
     const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
     transaction(() => {
@@ -459,6 +537,34 @@ export function createRemoteAuth({
     consumeLoginForm, currentSessionId: req => sessionRecord(req)?.sid || null,
     finishLogin, showLogin, safeError
   }) : null;
+  const entraSignIn = entraConfiguration ? createEntraSignIn({
+    configuration: entraConfiguration, meshBaseUrl, origin, tlsCa, adapter: entraMesh,
+    db, encrypt, decrypt, time, ttl: ttl.request, secure, setCookie, getCookie: cookie, withinRate,
+    consumeLoginForm, currentSessionId: req => sessionRecord(req)?.sid || null,
+    finishLogin, showLogin, safeError
+  }) : null;
+
+  // Trusted directory/admin integration hook. It is deliberately not an HTTP route.
+  // A caller must already have verified the directory event; this method does not
+  // claim to poll the directory or detect membership changes automatically.
+  function revokeWorkIdentity(userId, reason = 'admin-revoked') {
+    const prefix = adConfiguration ? 'user/console/~ad:' + adConfiguration.domainSid + '-' : entraConfiguration ? 'user/console/~entra:' + entraConfiguration.tenantId + ':' : null;
+    const validSuffix = typeof userId === 'string' && prefix && (adConfiguration ? /^[1-9][0-9]{0,9}$/.test(userId.slice(prefix.length)) && Number(userId.slice(prefix.length)) <= 4294967295 : /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(userId.slice(prefix.length)));
+    if (closed || !prefix || typeof userId !== 'string' || !userId.startsWith(prefix) ||
+        !validSuffix ||
+        !['directory-disabled', 'directory-group-removed', 'directory-ineligible', 'admin-revoked'].includes(reason)) throw new Error('A verified work-account identity and revocation reason are required.');
+    const ended = db.prepare('SELECT sid FROM auth_sessions WHERE user_id=?').all(userId);
+    const revokedGrants = transaction(() => {
+      const changed = db.prepare('UPDATE auth_grants SET revoked=1 WHERE user_id=? AND revoked=0').run(userId).changes;
+      db.prepare('DELETE FROM auth_sessions WHERE user_id=?').run(userId);
+      return changed;
+    });
+    adAuthorization?.forget(userId);
+    for (const session of ended) onSessionEnded?.(session.sid);
+    notifyWorkIdentityEnded(userId);
+    return { userId, reason, revokedGrants, endedSessions: ended.length };
+  }
+
   let pairing = null;
   try {
     pairing = devicePairing ? createDevicePairing({
@@ -483,7 +589,22 @@ export function createRemoteAuth({
       res.set({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': formCsp() });
       next();
     }, express.urlencoded({ extended: false, limit: '12kb', parameterLimit: 12 }));
+    if (adAuthorization) forms.use(async (req,res,next) => {
+      // Sign-in/account switching stays available even after an old account loses access.
+      if (req.path.startsWith('/login') || req.path==='/logout' || req.path===GOOGLE_CALLBACK ||
+          ['/token','/register','/revoke','/mcp'].includes(req.path) || req.path.startsWith('/.well-known/')) return next();
+      const row=sessionRecord(req);if(!row)return next();
+      try { await requireWorkUserId(row.user_id); return next(); }
+      catch(error) {
+        const unavailable=error?.code==='AD_DIRECTORY_UNAVAILABLE',status=unavailable?503:403;
+        res.set('Cache-Control','no-store');
+        if(req.path.startsWith('/api/'))return res.status(status).json({error:{code:unavailable?'AD_DIRECTORY_UNAVAILABLE':'AD_DIRECTORY_DENIED'}});
+        return safeError(res,status,unavailable?'Company directory authorization is temporarily unavailable.':'Your company account is not currently authorized.');
+      }
+    });
+    if (adConfiguration) forms.use(['/setup', '/api/setup/approve', '/mfa/setup', '/mfa/cancel'], (_req,res) => safeError(res,404,'Account settings are managed in your company directory.'));
     google?.install(forms);
+    entraSignIn?.install(forms);
     enrollment.install(forms);
     ownerSetup.install(forms);
     forms.post('/api/setup/approve', (req, res, next) => {
@@ -518,17 +639,23 @@ export function createRemoteAuth({
       if (!withinRate(req, 'login', 15)) return safeError(res, 429, 'Too many sign-in attempts. Please wait.');
       const { username, password, token } = req.body;
       if (typeof username !== 'string' || !username.trim() || username.length > 256 || typeof password !== 'string' || !password || password.length > 4096 || (token !== undefined && (typeof token !== 'string' || token.length > 512))) return showLogin(req, res, form.return_to, 'Enter a valid username, password and optional verification code.', 400);
+      if (adConfiguration && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
+        delete req.body.password; delete req.body.token;
+        return showLogin(req, res, form.return_to, 'Enter your full company account, such as jam.kamran@' + adConfiguration.upnSuffix + ', and its Windows password.', 400);
+      }
       let result;
       try {
         meshLogin ||= (await import('./abit-mesh-client.mjs')).loginMesh;
         result = await meshLogin({ baseUrl: meshBaseUrl, username: username.trim(), password, ...(token ? { token } : {}), tlsCa });
       } catch (error) {
         const mfa = error?.code === 'MFA_REQUIRED' || error?.code === 'MFA_INVALID';
-        return showLogin(req, res, form.return_to, mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
+        return showLogin(req, res, form.return_to, adConfiguration ? 'Sign in failed. Check your company account and Windows password, or contact your administrator.' : mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
       } finally {
         delete req.body.password; delete req.body.token;
       }
       if (!result || typeof result.cookie !== 'string' || result.cookie.length < 8 || result.cookie.length > 65536 || typeof result.identity?._id !== 'string' || !result.identity._id.startsWith('user/') || result.identity._id.length > 512) return showLogin(req, res, form.return_to, 'The device service did not confirm a valid account.', 502);
+      if (adConfiguration && (!isAdNativeIdentity(result.identity, adConfiguration) ||
+          result.identity.email.toLowerCase() !== username.trim().toLowerCase() || result.enrollmentRequired === true)) return showLogin(req,res,form.return_to,'The device service did not confirm your company account.',502);
       if (result.enrollmentRequired === true) {
         transaction(() => {
           if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
@@ -537,7 +664,7 @@ export function createRemoteAuth({
           if (pending && form.previous_sid) db.prepare('UPDATE auth_requests SET sid=NULL WHERE request_hash=? AND sid=? AND used=0').run(sha(pending), form.previous_sid);
         });
         if (form.previous_sid) onSessionEnded?.(form.previous_sid);
-        google?.clear(req, res);
+        google?.clear(req, res); entraSignIn?.clear(req, res);
         setCookie(res, sessionCookie, '', 0);
         return enrollment.begin(req, res, result, form.return_to);
       }
@@ -598,7 +725,7 @@ export function createRemoteAuth({
       try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid sign-out form or origin.'); }
       const session = sessionRecord(req);
       if (session) { db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid); onSessionEnded?.(session.sid); }
-      google?.clear(req, res);
+      google?.clear(req, res); entraSignIn?.clear(req, res);
       setCookie(res, sessionCookie, '', 0);
       res.redirect(303, '/login');
     });
@@ -614,7 +741,7 @@ export function createRemoteAuth({
   }
   cleanup();
   return {
-    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing,
-    close() { if (!closed) { closed = true; registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
+    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing, revokeWorkIdentity, requireWorkIdentity,
+    close() { if (!closed) { closed = true; adAuthorization?.close(); registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
   };
 }

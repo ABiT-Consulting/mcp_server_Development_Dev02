@@ -167,7 +167,7 @@ test('CLI failures and unsupported plaintext credential arguments reveal no cred
 });
 
 test('device pairing opt-in binds native admission and gateway to one private database',()=>{
-  assert.throws(()=>buildReleasePlan({devicePairing:true},{}),/requires the Google OIDC/);
+  assert.throws(()=>buildReleasePlan({devicePairing:true},{}),/requires the reviewed Google, Entra or direct AD sign-in/);
   assert.throws(()=>buildReleasePlan({devicePairing:'true'},environment),/explicit boolean/);
   const disabled=buildReleasePlan({googleOidc:true},environment);
   assert.equal(disabled.gatewayEnv.ABIT_DEVICE_PAIRING_ENABLED,undefined);

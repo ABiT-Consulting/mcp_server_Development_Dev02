@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { ensurePrivateDirectory } from '../src/abit-private-runtime.mjs';
 import { assertHubNodeVersion } from './abit-mesh-start.mjs';
+import { validateEntraConfiguration, entraIssuer } from '../src/abit-entra-profile.mjs';
+import { validateAdConfiguration, adNativeConfiguration } from '../src/abit-ad-profile.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pinnedMeshVersion = '1.3.2';
@@ -67,12 +69,46 @@ function googleStrategy(publicUrl, environment) {
     newAccountsRights: []
   };
 }
+function entraStrategy(publicUrl, environment) {
+  const split = value => value ? String(value).split(',').map(item => item.trim()).filter(Boolean) : undefined;
+  let config;
+  try { config = validateEntraConfiguration({
+    tenantId: environment?.ABIT_ENTRA_TENANT_ID, clientId: environment?.ABIT_ENTRA_CLIENT_ID,
+    requiredGroupIds: split(environment?.ABIT_ENTRA_REQUIRED_GROUP_IDS), upnDomains: split(environment?.ABIT_ENTRA_UPN_DOMAINS)
+  }); } catch { fail('Entra requires an exact organizational tenant, application client ID and valid work-account policy in the protected environment.'); }
+  const clientSecret = environment?.ABIT_ENTRA_CLIENT_SECRET;
+  if (typeof clientSecret !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(clientSecret)) fail('Entra requires its private client credential through a protected environment file, never a command-line value.');
+  return {
+    config,
+    strategy: {
+      client: { client_id: config.clientId, client_secret: clientSecret, redirect_uri: publicUrl.origin + googleCallbackPath },
+      custom: { preset: 'azure', tenant_id: config.tenantId, abit_required_groups: [...config.requiredGroupIds], abit_upn_domains: [...config.upnDomains] },
+      newAccounts: true, newAccountsRights: []
+    }
+  };
+}
+function adPolicy(environment) {
+  try { return validateAdConfiguration({
+    realm:environment?.ABIT_AD_REALM, upnSuffix:environment?.ABIT_AD_UPN_SUFFIX,
+    dcHostname:environment?.ABIT_AD_DC_HOSTNAME, searchBase:environment?.ABIT_AD_SEARCH_BASE,
+    domainSid:environment?.ABIT_AD_DOMAIN_SID, netbiosDomain:environment?.ABIT_AD_NETBIOS_DOMAIN,
+    requiredGroupSids:typeof environment?.ABIT_AD_REQUIRED_GROUP_SIDS === 'string' ? environment.ABIT_AD_REQUIRED_GROUP_SIDS.split(',').map(value=>value.trim()).filter(Boolean) : undefined
+  }); } catch { fail('Direct AD requires the pinned realm, company UPN suffix, private DC, search base, domain SID, NetBIOS domain and allowed group SIDs in the protected environment.'); }
+}
 export function buildReleasePlan(options = {}, environment = process.env) {
   const publicUrl = httpsOrigin(options.publicUrl || 'https://mcp.abit.ai');
   if (options.googleOidc !== undefined && typeof options.googleOidc !== 'boolean') fail('Google OIDC requires an explicit boolean opt-in.');
+  if (options.entraOidc !== undefined && typeof options.entraOidc !== 'boolean') fail('Entra OIDC requires an explicit boolean opt-in.');
+  if (options.googleOidc === true && options.entraOidc === true) fail('Select either Google or Entra OIDC for the native console callback.');
+  if (options.adAuth !== undefined && typeof options.adAuth !== 'boolean') fail('Direct AD requires an explicit boolean opt-in.');
+  if (options.adGoogleMigration !== undefined && typeof options.adGoogleMigration !== 'boolean') fail('AD Google migration requires an explicit boolean opt-in.');
+  if ((options.adAuth && options.entraOidc) || (options.adGoogleMigration && (!options.adAuth || !options.googleOidc)) ||
+      (options.adAuth && !!options.googleOidc !== !!options.adGoogleMigration)) fail('Direct AD permits only its explicit existing-Google-only migration profile alongside Google.');
+  const ad = options.adAuth === true ? adPolicy(environment) : null;
   const google = options.googleOidc === true ? googleStrategy(publicUrl, environment) : null;
+  const entra = options.entraOidc === true ? entraStrategy(publicUrl, environment) : null;
   if (options.devicePairing !== undefined && typeof options.devicePairing !== 'boolean') fail('Device pairing requires an explicit boolean opt-in.');
-  if (options.devicePairing === true && !google) fail('Self-service device pairing requires the Google OIDC sign-in configuration.');
+  if (options.devicePairing === true && !google && !entra && !ad) fail('Self-service device pairing requires the reviewed Google, Entra or direct AD sign-in configuration.');
   const runtimeBase = path.join(repository, '.runtime');
   const output = safePath(options.output || path.join(runtimeBase, 'abit-remote-release'));
   const relative = path.relative(runtimeBase, output);
@@ -122,6 +158,28 @@ export function buildReleasePlan(options = {}, environment = process.env) {
     meshConfig.domains.console.authStrategies = { oidc: google };
     gatewayEnv.ABIT_GOOGLE_CLIENT_ID = google.client.client_id;
   }
+  if (entra) {
+    meshConfig.domains.console.authStrategies = { oidc: entra.strategy };
+    gatewayEnv.ABIT_ENTRA_TENANT_ID = entra.config.tenantId;
+    gatewayEnv.ABIT_ENTRA_CLIENT_ID = entra.config.clientId;
+    gatewayEnv.ABIT_ENTRA_REQUIRED_GROUP_IDS = entra.config.requiredGroupIds.join(',');
+    gatewayEnv.ABIT_ENTRA_UPN_DOMAINS = entra.config.upnDomains.join(',');
+  }
+  if (ad) {
+    Object.assign(meshConfig.domains.console, {
+      auth:'abit-ad', abitad:adNativeConfiguration(ad),
+      ldapUserKey:'abitImmutableId', ldapUserName:'samAccountName',
+      ldapUserEmail:'userPrincipalName', ldapUserRealName:'displayName',
+      ...(options.adGoogleMigration ? {abitad_google_migration:true} : {})
+    });
+    Object.assign(gatewayEnv, {
+      ABIT_AD_ENABLED:'1', ABIT_AD_REALM:ad.realm, ABIT_AD_UPN_SUFFIX:ad.upnSuffix,
+      ABIT_AD_DC_HOSTNAME:ad.dcHostname, ABIT_AD_SEARCH_BASE:ad.searchBase,
+      ABIT_AD_DOMAIN_SID:ad.domainSid, ABIT_AD_NETBIOS_DOMAIN:ad.netbiosDomain,
+      ABIT_AD_REQUIRED_GROUP_SIDS:ad.requiredGroupSids.join(','),
+      ...(options.adGoogleMigration ? {ABIT_AD_GOOGLE_MIGRATION:'1'} : {})
+    });
+  }
   if (options.devicePairing === true) {
     meshConfig.settings.abitDeviceAdmissionDatabase = path.join(output, 'gateway', 'auth.sqlite');
     gatewayEnv.ABIT_DEVICE_PAIRING_ENABLED = '1';
@@ -133,6 +191,8 @@ export function buildReleasePlan(options = {}, environment = process.env) {
     callbacksConfigured: redirects.length, requiresObservedCallback: redirects.length === 0,
     meshVersion: pinnedMeshVersion,
     googleOidcConfigured: google !== null,
+    ...(ad ? {adAuthConfigured:true, ad, adGoogleMigration:options.adGoogleMigration === true} : {}),
+    ...(entra ? { entraOidcConfigured: true, entraOidc: { tenantId: entra.config.tenantId, issuer: entraIssuer(entra.config), redirectUri: entra.strategy.client.redirect_uri, scopes: ['openid', 'profile', 'email'], requiredGroupIds: [...entra.config.requiredGroupIds], upnDomains: [...entra.config.upnDomains], memberClaimRequired: true } } : {}),
     devicePairingConfigured: options.devicePairing === true,
     googleOidc: google ? { issuer: googleIssuer, redirectUri: google.client.redirect_uri, scopes: ['openid', 'profile', 'email'] } : null,
     publicNativeRoutes: { websocket: nativeWebSockets.map(p => '/console/' + p), get: nativeHttp.map(p => '/console/' + p) },
@@ -141,7 +201,7 @@ export function buildReleasePlan(options = {}, environment = process.env) {
 }
 function operatorNotes(plan) {
   return [
-    '# ABiT Remote — inactive release candidate',
+    '# ABiT Remote - inactive release candidate',
     '',
     'This directory is private. It contains configuration and will hold credentials after startup.',
     'Generation did not start processes, install services, create accounts, download agents or change DNS/tunnels.',
@@ -182,16 +242,29 @@ function operatorNotes(plan) {
     'Production Google branding requires accurate support/ownership details, a verified domain, a public app homepage and applicable privacy/terms URLs. Supply real information; this generator creates no legal policy or provider registration.',
     'Google may apply its own account-security challenge. Federated login does not turn off MFA for local administrative accounts.',
     '',
+    '## Microsoft Entra work-account sign-in (explicit opt-in)',
+    plan.entraOidcConfigured ? 'This inactive candidate contains the reviewed tenant-specific Entra OIDC profile. It does not register an application, synchronize AD users, grant access or verify a real company login.' : 'Entra is not configured. Supplying Entra environment values without --entra-oidc does not enable it.',
+    'Supply ABIT_ENTRA_TENANT_ID, ABIT_ENTRA_CLIENT_ID and ABIT_ENTRA_CLIENT_SECRET through a protected Node environment file. ABIT_ENTRA_REQUIRED_GROUP_IDS and ABIT_ENTRA_UPN_DOMAINS are optional comma-separated policy values; company domains default to abitcons.com.',
+    'Register a single-tenant Web application with this exact redirect URI: ' + plan.publicUrl + googleCallbackPath + '. Keep the separately observed ChatGPT callback unchanged.',
+    'The tenant must contain the actual intended AD users with a working approved authentication/synchronization arrangement. A tenant discovery response alone does not prove this.',
+    'Require user assignment in the enterprise application. Configure the optional acct ID-token claim: only explicit member value0 is accepted; guests and missing membership claims are rejected.',
+    'Identity and ownership use tenantID plus immutable objectID. UPN/mail are display and company-domain filter values, never linking keys or automatic device grants.',
+    'When required group IDs are configured, every listed group must be in the signed ID token. Missing, malformed, partial or overage group claims fail closed. No Microsoft Graph directory permissions or automatic group-grant calls are used.',
+    'Group membership in an ID token describes sign-in time. Trusted directory/admin revocation can call revokeWorkIdentity to end that work user sessions and revoke connector grants; automatic directory synchronization is not provided by this release.',
+    'Plan and verify the explicit existing Google-to-work-account device/group migration before disabling the old sign-in. Preserve agent/node certificates and encrypted job history; do not link by matching email or reinstall existing agents.',
+    'Client secrets remain only in private Mesh config.json. Gateway settings contain tenant/client/policy metadata; previews and operator notes never print credentials.',
+    '',
     '## Dependency preparation (after review, no activation)',
     'The hub requires Node22.21.1 or newer; Node24 is the tested family. The separate device worker requires Node22.13+.',
-    plan.googleOidcConfigured ? 'For this Google-enabled candidate, run npm ci --ignore-scripts with optional dependencies included on Windows and Linux. Do not use --omit=optional: Google requires the reviewed openid-client5.7.1, passport0.7.0 and connect-flash0.1.1.' : 'Run from the reviewed repository: npm ci --ignore-scripts. A Linux hub without Google OIDC may use npm ci --omit=optional --ignore-scripts.',
+    plan.entraOidcConfigured ? 'For an Entra-enabled candidate, include the pinned openid-client5.7.1, passport0.7.0 and connect-flash0.1.1 optional dependencies with npm ci --ignore-scripts.' : plan.googleOidcConfigured ? 'For this Google-enabled candidate, run npm ci --ignore-scripts with optional dependencies included on Windows and Linux. Do not use --omit=optional: Google requires the reviewed openid-client5.7.1, passport0.7.0 and connect-flash0.1.1.' : 'Run from the reviewed repository: npm ci --ignore-scripts. A Linux hub without Google OIDC may use npm ci --omit=optional --ignore-scripts.',
     'After every npm ci, apply the exact reviewed patch: node scripts/abit-mesh-security-patch.mjs --apply',
     'Verify it without changes: node scripts/abit-mesh-security-patch.mjs --check',
+    ...(plan.entraOidcConfigured ? ['Apply the reviewed Entra extension: node scripts/abit-mesh-entra-patch.mjs --apply', 'Verify without changes: node scripts/abit-mesh-entra-patch.mjs --check', 'A reviewed rollback can restore the exact Google native bytes with --restore-google; restore matching provider configuration before restarting.'] : []),
     ...(plan.googleOidcConfigured ? ['Apply the additional reviewed Google OIDC patch: node scripts/abit-mesh-oidc-patch.mjs --apply', 'Verify it without changes: node scripts/abit-mesh-oidc-patch.mjs --check'] : []),
     'The patch accepts only the approved Mesh1.3.2 source hash, updates the Windows helper pin and disables runtime npm installation.',
     'Windows hubs require node-windows1.0.0-beta.8 and loadavg-windows1.1.1; Linux hubs do not use those Windows-specific helpers.',
     'The lockfile pins reviewed ws8.23.2/forge1.4.5 overrides and the patched transitive dependencies. Never use npm audit fix --force.',
-    plan.googleOidcConfigured ? 'Recheck npm audit --omit=dev with optional dependencies included, then run the release test gate.' : 'Recheck npm audit --omit=dev (add --omit=optional only for a Linux installation without Google OIDC), then run the release test gate.',
+    (plan.googleOidcConfigured || plan.entraOidcConfigured) ? 'Recheck npm audit --omit=dev with optional dependencies included, then run the release test gate.' : 'Recheck npm audit --omit=dev (add --omit=optional only for a Linux installation without Google OIDC), then run the release test gate.',
     '',
     '## Manual candidate start (after review, not performed by this script)',
     'Mesh preflight: npm run start:mesh -- --config "' + path.join(plan.output, 'config.json') + '" --check',
@@ -247,15 +320,24 @@ function operatorNotes(plan) {
     'Verify hostname, owning account/group, selected runtime and native session after installation. New Windows pairing must confirm its exact certificate identity online.',
     'Do not replace an existing Mesh agent using these helpers; use a separately reviewed migration/upgrade.',
     '',
+    '## Direct Windows Active Directory',
+    plan.adAuthConfigured ? 'The inactive candidate uses online company AD authentication. It does not enable login, synchronize users, change AD policy or transfer existing device rights.' : 'Direct AD is disabled unless --ad-auth is explicitly supplied.',
+    'The reviewed Linux gateway requires fresh private Kerberos credentials, independent KDC verification and LDAP GSSAPI confidentiality to the pinned DC. No simple LDAP bind, cached password or PAM authorization fallback is permitted.',
+    'Supply the exact ABIT_AD_REALM, ABIT_AD_UPN_SUFFIX, ABIT_AD_DC_HOSTNAME, ABIT_AD_SEARCH_BASE, ABIT_AD_DOMAIN_SID, ABIT_AD_NETBIOS_DOMAIN and ABIT_AD_REQUIRED_GROUP_SIDS policy. No directory bind password is stored.',
+    'Apply scripts/abit-mesh-ad-patch.mjs explicitly after npm ci and verify its exact pin before startup. An unavailable trusted KDC verifier or directory denies sign-in.',
+    'The optional --ad-google-migration requires --ad-auth and --google-oidc. Google then accepts only existing immutable identities; new Google accounts are rejected. Retire that temporary option after an actual private AD login and explicit SID-based server access transfer.',
+    'Gateway AD authority requires a positive online directory status no older than 300 seconds. Confirmed directory denial revokes that SID\'s grants and dashboard sessions; unavailability denies further use after the existing proof expires without permanently revoking on an outage.',
+    'Directory accounts are separate identities keyed by domain SID and object SID. Never infer server access from a shared email address. Account passwords and MFA rules remain controlled by AD; local administrator policy is unchanged.',
+    '',
     '## One-command Windows pairing',
     'Pairing opt-in: ' + (plan.devicePairingConfigured ? 'configured; not activated' : 'disabled'),
-    'The --device-pairing option requires --google-oidc and adds the exact same private gateway auth.sqlite admission database to the native service.',
+    'The --device-pairing option requires a reviewed --google-oidc, --entra-oidc or --ad-auth provider and adds the exact same private gateway auth.sqlite admission database to the native service.',
     'Before native startup, use scripts/abit-device-pairing-prepare.mjs --config PATH --write to initialize the auth key/database and durable admission schema without creating any device or group.',
     'Apply the reviewed scripts/abit-mesh-device-admission-patch.mjs explicitly after npm ci. Both native launcher and gateway verify the patch and private registry before enabling pairing.',
     'The verified raw Windows agent must exist at agentbuilds/legacy-1.2.6/MeshService64.exe beneath this Mesh datapath. The pinned release gateway rehashes it before serving installation.',
-    'The /connect page serves the one-command Windows installer only after Google configuration, native admission, exact database binding and pinned artifacts pass preflight.',
+    'The /connect page serves the one-command Windows installer only after identity-provider configuration, native admission, exact database binding and pinned artifacts pass preflight.',
     'The command installs a private Node runtime and Automatic background service, binds the native certificate identity to the approved account, and reports Connected only after exact account/group/node readback.',
-    'Run the actual Google callback and new Windows server pairing acceptance before declaring rollout complete. Existing pilot agent ownership is preserved.',
+    'Run the actual selected-provider callback and new Windows server pairing acceptance before declaring rollout complete. Existing pilot agent ownership is preserved.',
     '',
     '## Release/rollback',
     'No public release is approved by this generated file. Confirm hostname ownership, exact proxy routing and all pending gates.',
@@ -277,12 +359,12 @@ export function writeReleasePlan(plan) {
   const files = {
     'config.json': JSON.stringify(meshConfig, null, 2) + '\n',
     'gateway.env': '# Inactive ABiT release candidate. Load with node --env-file; do not source as shell code.\n' + Object.entries(plan.gatewayEnv).map(([key, value]) => key + '=' + envValue(value)).join('\n') + '\n',
-    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, devicePairingConfigured: plan.devicePairingConfigured, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
+    'release-manifest.json': JSON.stringify({ schema: plan.schema, createdAt: new Date().toISOString(), activation: plan.activation, publicUrl: plan.publicUrl, meshVersion: plan.meshVersion, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ...(plan.entraOidcConfigured ? { entraOidcConfigured: true, entraOidc: plan.entraOidc } : {}), ...(plan.adAuthConfigured ? {adAuthConfigured:true, ad:plan.ad, adGoogleMigration:plan.adGoogleMigration} : {}), devicePairingConfigured: plan.devicePairingConfigured, publicNativeRoutes: plan.publicNativeRoutes }, null, 2) + '\n',
     'OPERATIONS.md': operatorNotes(plan)
   };
   for (const [name, value] of Object.entries(files)) writeFileSync(path.join(privateRoot, name), value, { flag: 'wx', mode: 0o600 });
   ensurePrivateDirectory(privateRoot);
-  return { directory: privateRoot, files: Object.keys(files), activation: 'not-performed', callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc };
+  return { directory: privateRoot, files: Object.keys(files), activation: 'not-performed', callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ...(plan.entraOidcConfigured ? { entraOidcConfigured: true, entraOidc: plan.entraOidc } : {}), ...(plan.adAuthConfigured ? {adAuthConfigured:true, ad:plan.ad, adGoogleMigration:plan.adGoogleMigration} : {}) };
 }
 function parseArgs(args) {
   const options = { oauthRedirects: [] };
@@ -291,6 +373,9 @@ function parseArgs(args) {
     const arg = args[i];
     if (arg === '--write') options.write = true;
     else if (arg === '--google-oidc') options.googleOidc = true;
+    else if (arg === '--entra-oidc') options.entraOidc = true;
+    else if (arg === '--ad-auth') options.adAuth = true;
+    else if (arg === '--ad-google-migration') options.adGoogleMigration = true;
     else if (arg === '--device-pairing') options.devicePairing = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--oauth-redirect') { if (!args[i + 1] || args[i + 1].startsWith('--')) fail('Missing --oauth-redirect value.'); options.oauthRedirects.push(args[++i]); }
@@ -304,10 +389,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     assertHubNodeVersion();
     const options = parseArgs(process.argv.slice(2));
     if (options.help) {
-      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--google-oidc] [--device-pairing] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing ChatGPT callback remains deny-all. Google opt-in requires ABIT_GOOGLE_CLIENT_ID and ABIT_GOOGLE_CLIENT_SECRET from the environment or a private Node --env-file; never pass credential values as command-line arguments.');
+      console.log('Usage: node scripts/abit-remote-configure.mjs --public-url https://mcp.abit.ai [--oauth-redirect EXACT_CHATGPT_CALLBACK] [--google-oidc | --entra-oidc | --ad-auth] [--ad-google-migration] [--device-pairing] [--output .runtime/abit-remote-release] [--gateway-port 3895 --mesh-port 3896 --agent-port 3897] [--write]\nWithout --write, validates a plan only. No command activates services, agents, DNS or tunnels. A missing ChatGPT callback remains deny-all. Provider opt-in requires its tenant/client/secret settings through the environment or a private Node --env-file. Entra uses ABIT_ENTRA_TENANT_ID, ABIT_ENTRA_CLIENT_ID and ABIT_ENTRA_CLIENT_SECRET. Never pass credential values as command-line arguments.');
     } else {
       const plan = buildReleasePlan(options);
-      console.log(JSON.stringify(options.write ? writeReleasePlan(plan) : { valid: true, writesPerformed: false, activation: plan.activation, directory: plan.output, publicUrl: plan.publicUrl, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ports: { gateway: plan.gatewayPort, meshWeb: plan.meshPort, meshAgent: plan.agentPort } }, null, 2));
+      console.log(JSON.stringify(options.write ? writeReleasePlan(plan) : { valid: true, writesPerformed: false, activation: plan.activation, directory: plan.output, publicUrl: plan.publicUrl, callbacksConfigured: plan.callbacksConfigured, requiresObservedCallback: plan.requiresObservedCallback, googleOidcConfigured: plan.googleOidcConfigured, googleOidc: plan.googleOidc, ...(plan.entraOidcConfigured ? { entraOidcConfigured: true, entraOidc: plan.entraOidc } : {}), ...(plan.adAuthConfigured ? {adAuthConfigured:true, ad:plan.ad, adGoogleMigration:plan.adGoogleMigration} : {}), ports: { gateway: plan.gatewayPort, meshWeb: plan.meshPort, meshAgent: plan.agentPort } }, null, 2));
     }
   } catch (error) {
     console.error(JSON.stringify({ error: error?.code === 'ENOENT' ? 'Pinned dependencies or required parent directory are unavailable.' : error.message }));

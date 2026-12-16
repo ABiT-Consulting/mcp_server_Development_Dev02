@@ -10,6 +10,11 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MESH_SECURITY_PATCH, MeshSecurityPatchError, verifySecurityPatch } from './abit-mesh-security-patch.mjs';
 import { MESH_OIDC_PATCH, MeshOidcPatchError, verifyOidcPatch } from './abit-mesh-oidc-patch.mjs';
+import { MESH_ENTRA_OIDC_PATCH, MeshEntraPatchError, verifyEntraOidcPatch } from './abit-mesh-entra-patch.mjs';
+import { validateEntraConfiguration } from '../src/abit-entra-profile.mjs';
+import { adConfigurationFromNative, adNativeConfiguration } from '../src/abit-ad-profile.mjs';
+import { verifyAdRuntime } from '../src/abit-ad-auth.mjs';
+import { MESH_AD_PATCH, MeshAdPatchError, verifyAdPatch } from './abit-mesh-ad-patch.mjs';
 
 import { MESH_DEVICE_ADMISSION_PATCH, verifyDeviceAdmissionPatch } from './abit-mesh-device-admission-patch.mjs';
 import admission from '../src/abit-device-admission.cjs';
@@ -53,6 +58,36 @@ async function verifyGoogleOidcEntry(meshEntry, oidcVerifier) {
     fail('MESH_OIDC_PATCH_REQUIRED', 'Apply the reviewed Google OIDC patch before enabling Google sign-in.');
   }
   return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
+}
+async function verifyEntraOidcEntry(meshEntry, verifier) {
+  let result;
+  try { result = await verifier({ meshRoot: path.dirname(meshEntry) }); }
+  catch (error) {
+    if (error instanceof MeshEntraPatchError) throw error;
+    fail('MESH_ENTRA_PATCH_FAILED', 'The Entra OIDC hardening could not be verified.');
+  }
+  if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_ENTRA_OIDC_PATCH.patchedSha256) {
+    fail('MESH_ENTRA_PATCH_REQUIRED', 'Apply the reviewed Entra OIDC patch before enabling work-account sign-in.');
+  }
+  return { patchId: result.patchId, state: result.state, sourceSha256: result.sourceSha256 };
+}
+async function verifyAdEntry(meshEntry, verifier) {
+  let result;
+  try { result = await verifier({ meshRoot: path.dirname(meshEntry) }); }
+  catch (error) {
+    if (error instanceof MeshAdPatchError) throw error;
+    fail('MESH_AD_PATCH_FAILED', 'The reviewed direct AD native adapter could not be verified.');
+  }
+  if (result?.state !== 'patched' || result.meshVersion !== MESH_VERSION || result.sourceSha256 !== MESH_AD_PATCH.patchedSha256 || result.userSha256 !== MESH_AD_PATCH.userPatchedSha256) {
+    fail('MESH_AD_PATCH_REQUIRED', 'Apply the reviewed direct AD native adapter before enabling company sign-in.');
+  }
+  return { patchId:result.patchId, state:result.state, sourceSha256:result.sourceSha256, userSha256:result.userSha256 };
+}
+async function verifyAdRuntimeEntry(verifier) {
+  let result;
+  try { result = await verifier(); } catch { fail('AD_RUNTIME_REQUIRED', 'The protected online AD runtime and independent KDC verifier must be installed before company sign-in.'); }
+  if (result?.ready !== true || result.version !== 1) fail('AD_RUNTIME_REQUIRED', 'The protected online AD runtime did not confirm readiness.');
+  return {ready:true, version:1};
 }
 async function verifyDeviceAdmissionEntry(meshEntry, databasePath, verifier, registryVerifier) {
   const result = await verifier({ meshRoot: path.dirname(meshEntry) });
@@ -154,6 +189,48 @@ function validateGoogleOidc(domain, origin) {
     fail('GOOGLE_OIDC_CONFIG', 'Google users must start without server rights or automatic group membership.');
   }
 }
+function validateEntraOidc(domain, origin) {
+  const strategies = domain.authstrategies;
+  if (!exactKeys(strategies, ['oidc'])) fail('ENTRA_OIDC_CONFIG', 'Entra must be the only reviewed native console strategy.');
+  const oidc = strategies.oidc;
+  if (!exactKeys(oidc, ['client', 'custom', 'newaccounts', 'newaccountsrights']) ||
+      !exactKeys(oidc.client, ['client_id', 'client_secret', 'redirect_uri']) ||
+      !exactKeys(oidc.custom, ['preset', 'tenant_id', 'abit_required_groups', 'abit_upn_domains']) ||
+      oidc.custom.preset !== 'azure' || oidc.newaccounts !== true ||
+      !Array.isArray(oidc.newaccountsrights) || oidc.newaccountsrights.length !== 0) fail('ENTRA_OIDC_CONFIG', 'Entra must use its reviewed tenant profile without privilege or provider overrides.');
+  let config;
+  try { config = validateEntraConfiguration({ tenantId: oidc.custom.tenant_id, clientId: oidc.client.client_id, requiredGroupIds: oidc.custom.abit_required_groups, upnDomains: oidc.custom.abit_upn_domains }); }
+  catch { fail('ENTRA_OIDC_CONFIG', 'Entra tenant, client, member-domain or group policy is invalid.'); }
+  if (config.tenantId !== oidc.custom.tenant_id || config.clientId !== oidc.client.client_id ||
+      JSON.stringify(config.requiredGroupIds) !== JSON.stringify(oidc.custom.abit_required_groups) ||
+      JSON.stringify(config.upnDomains) !== JSON.stringify(oidc.custom.abit_upn_domains) ||
+      typeof oidc.client.client_secret !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(oidc.client.client_secret) ||
+      oidc.client.redirect_uri !== origin + '/console/auth-oidc-callback') fail('ENTRA_OIDC_CONFIG', 'Entra requires canonical policy values, a private credential and the exact callback.');
+  const defaults = domain.newaccountsrights;
+  if (domain.newaccounts !== false || (has(defaults) && defaults !== 0 && !(Array.isArray(defaults) && defaults.length === 0)) ||
+      has(domain.newaccountsusergroups) || has(domain.newaccountrealms)) fail('ENTRA_OIDC_CONFIG', 'Work accounts must begin without automatic server or administrator grants.');
+  return config;
+}
+function validateAdDomain(domain) {
+  let configuration;
+  try { configuration = adConfigurationFromNative(domain.abitad); }
+  catch { fail('AD_AUTH_CONFIG', 'Direct AD requires its complete pinned realm, DC, domain SID and group policy.'); }
+  if (JSON.stringify(domain.abitad) !== JSON.stringify(adNativeConfiguration(configuration))) {
+    // Object key order is immaterial; values must still be in the reviewed canonical form.
+    const expected = adNativeConfiguration(configuration);
+    if (Object.keys(expected).some(key => JSON.stringify(expected[key]) !== JSON.stringify(domain.abitad[key]))) fail('AD_AUTH_CONFIG', 'Direct AD policy values must be canonical.');
+  }
+  const mapping = { ldapuserkey:'abitImmutableId', ldapusername:'samAccountName', ldapuseremail:'userPrincipalName', ldapuserrealname:'displayName' };
+  if (Object.entries(mapping).some(([key,value]) => domain[key] !== value) ||
+      Object.keys(domain).some(key => key.startsWith('ldap') && !Object.hasOwn(mapping,key))) fail('AD_AUTH_CONFIG', 'Direct AD must use the reviewed immutable SID mapping without LDAP bind, grant or debug overrides.');
+  const defaults = domain.newaccountsrights;
+  if (domain.newaccounts !== false || (has(defaults) && defaults !== 0 && !(Array.isArray(defaults) && defaults.length === 0)) ||
+      has(domain.newaccountsusergroups) || has(domain.newaccountrealms) ||
+      (has(domain.abitad_google_migration) && domain.abitad_google_migration !== true)) fail('AD_AUTH_CONFIG', 'Direct AD accounts must start without automatic server or administrator grants.');
+  const migration = domain.abitad_google_migration === true;
+  if (migration !== has(domain.authstrategies) || (migration && domain.authstrategies?.oidc?.custom?.preset !== 'google')) fail('AD_AUTH_CONFIG', 'Google migration requires an explicit reviewed existing-account-only profile.');
+  return configuration;
+}
 export function validateMeshConfiguration(input, dataPath) {
   const config = normalized(input);
   if (!config || typeof config !== 'object' || Array.isArray(config)) fail('CONFIG_INVALID', 'Mesh configuration must be an object.');
@@ -185,24 +262,31 @@ export function validateMeshConfiguration(input, dataPath) {
   const integrations = ['mqtt', 'mysql', 'mongodb', 'xmongodb', 'postgres', 'mariadb', 'acebase', 'sqlite3', 'vault', 'plugins', 'prometheus'];
   if (integrations.some(key => has(s[key])) || ['crowdsec', 'webpush'].some(key => typeof s[key] === 'object') || s.desktopmultiplex === true || s.heapdump === true || s.syslog || s.syslogjson || s.syslogtcp || typeof s.autobackup === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional Mesh integrations require an explicit pinned dependency review before startup.');
   if (['letsencrypt', 'smtp', 'sendmail', 'sendgrid', 'sms', 'messaging', 'firebase'].some(key => has(config[key]))) fail('DEPENDENCY_REVIEW_REQUIRED', 'External Mesh integrations are outside this launcher profile.');
-  let googleOidc = false;
+  let googleOidc = false, entraOidc = false, entraConfiguration, adConfiguration, adGoogleMigration = false;
   for (const [name, domain] of Object.entries(domains)) {
     if (!domain || typeof domain !== 'object') continue;
-    if (has(domain.authstrategies)) {
-      if (name !== 'console') fail('DEPENDENCY_REVIEW_REQUIRED', 'Google OIDC is supported only in the reviewed console domain.');
-      validateGoogleOidc(domain, cert.origin);
-      googleOidc = true;
+    if (domain.auth === 'abit-ad') {
+      if (name !== 'console') fail('AD_AUTH_CONFIG', 'Direct AD is supported only in the reviewed console domain.');
+      adConfiguration = validateAdDomain(domain); adGoogleMigration = domain.abitad_google_migration === true;
+    } else if (has(domain.abitad) || has(domain.abitad_google_migration) || Object.keys(domain).some(key => key.startsWith('ldap'))) {
+      fail('AD_AUTH_CONFIG', 'Directory metadata requires the reviewed direct AD authentication mode.');
     }
-    if (domain.auth || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
+    if (has(domain.authstrategies)) {
+      if (name !== 'console') fail('DEPENDENCY_REVIEW_REQUIRED', 'OIDC is supported only in the reviewed console domain.');
+      if (domain.authstrategies?.oidc?.custom?.preset === 'azure') {
+        entraConfiguration = validateEntraOidc(domain, cert.origin); entraOidc = true;
+      } else { validateGoogleOidc(domain, cert.origin); googleOidc = true; }
+    }
+    if ((domain.auth && domain.auth !== 'abit-ad') || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
   }
-  if (googleOidc && domains['']?.newaccounts !== false) fail('GOOGLE_OIDC_CONFIG', 'Public password registration must remain disabled.');
+  if ((googleOidc || entraOidc || adConfiguration) && domains['']?.newaccounts !== false) fail('GOOGLE_OIDC_CONFIG', 'Public password registration must remain disabled.');
   let deviceAdmissionDatabase;
   if (has(s.abitdeviceadmissiondatabase)) {
     if (typeof s.abitdeviceadmissiondatabase !== 'string' || !path.isAbsolute(s.abitdeviceadmissiondatabase) || path.basename(s.abitdeviceadmissiondatabase) !== 'auth.sqlite') fail('MESH_ADMISSION_CONFIG', 'Admission must use the absolute private gateway auth.sqlite path.');
     deviceAdmissionDatabase = path.resolve(s.abitdeviceadmissiondatabase);
     assertNoLinks(deviceAdmissionDatabase);
   }
-  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc, ...(deviceAdmissionDatabase ? { deviceAdmissionDatabase } : {}) };
+  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc, ...(entraOidc ? { entraOidc, entra: entraConfiguration } : {}), ...(adConfiguration ? { adAuth:true, ad:adConfiguration, adGoogleMigration } : {}), ...(deviceAdmissionDatabase ? { deviceAdmissionDatabase } : {}) };
 }
 function packageMetadata(name, from) {
   const requireFrom = createRequire(from);
@@ -224,10 +308,10 @@ function packageMetadata(name, from) {
   if (!filename) fail('DEPENDENCY_MISSING', 'Package metadata is unavailable: ' + name + '.');
   return { ...JSON.parse(fs.readFileSync(filename, 'utf8')), filename };
 }
-export function inspectMeshDependencies({ root = repository, platform = process.platform, env = process.env, lookup = packageMetadata, googleOidc = false } = {}) {
+export function inspectMeshDependencies({ root = repository, platform = process.platform, env = process.env, lookup = packageMetadata, googleOidc = false, entraOidc = false } = {}) {
   const mesh = lookup('meshcentral', path.join(root, 'package.json'));
   if (mesh.version !== MESH_VERSION) fail('DEPENDENCY_VERSION', 'MeshCentral must be pinned to ' + MESH_VERSION + '.');
-  const required = { ...mesh.dependencies, ...APPROVED_BASE_OVERRIDES, ...(platform === 'win32' ? WINDOWS_PINS : {}), ...(googleOidc ? GOOGLE_OIDC_PINS : {}) };
+  const required = { ...mesh.dependencies, ...APPROVED_BASE_OVERRIDES, ...(platform === 'win32' ? WINDOWS_PINS : {}), ...((googleOidc || entraOidc) ? GOOGLE_OIDC_PINS : {}) };
   if (env.HTTP_PROXY || env.HTTPS_PROXY || env.http_proxy || env.https_proxy) required['https-proxy-agent'] = '7.0.6';
   for (const [name, version] of Object.entries(required)) {
     const installed = lookup(name, mesh.filename);
@@ -235,7 +319,7 @@ export function inspectMeshDependencies({ root = repository, platform = process.
   }
   return { meshEntry: path.join(path.dirname(mesh.filename), 'meshcentral.js'), meshVersion: mesh.version, checkedDependencyCount: Object.keys(required).length };
 }
-export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
+export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   if (Object.keys(env).some(name => /^meshcentral_/i.test(name))) fail('ENV_OVERRIDE_DENIED', 'MeshCentral environment overrides must be moved into the reviewed configuration before startup.');
   if (typeof configPath !== 'string' || !configPath.trim() || /[\0\r\n]/.test(configPath)) fail('CONFIG_REQUIRED', 'Specify --config or ABIT_MESH_CONFIG with the private config.json path.');
@@ -246,18 +330,23 @@ export async function preflightMesh({ configPath, root = repository, platform = 
   privacyCheck(dataPath);
   let config; try { config = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { fail('CONFIG_INVALID', 'Private Mesh configuration is invalid JSON.'); }
   const details = validateMeshConfiguration(config, dataPath);
-  const dependencies = inspectMeshDependencies({ root, platform, env, lookup, googleOidc: details.googleOidc });
+  if (details.adAuth && platform !== 'linux') fail('AD_PLATFORM_REQUIRED', 'The reviewed online Kerberos AD adapter requires the Linux gateway.');
+  const dependencies = inspectMeshDependencies({ root, platform, env, lookup, googleOidc: details.googleOidc, entraOidc: details.entraOidc });
   if (!fs.existsSync(dependencies.meshEntry)) fail('DEPENDENCY_MISSING', 'The pinned MeshCentral entry point is unavailable.');
   const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
-  const oidcPatch = details.googleOidc ? await verifyGoogleOidcEntry(dependencies.meshEntry, oidcVerifier) : undefined;
+  const adPatch = details.adAuth ? await verifyAdEntry(dependencies.meshEntry, adVerifier) : undefined;
+  const adRuntime = details.adAuth ? await verifyAdRuntimeEntry(adRuntimeVerifier) : undefined;
+  const oidcPatch = details.adAuth ? undefined : details.entraOidc ? await verifyEntraOidcEntry(dependencies.meshEntry, entraOidcVerifier) : details.googleOidc ? await verifyGoogleOidcEntry(dependencies.meshEntry, oidcVerifier) : undefined;
   const admissionPatch = details.deviceAdmissionDatabase ? await verifyDeviceAdmissionEntry(dependencies.meshEntry, details.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier) : undefined;
-  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}), ...(admissionPatch ? { admissionPatch } : {}) };
+  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}), ...(adPatch ? { adPatch, adRuntime } : {}), ...(admissionPatch ? { admissionPatch } : {}) };
 }
-export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
+export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
   await verifyMeshEntry(plan.meshEntry, securityVerifier);
-  if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
+  if (plan.adAuth) { await verifyAdEntry(plan.meshEntry, adVerifier); await verifyAdRuntimeEntry(adRuntimeVerifier); }
+  else if (plan.entraOidc) await verifyEntraOidcEntry(plan.meshEntry, entraOidcVerifier);
+  else if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
   if (plan.deviceAdmissionDatabase) await verifyDeviceAdmissionEntry(plan.meshEntry, plan.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier);
   const args = ['--disable-proto=delete', plan.meshEntry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
   return new Promise((resolve, reject) => {

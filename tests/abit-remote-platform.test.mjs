@@ -344,7 +344,26 @@ test('gateway passes the reviewed AD policy to its actual sign-in page and expos
       assert.match(html,/Windows account password/);
       assert.match(html,/src="\/assets\/ar-logo\.png"/);
       assert.equal(html.includes('action="/login/google"'),migration);
-      assert.doesNotMatch(html,/name="token"|Continue with Microsoft|Sign in with an administrator account/);
+      assert.doesNotMatch(html,/Continue with Microsoft|Sign in with an administrator account/);
+      const loginForms=[...html.matchAll(/<form\b[^>]*action="\/login"[^>]*>[\s\S]*?<\/form>/g)].map(match=>match[0]);
+      const recoveryForms=loginForms.filter(form=>form.includes('name="mode" value="local-recovery"'));
+      const companyForms=loginForms.filter(form=>!recoveryForms.includes(form));
+      assert.equal(companyForms.length,1,'Exactly one company-account password form');
+      assert.doesNotMatch(companyForms[0],/name="token"|name="mode"/,'Company users do not enter a local authenticator code');
+      assert.equal(recoveryForms.length,migration?1:0,'Local recovery exists only during explicit migration');
+      assert.equal(loginForms.length,migration?2:1,'No additional local password form');
+      if(migration){
+        assert.match(recoveryForms[0],/name="username" value="imran"/);
+        assert.match(recoveryForms[0],/name="token"/,'Existing administrator MFA is preserved');
+      }else assert.doesNotMatch(html,/Administrator recovery|name="token"/);
+      const csrf=companyForms[0].match(/name="csrf" value="([^"]+)"/)?.[1];
+      assert.ok(csrf);
+      const cookie=response.headers.getSetCookie().map(value=>value.split(';',1)[0]).join('; ');
+      const injected=await fetch(publicUrl+'/login',{method:'POST',redirect:'manual',headers:{
+        Origin:publicUrl,Cookie:cookie,'Content-Type':'application/x-www-form-urlencoded'
+      },body:new URLSearchParams({csrf,username:'operator@company.example',password:'fixture-password-never-sent-upstream',token:'123456'})});
+      assert.equal(injected.status,400,'A company form cannot inject the local MFA path');
+      assert.match(await injected.text(),/Enter your full company account/);
     }finally{if(platform)await platform.close();rmSync(runtime,{recursive:true,force:true});}
   }
 });

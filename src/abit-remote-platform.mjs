@@ -15,7 +15,7 @@ import {BrowserBridge} from './abit-browser-bridge.mjs';
 import {NativeDesktopBridge} from './abit-native-desktop.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
-import {loadDevicePairingRelease} from './abit-device-pairing-release.mjs';
+import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
 function validatePublicUrl(value){
@@ -40,6 +40,8 @@ export function createRemotePlatform(options={}){
   const runtimeDirectory=path.resolve(options.runtimeDirectory||path.join(process.cwd(),'.runtime','abit-remote'));
   const pairingRelease=options.devicePairingRelease;
   if(pairingRelease&&(!pairingRelease.verified||pairingRelease.publicUrl!==publicUrl||path.resolve(pairingRelease.databasePath)!==path.join(runtimeDirectory,'auth.sqlite')))throw new Error('Device pairing release does not match this gateway');
+  if(pairingRelease?.nodeArchiveBytes!==undefined&&!Buffer.isBuffer(pairingRelease.nodeArchiveBytes))throw new Error('Invalid verified Node archive');
+  const nodeArchiveBytes=pairingRelease?.nodeArchiveBytes?Buffer.from(pairingRelease.nodeArchiveBytes):undefined;
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
   let auth,jobs,proxy,agentProxy;
@@ -134,6 +136,11 @@ export function createRemotePlatform(options={}){
     ])app.get(route,(_req,res)=>{
       if(!pairingRelease||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
       res.set('Content-Disposition','attachment; filename="'+filename+'"').type('text/plain').send(pairingRelease[key]);
+    });
+    app.get(WINDOWS_NODE_ARCHIVE.route,(req,res)=>{
+      if(req.originalUrl!==WINDOWS_NODE_ARCHIVE.route||!pairingRelease||!auth.devicePairing||!nodeArchiveBytes)return res.status(404).json({error:{code:'NODE_ARCHIVE_UNAVAILABLE'}});
+      res.set({'Content-Disposition':'attachment; filename="'+WINDOWS_NODE_ARCHIVE.filename+'"','Content-Length':String(nodeArchiveBytes.length)})
+        .type('application/zip').send(nodeArchiveBytes);
     });
     app.get('/',async(req,res)=>{
       if(!await auth.authenticateDashboard(req))return res.redirect(303,'/login');

@@ -13,6 +13,10 @@ export const WINDOWS_NODE_PIN = Object.freeze({
   version: '24.24.0', url: 'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip',
   sha256: '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
 });
+export const WINDOWS_NODE_ARCHIVE = Object.freeze({
+  filename: 'node-v24.24.0-win-x64.zip',
+  route: '/install/node-v24.24.0-win-x64.zip', size: 37858374
+});
 const hash = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
 const samePath = (a, b) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
 function fail() { throw new Error('Device pairing requires the reviewed Mesh admission configuration, Google sign-in and pinned installation artifacts.'); }
@@ -23,6 +27,11 @@ function regular(filename, maximum) {
   const stat = lstatSync(filename);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1 || stat.size > maximum) fail();
   return readFileSync(filename);
+}
+export function readWindowsNodeArchive(filename) {
+  const bytes = regular(filename, WINDOWS_NODE_ARCHIVE.size);
+  if (bytes.length !== WINDOWS_NODE_ARCHIVE.size || hash('sha256', bytes) !== WINDOWS_NODE_PIN.sha256) fail();
+  return bytes;
 }
 function normalize(value) {
   if (Array.isArray(value)) return value.map(normalize);
@@ -52,6 +61,10 @@ export async function loadDevicePairingRelease({
   const nativePath = path.join(plan.dataPath, 'agentbuilds', WINDOWS_AGENT_PIN.tag, WINDOWS_AGENT_PIN.filename);
   const nativeBytes = regular(nativePath, WINDOWS_AGENT_PIN.size);
   if (nativeBytes.length !== WINDOWS_AGENT_PIN.size || hash('sha384', nativeBytes) !== WINDOWS_AGENT_PIN.sha384) fail();
+  // This is an optional, fixed public artifact, never a request-selected file or proxy.
+  // Keep verified bytes in memory so later disk replacement cannot change a response.
+  const nodeArchivePath = path.join(plan.dataPath, WINDOWS_NODE_ARCHIVE.filename);
+  const nodeArchiveBytes = lstatSync(nodeArchivePath, {throwIfNoEntry: false}) ? readWindowsNodeArchive(nodeArchivePath) : undefined;
   const bootstrapBytes = regular(path.join(root, 'scripts', 'abit-device-bootstrap.ps1'), 256 * 1024);
   const installer = renderWindowsInstaller(regular(path.join(root, 'scripts', 'abit-connect-windows.ps1'), 256 * 1024).toString('utf8'), publicUrl);
   return Object.freeze({
@@ -61,6 +74,6 @@ export async function loadDevicePairingRelease({
       bootstrap: Object.freeze({url: plan.publicUrl + '/install/windows-bootstrap.ps1', sha256: hash('sha256', bootstrapBytes)}),
       nodeRuntime: WINDOWS_NODE_PIN
     }),
-    installer, bootstrapBytes
+    installer, bootstrapBytes, nodeArchiveBytes
   });
 }

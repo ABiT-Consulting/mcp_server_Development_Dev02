@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 import {createConsoleProxy} from '../src/abit-console-proxy.mjs';
+import {WINDOWS_NODE_ARCHIVE} from '../src/abit-device-pairing-release.mjs';
 import {WebSocket,WebSocketServer} from 'ws';
 
 async function reservePort(){
@@ -37,7 +38,11 @@ async function fixture(options={}){
     async readFile(){return Buffer.from('hello');},
     close(){}
   });
-  const platform=createRemotePlatform({...options,publicUrl,runtimeDirectory:runtime,auth,meshFactory,pollIntervalMs:10});
+  const devicePairingRelease=options.nodeArchiveFixture===undefined?options.devicePairingRelease:{
+    verified:true,publicUrl,databasePath:path.join(runtime,'auth.sqlite'),nodeArchiveBytes:options.nodeArchiveFixture
+  };
+  if(options.nodeArchiveFixture!==undefined)auth.devicePairing={};
+  const platform=createRemotePlatform({...options,devicePairingRelease,publicUrl,runtimeDirectory:runtime,auth,meshFactory,pollIntervalMs:10});
   await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
   return {platform,publicUrl,runtime,principals,observedIps,async close(){await platform.close();rmSync(runtime,{recursive:true,force:true});}};
 }
@@ -256,4 +261,34 @@ test('real platform defaults to persistent OAuth authorization and supports expl
       rmSync(runtime, { recursive: true, force: true });
     }
   });
+});
+
+
+test('public Node mirror serves only captured verified bytes at its exact versioned GET and HEAD path',async()=>{
+  const bytes=Buffer.from('synthetic-verified-public-archive');
+  const expected=Buffer.from(bytes);
+  const f=await fixture({nodeArchiveFixture:bytes});
+  try{
+    bytes.fill(0);
+    const get=await fetch(f.publicUrl+WINDOWS_NODE_ARCHIVE.route);
+    assert.equal(get.status,200);assert.equal(get.headers.get('content-type'),'application/zip');
+    assert.equal(Number(get.headers.get('content-length')),expected.length);
+    assert.equal(get.headers.get('content-disposition'),'attachment; filename="'+WINDOWS_NODE_ARCHIVE.filename+'"');
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()),expected,'post-startup artifact mutation must not change served bytes');
+    const head=await fetch(f.publicUrl+WINDOWS_NODE_ARCHIVE.route,{method:'HEAD'});
+    assert.equal(head.status,200);assert.equal(Number(head.headers.get('content-length')),expected.length);
+    assert.equal((await head.arrayBuffer()).byteLength,0);
+    for(const target of [
+      WINDOWS_NODE_ARCHIVE.route+'?url=https://another.invalid/archive.zip',
+      WINDOWS_NODE_ARCHIVE.route+'/',
+      '/install/node-v0.0.0-win-x64.zip','/install/auth.sqlite'
+    ]){
+      const result=await fetch(f.publicUrl+target);
+      assert.equal(result.status,404,target);
+    }
+    assert.equal((await fetch(f.publicUrl+WINDOWS_NODE_ARCHIVE.route,{method:'POST'})).status,404);
+  }finally{await f.close();}
+  const missing=await fixture();
+  try{assert.equal((await fetch(missing.publicUrl+WINDOWS_NODE_ARCHIVE.route)).status,404);}
+  finally{await missing.close();}
 });

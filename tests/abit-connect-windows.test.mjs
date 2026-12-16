@@ -165,6 +165,7 @@ $script:Installed=$false;$script:PackageCalls=0;$script:BootstrapCalls=0;$script
 $script:PackageUncertain=$false;$script:WrongConnectedId=$false
 $nativeBytes=New-Object byte[] $script:AbitAgentBytes
 $script:AbitAgentSHA384=Hash-Bytes $nativeBytes
+$script:AbitNodeSHA256=Hash-Bytes ([Text.Encoding]::UTF8.GetBytes('synthetic-zip')) 'SHA256'
 $script:Pair=New-TestPair
 $script:Pair.Package.bootstrap.sha256=Hash-Bytes ([Text.Encoding]::UTF8.GetBytes('synthetic-bootstrap')) 'SHA256'
 $script:Native=[pscustomobject]@{Hex=('11'*48);NodeId=('node/console/'+[Convert]::ToBase64String((New-Object byte[] 48)).Replace('+','@').Replace('/','$'))}
@@ -314,3 +315,150 @@ test('Windows IEX preserves the interactive host while file invocation returns s
     }
   }
 });
+
+
+test('Windows Node extraction installs a valid private runtime and preserves repeat identity',windows,t=>run(t,String.raw`
+$programFiles=Join-Path $Fixture 'Program Files'
+New-AbitPrivateDirectory $programFiles
+function Get-AbitNativeProgramFiles {return $programFiles}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive=Join-Path $Fixture 'valid-runtime.zip'
+$prefix='node-v24.24.0-win-x64/'
+$files=[ordered]@{
+  'node.exe'='synthetic-node-executable'
+  'node_modules/npm/bin/npm-cli.js'='synthetic-npm-cli'
+  'LICENSE'='synthetic-license'
+}
+$zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
+try {
+  $null=$zip.CreateEntry($prefix)
+  foreach($name in $files.Keys){
+    $entry=$zip.CreateEntry($prefix+$name)
+    $stream=$entry.Open()
+    $bytes=[Text.Encoding]::UTF8.GetBytes($files[$name])
+    try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+  }
+}finally{$zip.Dispose()}
+$script:AbitNodeSHA256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+function Invoke-AbitProcess {
+  param($Executable,$Arguments,$Directory,$TimeoutSeconds)
+  Assert-True ($Executable -ceq (Join-Path $Directory 'node.exe')) 'Runtime version probe used a different executable'
+  Assert-True ($Arguments.Count -eq 1 -and $Arguments[0] -ceq '--version') 'Unexpected runtime invocation'
+  Assert-True ([IO.File]::ReadAllText($Executable) -ceq 'synthetic-node-executable') 'Version probe ran before verified bytes were extracted'
+  return [pscustomobject]@{ExitCode=0;Stdout=('v'+$script:AbitNodeVersion+[Environment]::NewLine);Stderr=''}
+}
+try {$node=Install-AbitNodeRuntime $archive}
+catch {
+  Write-Output ('REAL_EXTRACTION_FAILURE type='+$_.Exception.GetType().FullName+' stack='+$_.ScriptStackTrace)
+  throw
+}
+$runtime=Join-Path $programFiles 'ABiT Remote\runtime'
+Assert-True ($node -ceq (Join-Path $runtime 'node.exe')) 'Runtime did not commit to the intended path'
+Assert-AbitPrivatePath $runtime -Directory
+foreach($name in $files.Keys){
+  $target=Join-Path $runtime $name.Replace('/','\')
+  Assert-AbitPrivatePath $target
+  Assert-True ([IO.File]::ReadAllText($target) -ceq $files[$name]) 'Extracted bytes differed from the validated archive'
+}
+$recordPath=Join-Path $runtime 'abit-runtime.json'
+$record=Read-AbitPrivateJson $recordPath
+Assert-True ($record.archiveSHA256 -ceq $script:AbitNodeSHA256 -and $record.version -ceq $script:AbitNodeVersion) 'Runtime receipt did not retain the pinned artifact identity'
+Assert-True ($record.nodeSHA256 -ceq (Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant()) 'Node digest in runtime receipt differed'
+Assert-True ($record.npmSHA256 -ceq (Get-FileHash -LiteralPath (Join-Path $runtime 'node_modules\npm\bin\npm-cli.js') -Algorithm SHA256).Hash.ToLowerInvariant()) 'Npm digest in runtime receipt differed'
+$before=[IO.File]::ReadAllText($recordPath)
+$again=Install-AbitNodeRuntime $archive
+Assert-True ($again -ceq $node -and [IO.File]::ReadAllText($recordPath) -ceq $before) 'Repeated runtime install rewrote the established identity'
+$children=@(Get-ChildItem -LiteralPath (Join-Path $programFiles 'ABiT Remote') -Force)
+Assert-True ($children.Count -eq 1 -and $children[0].Name -ceq 'runtime') 'Completed runtime install left a staging tree'
+`));
+
+
+test('Windows Node download retries only one exact public mirror and preserves hash and privacy gates',windows,t=>run(t,String.raw`
+$download=Join-Path $Fixture 'download'
+New-AbitPrivateDirectory $download
+$script:ExpectedArchive=[Text.Encoding]::UTF8.GetBytes('verified-synthetic-node-archive')
+$script:AbitNodeSHA256=Hash-Bytes $script:ExpectedArchive 'SHA256'
+$script:Mode='network';$script:MirrorMode='good';$script:HttpCalls=@()
+function Throw-TestTransfer([string]$Stage,[bool]$Official) {
+  try {throw (New-Object IO.IOException('synthetic-private-message-token-do-not-record'))}
+  catch {Add-AbitHttpFailureData $_ $Stage $Official;throw}
+}
+function Invoke-AbitHttp {
+  param($Uri,$Method='GET',$Body,$Token,$Destination,$MaximumBytes,[switch]$OfficialNode)
+  $script:HttpCalls+=([pscustomobject]@{Uri=$Uri;Official=[bool]$OfficialNode;HasToken=[bool]$Token})
+  Assert-True ($Method -ceq 'GET' -and -not $Token -and -not $Body) 'Node download forwarded credentials or a request body'
+  Assert-True ($MaximumBytes -eq 134217728) 'Node download lost its byte limit'
+  if($Uri -ceq $script:AbitNodeUrl){
+    Assert-True ([bool]$OfficialNode) 'Primary download lost its exact official URL gate'
+    if($script:Mode -ceq 'network'){Throw-TestTransfer 'network-read' $true}
+    if($script:Mode -ceq 'partial'){Write-AbitPrivateBytes $Destination ([Text.Encoding]::UTF8.GetBytes('partial'));Throw-TestTransfer 'network-read' $true}
+    if($script:Mode -ceq 'file'){Throw-TestTransfer 'write-destination' $true}
+    if($script:Mode -ceq 'http'){Stop-AbitInstall 'HTTP_503'}
+    $bytes=if($script:Mode -ceq 'hash'){[Text.Encoding]::UTF8.GetBytes('wrong-archive')}else{$script:ExpectedArchive}
+    Write-AbitPrivateBytes $Destination $bytes
+    return
+  }
+  Assert-True ($Uri -ceq ($script:AbitPublicOrigin+'/install/node-v24.24.0-win-x64.zip') -and -not $OfficialNode) 'Fallback used an unapproved URL or transport'
+  if($script:MirrorMode -ceq 'network'){Throw-TestTransfer 'network-read' $false}
+  $bytes=if($script:MirrorMode -ceq 'hash'){[Text.Encoding]::UTF8.GetBytes('wrong-mirror-archive')}else{$script:ExpectedArchive}
+  Write-AbitPrivateBytes $Destination $bytes
+}
+$destination=Join-Path $download 'fallback.zip'
+Invoke-AbitNodeArchiveDownload $destination
+Assert-True ($script:HttpCalls.Count -eq 2) 'A transport failure did not make exactly one fallback'
+Assert-AbitHash $destination $script:AbitNodeSHA256 SHA256
+Assert-AbitPrivatePath $destination
+foreach($case in @(
+  @('good','good',1,$null),
+  @('http','good',1,'HTTP_503'),
+  @('file','good',1,'NODE_DOWNLOAD_FAILED'),
+  @('hash','good',1,'PACKAGE_HASH_MISMATCH'),
+  @('partial','good',1,'NODE_PARTIAL_REQUIRES_REVIEW'),
+  @('network','network',2,'NODE_DOWNLOAD_FAILED'),
+  @('network','hash',2,'PACKAGE_HASH_MISMATCH')
+)){
+  $script:Mode=$case[0];$script:MirrorMode=$case[1];$script:HttpCalls=@()
+  $target=Join-Path $download ($case[0]+'-'+$case[1]+'.zip')
+  if($case[3]){Assert-Code $case[3] {Invoke-AbitNodeArchiveDownload $target}}
+  else{Invoke-AbitNodeArchiveDownload $target}
+  Assert-True ($script:HttpCalls.Count -eq $case[2]) 'Failure crossed its retry boundary'
+  if($case[0] -ceq 'partial'){Assert-True ([IO.File]::ReadAllText($target) -ceq 'partial') 'Unreconciled partial artifact was overwritten'}
+}
+$script:Mode='network';$script:MirrorMode='network'
+try {Invoke-AbitNodeArchiveDownload (Join-Path $download 'diagnostic.zip');throw 'Expected mirror transfer failure'}
+catch {
+  Assert-True ($_.Exception.Data['AbitCode'] -ceq 'NODE_DOWNLOAD_FAILED') 'Unexpected final failure code'
+  $details=Get-AbitFailureDetails $_ 'node-download'
+  Assert-True ($details.stage -ceq 'node-download-hub' -and $details.category -ceq 'network') 'Failure stage/category were lost'
+  $json=$details | ConvertTo-Json -Depth 8 -Compress
+  Assert-True (-not $json.Contains('synthetic-private-message') -and -not $json.Contains('https://') -and -not $json.Contains('token-do-not-record')) 'Diagnostic leaked private exception content'
+  Assert-True ($details.exceptions.Count -ge 1 -and $details.exceptions[0].type -ceq 'System.IO.IOException') 'Diagnostic omitted the safe exception type'
+}
+`));
+
+test('Windows HTTP retry classification separates transport reads from file writes and hub requests',windows,t=>run(t,String.raw`
+foreach($stage in @('create-destination','write-destination','flush-destination')){
+  try{throw (New-Object IO.IOException('private-file-error'))}
+  catch{Add-AbitHttpFailureData $_ $stage $true;Assert-True (-not $_.Exception.Data['AbitNodeTransportFailure']) 'File I/O error was treated as a retryable network failure'}
+}
+foreach($stage in @('network-request','network-response','network-read')){
+  try{throw (New-Object IO.IOException('private-network-error'))}
+  catch{Add-AbitHttpFailureData $_ $stage $true;Assert-True ($_.Exception.Data['AbitNodeTransportFailure'] -eq $true) 'Official network failure was not marked for the single fallback'}
+}
+try{throw (New-Object IO.IOException('authenticated-hub-request-error'))}
+catch{
+  Add-AbitHttpFailureData $_ 'network-read' $false
+  Assert-True (-not $_.Exception.Data['AbitNodeTransportFailure']) 'Authenticated hub failure was marked for Node retry'
+}
+try{Stop-AbitInstall 'HTTP_503'}
+catch{
+  Add-AbitHttpFailureData $_ 'network-request' $true
+  Assert-True (-not $_.Exception.Data['AbitNodeTransportFailure']) 'HTTP status error was marked for retry'
+}
+try{throw (New-Object InvalidOperationException('unknown-programming-error'))}
+catch{
+  Add-AbitHttpFailureData $_ 'network-read' $true
+  Assert-True (-not $_.Exception.Data['AbitNodeTransportFailure']) 'Non-transport error was marked for retry'
+}
+`));

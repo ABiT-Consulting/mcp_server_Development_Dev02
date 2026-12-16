@@ -122,19 +122,73 @@ function Assert-AbitHubUri([string]$Value) {
   if ($uri.Scheme -ne 'https' -or $uri.Host -ne $origin.Host -or $uri.Port -ne $origin.Port -or $uri.UserInfo -or $uri.Fragment) { Stop-AbitInstall 'ARTIFACT_ORIGIN_DENIED' }
   return $uri
 }
+function Add-AbitHttpFailureData($Record,[string]$Stage,[bool]$OfficialArchive) {
+  if ($Stage -notin @('network-request','network-response','network-read') -or $Record.Exception.Data['AbitCode']) { return }
+  $cause=$Record.Exception; $transport=$false
+  for ($depth=0;$cause -and $depth -lt 6;$depth++) {
+    if ($cause -is [IO.IOException] -or $cause -is [OperationCanceledException] -or $cause -is [TimeoutException] -or
+        $cause.GetType().FullName -in @('System.Net.Http.HttpRequestException','System.Net.WebException','System.Net.Sockets.SocketException')) { $transport=$true; break }
+    $cause=$cause.InnerException
+  }
+  if ($transport) {
+    $Record.Exception.Data['AbitNetworkFailure']=$true
+    $Record.Exception.Data['AbitNetworkStage']=$Stage
+    if ($OfficialArchive) { $Record.Exception.Data['AbitNodeTransportFailure']=$true }
+  }
+}
+function Get-AbitFailureDetails($Record,[string]$FallbackStage) {
+  $stage=[string]$Record.Exception.Data['AbitStage']
+  if ($stage -notin @('node-download-official','node-download-hub','node-archive-verify')) { $stage=$FallbackStage }
+  if ($stage -notmatch '^[a-z-]{1,48}$') { $stage='installation' }
+  $category=if ($Record.Exception.Data['AbitNetworkFailure'] -eq $true) {'network'} elseif ($Record.Exception.Data['AbitCode']) {'checked-error'} else {'operation'}
+  $errors=@(); $cause=$Record.Exception
+  for ($depth=0;$cause -and $depth -lt 4;$depth++) {
+    $type=$cause.GetType().FullName
+    if ($type -notmatch '^[A-Za-z0-9_.+]{1,160}$') { $type='System.Exception' }
+    $item=[ordered]@{type=$type;hresult=[int]$cause.HResult}
+    if ($cause -is [ComponentModel.Win32Exception]) { $item.nativeCode=$cause.NativeErrorCode }
+    $errors+=[pscustomobject]$item
+    $cause=$cause.InnerException
+  }
+  # Exception messages, stack traces, URLs, headers and package data are never recorded.
+  return [ordered]@{stage=$stage;category=$category;exceptions=$errors}
+}
+function Invoke-AbitNodeArchiveDownload([string]$Destination) {
+  $stage='node-download-official'
+  try {
+    try { Invoke-AbitHttp -Uri $script:AbitNodeUrl -OfficialNode -Destination $Destination -MaximumBytes 134217728 }
+    catch {
+      if ($_.Exception.Data['AbitNodeTransportFailure'] -ne $true -or $_.Exception.Data['AbitCode']) { throw }
+      if (Test-Path -LiteralPath $Destination) { Stop-AbitInstall 'NODE_PARTIAL_REQUIRES_REVIEW' }
+      $stage='node-download-hub'
+      Write-Host 'Retrying the verified runtime download through ABiT...'
+      # Only this fixed public artifact may be retried. Never forward a pairing token.
+      Invoke-AbitHttp -Uri ($script:AbitPublicOrigin+'/install/node-v24.24.0-win-x64.zip') -Destination $Destination -MaximumBytes 134217728
+    }
+    $stage='node-archive-verify'
+    Assert-AbitHash $Destination $script:AbitNodeSHA256 SHA256
+  } catch {
+    $_.Exception.Data['AbitStage']=$stage
+    if (-not $_.Exception.Data['AbitCode']) { $_.Exception.Data['AbitCode']='NODE_DOWNLOAD_FAILED' }
+    throw
+  }
+}
 function Invoke-AbitHttp {
   param([string]$Uri,[ValidateSet('GET','POST')][string]$Method='GET',$Body,[string]$Token,[string]$Destination,[int]$MaximumBytes=262144,[switch]$OfficialNode)
   if ($OfficialNode) {
     if ($Uri -cne $script:AbitNodeUrl -or $Method -ne 'GET' -or $Token) { Stop-AbitInstall 'NODE_ORIGIN_DENIED' }
   } else { $null=Assert-AbitHubUri $Uri }
   if ($Token -and $Token -notmatch '^[A-Za-z0-9_-]{32,512}$') { Stop-AbitInstall 'DEVICE_TOKEN_INVALID' }
+  $nodeArchive=($Method -ceq 'GET' -and $Destination -and -not $Token -and
+    (($OfficialNode -and $Uri -ceq $script:AbitNodeUrl) -or $Uri -ceq ($script:AbitPublicOrigin+'/install/node-v24.24.0-win-x64.zip')))
+  $deadlineMilliseconds=if ($nodeArchive) {180000} else {60000}
   Add-Type -AssemblyName System.Net.Http
   [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   $handler=New-Object Net.Http.HttpClientHandler
   $handler.AllowAutoRedirect=$false
   $handler.UseCookies=$false
   $client=New-Object Net.Http.HttpClient($handler)
-  $client.Timeout=[TimeSpan]::FromSeconds(60)
+  $client.Timeout=[TimeSpan]::FromMilliseconds($deadlineMilliseconds)
   $request=New-Object Net.Http.HttpRequestMessage((New-Object Net.Http.HttpMethod($Method)), $Uri)
   $request.Headers.Add('User-Agent','ABiT-Windows-Connect/1')
   if ($Token) { $request.Headers.Authorization=New-Object Net.Http.Headers.AuthenticationHeaderValue('Bearer',$Token) }
@@ -143,23 +197,28 @@ function Invoke-AbitHttp {
     $request.Content=New-Object Net.Http.StringContent($json,[Text.Encoding]::UTF8,'application/json')
   }
   $cancel=New-Object Threading.CancellationTokenSource
-  $cancel.CancelAfter(60000)
-  $response=$null; $input=$null; $output=$null; $successful=$false
+  $cancel.CancelAfter($deadlineMilliseconds)
+  $response=$null; $input=$null; $output=$null; $successful=$false; $destinationCreated=$false; $operation='network-request'
   try {
     $response=$client.SendAsync($request,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cancel.Token).GetAwaiter().GetResult()
     if ([int]$response.StatusCode -lt 200 -or [int]$response.StatusCode -ge 300) { Stop-AbitInstall ('HTTP_'+[int]$response.StatusCode) }
     if ($response.Content.Headers.ContentLength -gt $MaximumBytes) { Stop-AbitInstall 'RESPONSE_TOO_LARGE' }
+    $operation='network-response'
     $input=$response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-    if ($Destination) { $output=New-AbitPrivateFile $Destination } else { $output=New-Object IO.MemoryStream }
+    $operation='create-destination'
+    if ($Destination) { $output=New-AbitPrivateFile $Destination; $destinationCreated=$true } else { $output=New-Object IO.MemoryStream }
     $buffer=New-Object byte[] 65536
     $total=0
     while ($true) {
+      $operation='network-read'
       $read=$input.ReadAsync($buffer,0,$buffer.Length,$cancel.Token).GetAwaiter().GetResult()
       if ($read -eq 0) { break }
       $total+=$read
       if ($total -gt $MaximumBytes) { Stop-AbitInstall 'RESPONSE_TOO_LARGE' }
+      $operation='write-destination'
       $output.Write($buffer,0,$read)
     }
+    $operation='flush-destination'
     if ($Destination) { $output.Flush($true); $successful=$true; return }
     $decoder=New-Object Text.UTF8Encoding($false,$true)
     $text=$decoder.GetString($output.ToArray())
@@ -167,12 +226,15 @@ function Invoke-AbitHttp {
     catch { Stop-AbitInstall 'RESPONSE_JSON_INVALID' }
     $successful=$true
     return $result
+  } catch {
+    Add-AbitHttpFailureData $_ $operation ([bool]($OfficialNode -and $nodeArchive))
+    throw
   } finally {
     if ($output) { $output.Dispose() }
     if ($input) { $input.Dispose() }
     if ($response) { $response.Dispose() }
     $request.Dispose(); $client.Dispose(); $handler.Dispose(); $cancel.Dispose()
-    if ($Destination -and -not $successful -and (Test-Path -LiteralPath $Destination)) {
+    if ($Destination -and $destinationCreated -and -not $successful -and (Test-Path -LiteralPath $Destination)) {
       Assert-AbitPrivatePath $Destination
       Remove-Item -LiteralPath $Destination -Force
     }
@@ -587,12 +649,17 @@ function Invoke-AbitConnect {
     Write-AbitPrivateBytes $settingsPath $settingsBytes
     Assert-AbitHash $settingsPath $package.settingsSha384 SHA384
     Assert-AbitExpiry $started.expiresAt
+    $transaction.stage='node-download'
+    Write-AbitPrivateJson $pendingPath $transaction
+    Write-Host 'Downloading the verified private runtime...'
+    Invoke-AbitNodeArchiveDownload $archivePath
+    $transaction.stage='node-runtime-extraction'
+    Write-AbitPrivateJson $pendingPath $transaction
     Write-Host 'Installing the verified private runtime and background agent...'
-    Invoke-AbitHttp -Uri $script:AbitNodeUrl -OfficialNode -Destination $archivePath -MaximumBytes 134217728
     $node=Install-AbitNodeRuntime $archivePath
     Assert-AbitExpiry $started.expiresAt
     if (@(Get-AbitMeshServices).Count -gt 0) { Stop-AbitInstall 'AGENT_APPEARED_DURING_APPROVAL' }
-    $transaction.phase='native-install-started'
+    $transaction.phase='native-install-started'; $transaction.stage='native-installation'
     Write-AbitPrivateJson $pendingPath $transaction
     $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (-not [Environment]::Is64BitProcess) { $powershell=Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe' }
@@ -669,6 +736,8 @@ function Invoke-AbitConnect {
       $safeCode=$_.Exception.Data['AbitCode']
       if (-not $safeCode -or $safeCode -notmatch '^[A-Z0-9_]{1,80}$') { $safeCode='INSTALLATION_IO_FAILED' }
       $transaction.lastErrorCode=$safeCode
+      $failureStage=if ($transaction.stage) {$transaction.stage} else {$transaction.phase}
+      $transaction.lastFailure=Get-AbitFailureDetails $_ $failureStage
       $transaction.reviewRequired=$true
       try { Write-AbitPrivateJson $pendingPath $transaction } catch {}
     }

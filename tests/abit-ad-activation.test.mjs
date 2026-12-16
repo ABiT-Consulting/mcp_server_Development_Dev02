@@ -6,7 +6,7 @@ import {
   AD_RELEASE_POLICY, AD_REQUIRED_TESTS, AD_IDENTITY_AUTHORIZATION_FIELDS,
   buildAdTransition, parseAdReleaseArguments, validateAdTestEvidence,
   validateAdRollbackState, validateAdActivationEvidence, createAdAttemptReceipt,
-  summarizeAdIdentityState
+  summarizeAdIdentityState, AD_RECOVERY_IDENTITY, reviewAdRecoveryIdentity
 } from '../scripts/abit-ad-activate.mjs';
 
 // Pure release fixtures only. No prepare/activate/rollback execution, live files,
@@ -333,4 +333,124 @@ test('identity proof follows latest NeDB records and detects authorization drift
   }
   const reordered=records.map(record=>Object.fromEntries(Object.entries(record).reverse())).reverse();
   assert.deepEqual(summarizeAdIdentityState(raw(reordered)),baseline,'serialization key order is not an authorization change');
+});
+
+
+const recoveryRows=rows=>rows.map(row=>JSON.stringify(row)).join('\n')+'\n';
+function recoveryFixture(overrides={}){
+  return {_id:AD_RECOVERY_IDENTITY,type:'user',domain:'console',name:'imran',siteadmin:0xffffffff,
+    hash:'synthetic-private-password-hash',salt:'synthetic-private-password-salt',
+    passtype:1,passtag:'synthetic-password-tag',passchange:1234,...overrides};
+}
+function enrolledRecoveryFixture(){
+  return recoveryFixture({
+    otpsecret:'SYNTHETICTOTPSECRETFIXTURE',
+    otphkeys:[{type:3,keyId:'synthetic-hardware-id',publicKey:'synthetic-hardware-public-key',counter:7}],
+    otpduo:{registration:'synthetic-duo-registration'},otpdev:'node/console/synthetic-factor-device',
+    otpkeys:{keys:[{p:'synthetic-private-backup-code',u:false}]},
+    phone:'+10000000000',msghandle:'synthetic-messaging-handle',email:'recovery-fixture@example.test',
+    emailVerified:true,otpekey:{d:111,k:'synthetic-current-email-code'}
+  });
+}
+
+test('recovery preflight permits only the existing local imran identity with mandatory MFA and does not claim a verified login',()=>{
+  const user=recoveryFixture(),configuration=googleFixture(),before=clone({user,configuration});
+  const result=reviewAdRecoveryIdentity(recoveryRows([user]),configuration);
+  assert.equal(AD_RECOVERY_IDENTITY,'user/console/imran');
+  assert.equal(result.userId,AD_RECOVERY_IDENTITY);
+  assert.equal(result.present,true);assert.equal(result.localCredentialPresent,true);
+  assert.equal(result.disabled,false);assert.equal(result.settingsLocked,false);
+  assert.equal(result.mandatoryMfaPolicy,true);assert.equal(result.recoveryEligible,true);
+  assert.equal(result.mfaEnrollmentRecorded,false,'unenrolled recovery remains eligible for the protected existing setup flow');
+  assert.equal(result.realUserRecoverySignInVerified,false);
+  assert.match(result.stableCredentialMfaSHA256,/^[a-f0-9]{64}$/);
+  assert.deepEqual({user,configuration},before,'preflight changes no account, factor, right or configuration');
+  const normal=reviewAdRecoveryIdentity(recoveryRows([recoveryFixture({siteadmin:0})]),configuration);
+  assert.equal(normal.recoveryEligible,true,'eligibility neither creates nor requires administrator rights');
+  const lower=clone(configuration);
+  lower.domains.console.passwordrequirements=lower.domains.console.passwordRequirements;
+  delete lower.domains.console.passwordRequirements;
+  assert.deepEqual(reviewAdRecoveryIdentity(recoveryRows([user]),lower),result);
+});
+test('recovery preflight rejects other identities, missing local credentials, disabled or settings-locked accounts and disabled MFA policy',()=>{
+  for(const change of [
+    u=>{u._id='user/console/another-admin';},u=>{u._id='user/other/imran';},
+    u=>{u._id='user/console/IMRAN';},u=>{u._id='user/console/~oidc:synthetic-google-subject';},
+    u=>{u._id='user/console/~ad:S-1-5-21-111-222-333-1001';},
+    u=>{u.type='node';},u=>{u.domain='other';},u=>{delete u.hash;},
+    u=>{u.hash='';},u=>{u.hash=['synthetic'];},u=>{delete u.salt;},u=>{u.salt='';},
+    u=>{u._CRYPT='synthetic-encrypted-record';},u=>{u.deleted=true;},u=>{u.disabled=true;},
+    u=>{u.siteadmin=32;},u=>{u.siteadmin=1024;},u=>{u.siteadmin=-1;},
+    u=>{u.siteadmin=3.5;},u=>{u.siteadmin=0x100000000;},u=>{u.siteadmin='4294967295';}
+  ]){
+    const user=recoveryFixture();change(user);
+    assert.throws(()=>reviewAdRecoveryIdentity(recoveryRows([user]),googleFixture()),coded('EXISTING_RECOVERY_IDENTITY_NOT_ELIGIBLE'));
+  }
+  for(const change of [
+    c=>{c.settings.no2FactorAuth=true;},c=>{c.settings.no2factorauth=true;},
+    c=>{c.domains.console.passwordRequirements.force2factor=false;},
+    c=>{delete c.domains.console.passwordRequirements.force2factor;},
+    c=>{delete c.domains.console.passwordRequirements;},c=>{delete c.domains.console;}
+  ]){
+    const configuration=googleFixture();change(configuration);
+    assert.throws(()=>reviewAdRecoveryIdentity(recoveryRows([recoveryFixture()]),configuration),coded('EXISTING_RECOVERY_IDENTITY_NOT_ELIGIBLE'));
+  }
+});
+test('recovery snapshot follows exact-ID NeDB updates and tombstones while rollback inspection never repairs an ineligible account',()=>{
+  const original=recoveryFixture(),changed=recoveryFixture({hash:'synthetic-new-private-hash'});
+  const first=reviewAdRecoveryIdentity(recoveryRows([original]),googleFixture());
+  const latest=reviewAdRecoveryIdentity(recoveryRows([original,changed,{_id:'user/console/other',type:'user'}]),googleFixture());
+  assert.notEqual(latest.stableCredentialMfaSHA256,first.stableCredentialMfaSHA256);
+  const deleted=recoveryRows([original,{_id:AD_RECOVERY_IDENTITY,$$deleted:true}]);
+  assert.throws(()=>reviewAdRecoveryIdentity(deleted,googleFixture()),coded('EXISTING_RECOVERY_IDENTITY_NOT_ELIGIBLE'));
+  const observed=reviewAdRecoveryIdentity(deleted,googleFixture(),{requireEligible:false});
+  assert.equal(observed.present,false);assert.equal(observed.recoveryEligible,false);
+  assert.equal(observed.realUserRecoverySignInVerified,false);
+  assert.deepEqual(reviewAdRecoveryIdentity(recoveryRows([original,{_id:AD_RECOVERY_IDENTITY,$$deleted:true},original]),googleFixture()),first);
+  const locked=reviewAdRecoveryIdentity(recoveryRows([recoveryFixture({siteadmin:32})]),googleFixture(),{requireEligible:false});
+  assert.equal(locked.disabled,true);assert.equal(locked.recoveryEligible,false);
+  assert.throws(()=>reviewAdRecoveryIdentity('',googleFixture()),coded('EXISTING_RECOVERY_IDENTITY_NOT_ELIGIBLE'));
+});
+test('recovery private digest detects credential and factor changes without returning secret material',()=>{
+  const original=enrolledRecoveryFixture(),raw=recoveryRows([original]);
+  const baseline=reviewAdRecoveryIdentity(raw,googleFixture());
+  assert.equal(baseline.mfaEnrollmentRecorded,true);assert.equal(baseline.mfaEnrollment.totp,true);
+  assert.equal(baseline.mfaEnrollment.hardwareKeys,1);
+  assert.deepEqual(Object.keys(baseline).sort(),[
+    'schema','userId','present','localCredentialPresent','disabled','settingsLocked',
+    'mandatoryMfaPolicy','recoveryEligible','mfaEnrollment','mfaEnrollmentRecorded',
+    'stableCredentialMfaSHA256','realUserRecoverySignInVerified'
+  ].sort());
+  const exported=JSON.stringify(baseline);
+  for(const secret of [original.hash,original.salt,original.passtag,original.otpsecret,
+    original.otphkeys[0].keyId,original.otphkeys[0].publicKey,original.otpkeys.keys[0].p,
+    original.otpduo.registration,original.otpdev,original.phone,original.msghandle,
+    original.email,original.otpekey.k])assert.ok(!exported.includes(secret),'only safe metadata and the private digest are returned');
+  for(const change of [
+    u=>{u.hash+='changed';},u=>{u.salt+='changed';},u=>{u.passtype=2;},u=>{u.passtag+='changed';},
+    u=>{u.passchange++;},u=>{u.otpsecret+='CHANGED';},u=>{delete u.otpsecret;},
+    u=>{u.otphkeys[0].publicKey+='changed';},u=>{u.otphkeys[0].keyId+='changed';},
+    u=>{u.otphkeys.push({type:3,keyId:'synthetic-new-key',publicKey:'synthetic-new-material',counter:0});},
+    u=>{u.otpkeys.keys[0].p+='changed';},u=>{u.otpduo.registration+='changed';},
+    u=>{u.otpdev+='changed';},u=>{u.phone='+10000000001';},u=>{u.msghandle+='changed';},
+    u=>{u.email='other-fixture@example.test';},u=>{u.emailVerified=false;},u=>{delete u.otpekey;}
+  ]){
+    const changed=clone(original);change(changed);
+    assert.notEqual(reviewAdRecoveryIdentity(recoveryRows([changed]),googleFixture()).stableCredentialMfaSHA256,baseline.stableCredentialMfaSHA256);
+  }
+  assert.equal(recoveryRows([original]),raw);
+});
+test('recovery digest ignores activity, delivery challenges, hardware counters and consumed backup-code flags',()=>{
+  const original=enrolledRecoveryFixture(),baseline=reviewAdRecoveryIdentity(recoveryRows([original]),googleFixture());
+  const activity=clone(original);
+  Object.assign(activity,{login:9999,lastaccess:9998,lastconnect:9997,
+    otpekey:{d:222,k:'different-transient-email-code'},
+    otpsms:{d:333,k:'transient-sms-code'},otpmsg:{d:444,k:'transient-messenger-code'}});
+  activity.otphkeys[0].counter=12345;
+  activity.otpkeys.keys[0].u=true;
+  assert.deepEqual(reviewAdRecoveryIdentity(recoveryRows([activity]),googleFixture()),baseline);
+  const reordered=Object.fromEntries(Object.entries(activity).reverse());
+  reordered.otphkeys[0]=Object.fromEntries(Object.entries(reordered.otphkeys[0]).reverse());
+  assert.deepEqual(reviewAdRecoveryIdentity(recoveryRows([reordered]),googleFixture()),baseline);
+  assert.equal(baseline.realUserRecoverySignInVerified,false);
 });

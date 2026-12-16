@@ -7,7 +7,7 @@ import { createMeshInvitationBackend, INVITED_GROUP_RIGHTS } from './abit-mesh-i
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
@@ -49,6 +49,27 @@ function privateKey(path, dbPath) {
   return data;
 }
 
+function appendPrivateDiagnostic(path, line) {
+  let fd;
+  try {
+    const data = Buffer.from(line + '\n');
+    if (data.length > 512) return;
+    const safe = info => info.isFile() && !info.isSymbolicLink() && info.nlink === 1n &&
+      (process.platform === 'win32' || ((info.mode & 0o7777n) === 0o600n && info.uid === BigInt(process.geteuid())));
+    const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (before && (!safe(before) || before.size + BigInt(data.length) > 65536n)) return;
+    const flags = constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0) |
+      (before ? 0 : constants.O_CREAT | constants.O_EXCL);
+    fd = openSync(path, flags, 0o600);
+    const opened = fstatSync(fd, { bigint: true }), named = lstatSync(path, { bigint: true });
+    if (!safe(opened) || !safe(named) || opened.dev !== named.dev || opened.ino !== named.ino ||
+        (before && (before.dev !== opened.dev || before.ino !== opened.ino)) ||
+        opened.size + BigInt(data.length) > 65536n) return;
+    writeFileSync(fd, data);
+  } catch { /* Diagnostic I/O must not change the authentication response. */ }
+  finally { if (fd !== undefined) { try { closeSync(fd); } catch {} } }
+}
+
 /**
  * Durable auth for the private ABiT remote candidate. No local passwords.
  * Provision Windows private-directory ACLs in the installer; POSIX files use 0600.
@@ -87,6 +108,7 @@ export function createRemoteAuth({
   const sessionCookie = secure ? '__Host-abit_remote_session' : 'abit_remote_session';
   const loginCookie = secure ? '__Host-abit_remote_login' : 'abit_remote_login';
   const keyPath = resolve(keyFile), databasePath = resolve(dbPath);
+  const diagnosticPath = resolve(dirname(databasePath), 'oauth-redirect-diagnostics.jsonl');
   if (existsSync(databasePath) && (!lstatSync(databasePath).isFile() || lstatSync(databasePath).isSymbolicLink())) throw new Error('Auth database must be a regular file');
   const key = privateKey(keyPath, databasePath);
   const db = new DatabaseSync(databasePath);
@@ -252,7 +274,9 @@ export function createRemoteAuth({
             const url = new URL(value);
             if (url.href === value && input.redirect_uris?.length === 1 && input.redirect_uris[0] === value &&
                 /^https:\/\/chatgpt\.com\/(?:connector\/oauth\/[A-Za-z0-9_-]{1,128}|connector_platform_oauth_redirect)$/.test(value)) {
-              console.warn(JSON.stringify({ event: 'abit_oauth_redirect_denied', redirectUri: value }));
+              const line = JSON.stringify({ event: 'abit_oauth_redirect_denied', redirectUri: value });
+              appendPrivateDiagnostic(diagnosticPath, line);
+              console.warn(line);
             }
           } catch { /* Malformed URLs and diagnostic failures must retain the original denial. */ }
         }

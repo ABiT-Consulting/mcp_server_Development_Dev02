@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -94,6 +94,7 @@ async function login(f, jar, username = 'alice', returnTo = '/', token) {
   assert.equal(result.location, returnTo);
   return result;
 }
+const diagnosticFile = f => join(f.folder, 'oauth-redirect-diagnostics.jsonl');
 function registeredClientCount(f) {
   const database = new DatabaseSync(f.options.dbPath, { readOnly: true });
   try { return database.prepare('SELECT COUNT(*) AS count FROM auth_clients').get().count; }
@@ -335,12 +336,23 @@ test('denied public ChatGPT callbacks have a private diagnostic without registra
     assert.equal(registeredClientCount(f), 0);
   }
   assert.deepEqual(events, redirects.map(redirectUri => [JSON.stringify({ event: 'abit_oauth_redirect_denied', redirectUri })]));
+  const expectedLines = events.map(([line]) => line).join('\n') + '\n';
+  assert.equal(readFileSync(diagnosticFile(f), 'utf8'), expectedLines);
+  const diagnosticInfo = lstatSync(diagnosticFile(f));
+  assert.equal(diagnosticInfo.isFile(), true);
+  assert.equal(diagnosticInfo.isSymbolicLink(), false);
+  assert.equal(diagnosticInfo.nlink, 1);
+  if (process.platform !== 'win32') {
+    assert.equal(diagnosticInfo.mode & 0o7777, 0o600);
+    assert.equal(diagnosticInfo.uid, process.geteuid());
+  }
 
   const allowed = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [redirects[0]] });
   const registered = await register(allowed, { redirect_uris: [redirects[0]] });
   assert.deepEqual(registered.redirect_uris, [redirects[0]]);
   assert.equal(registeredClientCount(allowed), 1);
   assert.equal(events.length, 2, 'Allowed callbacks must not produce denial diagnostics');
+  assert.equal(existsSync(diagnosticFile(allowed)), false);
 
   warning.mock.restore();
   t.mock.method(console, 'warn', () => { throw new Error('Synthetic diagnostic sink failure'); });
@@ -348,6 +360,7 @@ test('denied public ChatGPT callbacks have a private diagnostic without registra
   assert.equal(denied.status, 400);
   assert.deepEqual(denied.data, { error: 'invalid_client_metadata', error_description: 'Redirect URI is not allowed' });
   assert.equal(registeredClientCount(f), 0);
+  assert.equal(readFileSync(diagnosticFile(f), 'utf8'), expectedLines + events[0][0] + '\n');
 });
 
 test('redirect diagnostics exclude unsafe, ambiguous and noncanonical values', async t => {
@@ -398,6 +411,7 @@ test('redirect diagnostics exclude unsafe, ambiguous and noncanonical values', a
       assert.equal(result.status, 400, result.text);
       assert.equal(result.data.error, 'invalid_client_metadata');
       assert.equal(events.length, 0, 'Unsafe callback metadata must not be logged');
+      assert.equal(existsSync(diagnosticFile(f)), false);
       assert.equal(registeredClientCount(f), 0);
       for (const value of Array.isArray(redirect_uris) ? redirect_uris : [redirect_uris]) {
         if (typeof value === 'string' && value.length) assert.ok(!result.text.includes(value), 'Input must not be reflected in the error');
@@ -423,6 +437,62 @@ test('concurrent registrations keep diagnostic redirect fields isolated per requ
   assert.deepEqual(events.map(([event]) => JSON.parse(event)).sort((a, b) => a.redirectUri.localeCompare(b.redirectUri)),
     [first, second].map(redirectUri => ({ event: 'abit_oauth_redirect_denied', redirectUri })));
   assert.equal(registeredClientCount(f), 0);
+  assert.deepEqual(readFileSync(diagnosticFile(f), 'utf8').trimEnd().split('\n').sort(), events.map(([line]) => line).sort());
+});
+
+test('accepted and unsafe redirects leave an existing diagnostic file unchanged', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const allowed = 'https://chatgpt.com/connector/oauth/allowed_fixture';
+  const denied = 'https://chatgpt.com/connector/oauth/denied_fixture';
+  const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid', allowedRedirectUris: [allowed] });
+  assert.equal((await f.call('/register', { method: 'POST', json: { redirect_uris: [denied], token_endpoint_auth_method: 'none' } })).status, 400);
+  const before = readFileSync(diagnosticFile(f), 'utf8');
+  assert.equal((await f.call('/register', { method: 'POST', json: { redirect_uris: [denied + '?state=private-secret'], token_endpoint_auth_method: 'none' } })).status, 400);
+  assert.equal(readFileSync(diagnosticFile(f), 'utf8'), before);
+  await register(f, { redirect_uris: [allowed] });
+  assert.equal(readFileSync(diagnosticFile(f), 'utf8'), before);
+  assert.equal(registeredClientCount(f), 1);
+});
+
+test('unsafe existing diagnostic targets stay untouched and registration remains denied', async t => {
+  const events = [];
+  t.mock.method(console, 'warn', (...args) => events.push(args));
+  const cases = ['directory', 'symlink', 'dangling symlink', 'hardlink', 'oversized file', 'nonprivate mode', 'readonly mode', 'wrong owner'];
+  for (const name of cases) {
+    await t.test(name, { skip: process.platform === 'win32' && ['nonprivate mode', 'readonly mode', 'wrong owner'].includes(name) }, async t => {
+      const f = await fixture(t, { publicUrl: 'https://mcp.example.invalid' });
+      const target = join(f.folder, 'unrelated-target.txt'), log = diagnosticFile(f);
+      const sentinel = 'Unrelated fixture data must remain unchanged\n';
+      writeFileSync(target, sentinel, { mode: 0o600 });
+      if (name === 'directory') mkdirSync(log);
+      else if (name === 'symlink' || name === 'dangling symlink') {
+        try { symlinkSync(name === 'symlink' ? target : join(f.folder, 'absent-target.txt'), log, 'file'); }
+        catch (error) { if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) { t.skip('Windows file-symlink privilege unavailable'); return; } throw error; }
+      } else if (name === 'hardlink') linkSync(target, log);
+      else {
+        writeFileSync(log, name === 'oversized file' ? 'x'.repeat(65536) : sentinel, { mode: 0o600 });
+        if (name === 'nonprivate mode') chmodSync(log, 0o644);
+        if (name === 'readonly mode') chmodSync(log, 0o400);
+        if (name === 'wrong owner') { const owner = process.geteuid(); t.mock.method(process, 'geteuid', () => owner + 1); }
+      }
+      const before = lstatSync(log), previousBytes = before.isFile() ? readFileSync(log) : undefined;
+      events.length = 0;
+      const result = await f.call('/register', { method: 'POST', json: { redirect_uris: ['https://chatgpt.com/connector/oauth/private_file_fixture'], token_endpoint_auth_method: 'none' } });
+      assert.equal(result.status, 400);
+      assert.deepEqual(result.data, { error: 'invalid_client_metadata', error_description: 'Redirect URI is not allowed' });
+      assert.equal(registeredClientCount(f), 0);
+      assert.equal(events.length, 1, 'Console diagnostic remains independent of the blocked file sink');
+      assert.equal(readFileSync(target, 'utf8'), sentinel);
+      const after = lstatSync(log);
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.mode, before.mode);
+      assert.equal(after.size, before.size);
+      if (before.isFile()) assert.deepEqual(readFileSync(log), previousBytes);
+      if (before.isSymbolicLink()) assert.equal(after.isSymbolicLink(), true);
+      if (before.isDirectory()) assert.deepEqual(readdirSync(log), []);
+      if (name === 'dangling symlink') assert.equal(existsSync(join(f.folder, 'absent-target.txt')), false);
+    });
+  }
 });
 
 test('confidential clients require their issued secret; secret is encrypted on disk', async t => {

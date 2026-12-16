@@ -7,6 +7,15 @@ const CLIENT_IDENTITY_HEADERS=new Set(["cf-connecting-ip","cf-connecting-ipv6","
 
 const WEBSOCKETS=new Set(['/console/agent.ashx','/console/meshrelay.ashx','/console/devicefile.ashx','/console/agenttransfer.ashx']);
 const DOWNLOADS=new Set(['/console/meshagents','/console/agentdownload.ashx']);
+// User-authenticated WebSockets must pass the gateway's account/status/expiry
+// checks. These public routes carry only native agent-side transport. Native
+// Express parses percent-encoded and bracketed query keys; inspect every decoded
+// key (including duplicates), not just URLSearchParams.get('auth').
+const USER_AUTH_QUERY=/(?:^|\[)(?:auth|user|pass|token)(?:$|\[|\])/i;
+function hasUserAuthenticationQuery(url){
+  for(const key of url.searchParams.keys())if(USER_AUTH_QUERY.test(key))return true;
+  return false;
+}
 const HOP=new Set(['connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade']);
 export function createAgentProxy({publicUrl,meshAgentBaseUrl,tlsCa}){
   const origin=new URL(publicUrl).origin,base=new URL(meshAgentBaseUrl),sockets=new Set();
@@ -57,7 +66,9 @@ export function createAgentProxy({publicUrl,meshAgentBaseUrl,tlsCa}){
     const fail=code=>{if(!socket.destroyed)socket.end('HTTP/1.1 '+code+'\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');};
     if(req.headers.origin&&req.headers.origin!==origin){fail('403 Forbidden');return true;}
     try{
-      const request=transport.request(target(req),{headers:headers(req,true),ca:tlsCa,rejectUnauthorized:true});
+      const url=target(req);
+      if(hasUserAuthenticationQuery(url)){fail('403 Forbidden');return true;}
+      const request=transport.request(url,{headers:headers(req,true),ca:tlsCa,rejectUnauthorized:true});
       request.setTimeout(30000,()=>request.destroy());socket.on('close',()=>request.destroy());socket.on('error',()=>request.destroy());
       request.on('upgrade',(response,remote,remoteHead)=>{
         remote.setTimeout(0);

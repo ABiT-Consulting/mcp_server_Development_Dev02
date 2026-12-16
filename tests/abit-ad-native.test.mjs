@@ -11,7 +11,7 @@ import { MESH_OIDC_PATCH, patchMeshOidcSource } from '../scripts/abit-mesh-oidc-
 import { MESH_AD_PATCH, AD_IDENTITY_SOURCE, AD_MIGRATION_SOURCE, AD_MIGRATION_MARKER, patchMeshAdSource, patchMeshAdUserSource, restoreMeshAdUserSource, restoreGoogleOidcSource, applyAdPatch, inspectAdPatch, verifyAdPatch } from '../scripts/abit-mesh-ad-patch.mjs';
 import { MESH_SECURITY_PATCH } from '../scripts/abit-mesh-security-patch.mjs';
 import { buildReleasePlan } from '../scripts/abit-remote-configure.mjs';
-import { validateMeshConfiguration, preflightMesh } from '../scripts/abit-mesh-start.mjs';
+import { validateMeshConfiguration, preflightMesh, launchMesh } from '../scripts/abit-mesh-start.mjs';
 import { verifyPairingIdentityProvider } from '../src/abit-device-pairing-release.mjs';
 
 const SID='S-1-5-21-111-222-333', USER_SID=SID+'-1001', GROUP=SID+'-513';
@@ -27,11 +27,12 @@ const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof v
 function nativeFixture(adapterResult=result()) {
   const log=[],saved=[],users={},adapter={validateAdConfiguration,authenticateAd:async input=>{
     assert.equal(input.username,'jam.kamran@abitcons.com'); assert.equal(input.password,'synthetic-AD-password');
+    assert.equal(input.databasePath,path.join(os.tmpdir(),'abit-native-fixture','gateway','auth.sqlite'));
     if(adapterResult instanceof Error)throw adapterResult;return adapterResult;
   }};
   let syncCalls=0;
   const db={Remove(){},SetUser(user){saved.push(structuredClone(user));},Set(){}};
-  const parent={debug:(...v)=>log.push(v.join(' ')),authLog:(...v)=>log.push(v.join(' ')),DispatchEvent(){},db};
+  const parent={debug:(...v)=>log.push(v.join(' ')),authLog:(...v)=>log.push(v.join(' ')),DispatchEvent(){},db,config:{settings:{abitadloginattemptdatabase:path.join(os.tmpdir(),'abit-native-fixture','gateway','auth.sqlite')}}};
   const obj={users,db,parent,common:{validateStrArray:Array.isArray},CloneSafeUser:v=>({...v}),userGroups:{}};
   const start=text.indexOf('    obj.authenticate = function (name, pass, domain, fn) {');
   const end=text.indexOf('\r\n    /*',start);
@@ -107,6 +108,8 @@ test('temporary native Google migration accepts existing immutable identity only
 test('strict direct AD release policy and pairing bind the same native domain SID and groups',()=>{
   const plan=buildReleasePlan({adAuth:true,devicePairing:true},env),details=validateMeshConfiguration(plan.meshConfig,plan.output),native=normalize(plan.meshConfig);
   assert.equal(details.adAuth,true);assert.equal(details.googleOidc,false);assert.equal(details.adGoogleMigration,false);assert.deepEqual(details.ad,config);
+  assert.equal(details.adLoginAttemptDatabase,path.join(plan.output,'gateway','auth.sqlite'));
+  assert.equal(plan.meshConfig.settings.abitAdLoginAttemptDatabase,plan.meshConfig.settings.abitDeviceAdmissionDatabase);
   assert.equal(plan.gatewayEnv.ABIT_AD_ENABLED,'1');assert.equal(plan.gatewayEnv.ABIT_GOOGLE_CLIENT_ID,undefined);assert.equal(plan.gatewayEnv.ABIT_AD_BIND_PASSWORD,undefined);
   assert.equal(verifyPairingIdentityProvider({plan:details,config:native,ad:config}),'ad');
   for(const other of [{...config,requiredGroupSids:[SID+'-999']},{...config,domainSid:'S-1-5-21-444-555-666',requiredGroupSids:['S-1-5-21-444-555-666-513']}])assert.throws(()=>verifyPairingIdentityProvider({plan:details,config:native,ad:other}));
@@ -127,16 +130,24 @@ test('startup refuses native LDAP escape hatches, implicit grants and inactive A
     c=>{c.domains.console.ldapSiteAdminGroups=[GROUP];},c=>{c.domains.console.ldapSyncWithUserGroups=true;},
     c=>{c.domains.console.newAccountsRights=4294967295;},c=>{c.domains.console.newAccountsUserGroups=['mesh/console/sensitive'];},
     c=>{c.domains.console.abitad.required_group_sids=[];},c=>{c.domains.console.abitad.bindPassword='forbidden';},
-    c=>{c.domains.console.abitad_google_migration=true;},c=>{c.domains.console.passwordRequirements.skip2factor=true;}
+    c=>{c.domains.console.abitad_google_migration=true;},c=>{c.domains.console.passwordRequirements.skip2factor=true;},
+    c=>{delete c.settings.abitAdLoginAttemptDatabase;},c=>{c.settings.abitAdLoginAttemptDatabase=path.join(p.output,'other','auth.sqlite');},
+    c=>{c.settings.abitDeviceAdmissionDatabase=path.join(p.output,'other','auth.sqlite');}
   ]){const c=structuredClone(p.meshConfig);change(c);assert.throws(()=>validateMeshConfiguration(c,p.output));}
   const ordinary=buildReleasePlan({},env);ordinary.meshConfig.domains.console.abitad=adNativeConfiguration(config);assert.throws(()=>validateMeshConfiguration(ordinary.meshConfig,ordinary.output));
   assert.equal(buildReleasePlan({},env).adAuthConfigured,undefined);
 });
 test('native preflight requires Linux and the exact direct AD patch before launch',async t=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'abit-ad-preflight-'));t.after(()=>rm(dir,{recursive:true,force:true}));
-  const plan=buildReleasePlan({adAuth:true},env),file=path.join(dir,'config.json');plan.meshConfig.settings.filesPath=path.join(dir,'server-files');await writeFile(file,JSON.stringify(plan.meshConfig));
-  const options={configPath:file,platform:'linux',env:{},privacyCheck(){},adRuntimeVerifier:async()=>({ready:true,version:1}),lookup(name){return name==='meshcentral'?{name,version:'1.3.2',filename:path.join(meshRoot,'package.json'),dependencies:{}}:{version:name==='ws'?'8.23.2':'1.4.5'};},securityVerifier:async()=>({...MESH_SECURITY_PATCH,state:'patched',sourceSha256:MESH_SECURITY_PATCH.patchedSha256}),adVerifier:async()=>({...MESH_AD_PATCH,state:'patched',sourceSha256:MESH_AD_PATCH.patchedSha256,userSha256:MESH_AD_PATCH.userPatchedSha256})};
+  const plan=buildReleasePlan({adAuth:true},env),file=path.join(dir,'config.json');plan.meshConfig.settings.filesPath=path.join(dir,'server-files');plan.meshConfig.settings.abitAdLoginAttemptDatabase=path.join(dir,'gateway','auth.sqlite');await writeFile(file,JSON.stringify(plan.meshConfig));
+  const options={configPath:file,platform:'linux',env:{},privacyCheck(){},adRuntimeVerifier:async()=>({ready:true,version:1}),adLoginBudgetVerifier:async databasePath=>{assert.equal(databasePath,path.join(dir,'gateway','auth.sqlite'));return {ready:true,version:1,attempts:2,windowMs:900000};},lookup(name){return name==='meshcentral'?{name,version:'1.3.2',filename:path.join(meshRoot,'package.json'),dependencies:{}}:{version:name==='ws'?'8.23.2':'1.4.5'};},securityVerifier:async()=>({...MESH_SECURITY_PATCH,state:'patched',sourceSha256:MESH_SECURITY_PATCH.patchedSha256}),adVerifier:async()=>({...MESH_AD_PATCH,state:'patched',sourceSha256:MESH_AD_PATCH.patchedSha256,userSha256:MESH_AD_PATCH.userPatchedSha256})};
   const checked=await preflightMesh(options);assert.equal(checked.adPatch.sourceSha256,MESH_AD_PATCH.patchedSha256);assert.equal(checked.adPatch.userSha256,MESH_AD_PATCH.userPatchedSha256);assert.deepEqual(checked.adRuntime,{ready:true,version:1});assert.equal(checked.oidcPatch,undefined);
+  assert.deepEqual(checked.adLoginBudget,{ready:true,version:1,attempts:2,windowMs:900000});
+  await assert.rejects(preflightMesh({...options,adLoginBudgetVerifier:async()=>({ready:true,version:1,attempts:4,windowMs:900000})}),e=>e.code==='AD_LOGIN_BUDGET_REQUIRED');
+  await assert.rejects(preflightMesh({...options,adLoginBudgetVerifier:async()=>{throw new Error('private database unavailable');}}),e=>e.code==='AD_LOGIN_BUDGET_REQUIRED'&&!e.message.includes('private database unavailable'));
+  let spawned=0;
+  await assert.rejects(launchMesh(checked,{...options,spawnImpl(){spawned++;},adLoginBudgetVerifier:async()=>{throw new Error('lost durable account history');}}),e=>e.code==='AD_LOGIN_BUDGET_REQUIRED');
+  assert.equal(spawned,0);
   await assert.rejects(preflightMesh({...options,adRuntimeVerifier:async()=>({ready:false,version:1})}),e=>e.code==='AD_RUNTIME_REQUIRED');
   await assert.rejects(preflightMesh({...options,adRuntimeVerifier:async()=>{throw new Error('unavailable private verifier');}}),e=>e.code==='AD_RUNTIME_REQUIRED'&&!e.message.includes('unavailable private verifier'));
   await assert.rejects(preflightMesh({...options,platform:'win32'}),e=>e.code==='AD_PLATFORM_REQUIRED');

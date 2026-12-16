@@ -108,7 +108,7 @@ test('wrong-origin and replayed AD login forms never establish a native identity
 });
 test('directory failures and mismatched native identities cannot fall back to another account or MFA enrollment',async t=>{
   const f=await fixture(t),jar=new Map();f.backendError=true;
-  const failure=await f.login(jar);assert.equal(failure.status,401);assert.doesNotMatch(failure.text,/synthetic-private-backend-detail|synthetic-only-ad-password/);f.backendError=false;
+  const failure=await f.login(jar);assert.equal(failure.status,401);assert.match(failure.text,/wait 15 minutes before trying again/);assert.doesNotMatch(failure.text,/synthetic-private-backend-detail|synthetic-only-ad-password/);f.backendError=false;
   for(const change of [
     {identity:{_id:'user/console/local',email:'jam.kamran@abitcons.com'}},
     {identity:{_id:'user/console/~oidc:'+SUB,email:'jam.kamran@abitcons.com'}},

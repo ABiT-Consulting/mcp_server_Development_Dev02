@@ -14,6 +14,7 @@ import { MESH_ENTRA_OIDC_PATCH, MeshEntraPatchError, verifyEntraOidcPatch } from
 import { validateEntraConfiguration } from '../src/abit-entra-profile.mjs';
 import { adConfigurationFromNative, adNativeConfiguration } from '../src/abit-ad-profile.mjs';
 import { verifyAdRuntime } from '../src/abit-ad-auth.mjs';
+import { assertAdLoginBudget, AD_LOGIN_ATTEMPTS, AD_LOGIN_WINDOW_MS } from '../src/abit-ad-login-budget.mjs';
 import { MESH_AD_PATCH, MeshAdPatchError, verifyAdPatch } from './abit-mesh-ad-patch.mjs';
 
 import { MESH_DEVICE_ADMISSION_PATCH, verifyDeviceAdmissionPatch } from './abit-mesh-device-admission-patch.mjs';
@@ -88,6 +89,12 @@ async function verifyAdRuntimeEntry(verifier) {
   try { result = await verifier(); } catch { fail('AD_RUNTIME_REQUIRED', 'The protected online AD runtime and independent KDC verifier must be installed before company sign-in.'); }
   if (result?.ready !== true || result.version !== 1) fail('AD_RUNTIME_REQUIRED', 'The protected online AD runtime did not confirm readiness.');
   return {ready:true, version:1};
+}
+async function verifyAdLoginBudgetEntry(databasePath, verifier) {
+  let result;
+  try { result = await verifier(databasePath); } catch { fail('AD_LOGIN_BUDGET_REQUIRED', 'Initialize the shared private auth database and durable AD login budget before company sign-in.'); }
+  if (result?.ready !== true || result.version !== 1 || result.attempts !== AD_LOGIN_ATTEMPTS || result.windowMs !== AD_LOGIN_WINDOW_MS) fail('AD_LOGIN_BUDGET_REQUIRED', 'The shared AD login budget did not confirm the reviewed policy.');
+  return {ready:true, version:1, attempts:AD_LOGIN_ATTEMPTS, windowMs:AD_LOGIN_WINDOW_MS};
 }
 async function verifyDeviceAdmissionEntry(meshEntry, databasePath, verifier, registryVerifier) {
   const result = await verifier({ meshRoot: path.dirname(meshEntry) });
@@ -280,13 +287,22 @@ export function validateMeshConfiguration(input, dataPath) {
     if ((domain.auth && domain.auth !== 'abit-ad') || ['smtp', 'sendmail', 'sendgrid', 'yubikey', 'sessionrecording'].some(key => has(domain[key])) || domain.ssh === true || (has(domain.newaccountscaptcha) && domain.newaccountscaptcha !== false) || domain.passwordrequirements?.bancommonpasswords === true || typeof domain.duo2factor === 'object') fail('DEPENDENCY_REVIEW_REQUIRED', 'Optional domain integrations require a pinned dependency review.');
   }
   if ((googleOidc || entraOidc || adConfiguration) && domains['']?.newaccounts !== false) fail('GOOGLE_OIDC_CONFIG', 'Public password registration must remain disabled.');
+  let adLoginAttemptDatabase;
+  if (adConfiguration) {
+    const expected = path.join(dataPath, 'gateway', 'auth.sqlite');
+    if (typeof s.abitadloginattemptdatabase !== 'string' || !path.isAbsolute(s.abitadloginattemptdatabase) ||
+        path.resolve(s.abitadloginattemptdatabase) !== expected) fail('AD_AUTH_CONFIG', 'AD login attempts must use the generated private gateway auth.sqlite path.');
+    adLoginAttemptDatabase = expected;
+    assertNoLinks(adLoginAttemptDatabase);
+  } else if (has(s.abitadloginattemptdatabase)) fail('AD_AUTH_CONFIG', 'The AD login budget requires the reviewed direct AD authentication mode.');
   let deviceAdmissionDatabase;
   if (has(s.abitdeviceadmissiondatabase)) {
     if (typeof s.abitdeviceadmissiondatabase !== 'string' || !path.isAbsolute(s.abitdeviceadmissiondatabase) || path.basename(s.abitdeviceadmissiondatabase) !== 'auth.sqlite') fail('MESH_ADMISSION_CONFIG', 'Admission must use the absolute private gateway auth.sqlite path.');
     deviceAdmissionDatabase = path.resolve(s.abitdeviceadmissiondatabase);
     assertNoLinks(deviceAdmissionDatabase);
+    if (adLoginAttemptDatabase && deviceAdmissionDatabase !== adLoginAttemptDatabase) fail('AD_AUTH_CONFIG', 'AD credential attempts and device admission must share the same private auth database.');
   }
-  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc, ...(entraOidc ? { entraOidc, entra: entraConfiguration } : {}), ...(adConfiguration ? { adAuth:true, ad:adConfiguration, adGoogleMigration } : {}), ...(deviceAdmissionDatabase ? { deviceAdmissionDatabase } : {}) };
+  return { publicUrl: cert.origin, meshPort: s.port, agentPort: s.agentport, googleOidc, ...(entraOidc ? { entraOidc, entra: entraConfiguration } : {}), ...(adConfiguration ? { adAuth:true, ad:adConfiguration, adGoogleMigration, adLoginAttemptDatabase } : {}), ...(deviceAdmissionDatabase ? { deviceAdmissionDatabase } : {}) };
 }
 function packageMetadata(name, from) {
   const requireFrom = createRequire(from);
@@ -319,7 +335,7 @@ export function inspectMeshDependencies({ root = repository, platform = process.
   }
   return { meshEntry: path.join(path.dirname(mesh.filename), 'meshcentral.js'), meshVersion: mesh.version, checkedDependencyCount: Object.keys(required).length };
 }
-export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
+export async function preflightMesh({ configPath, root = repository, platform = process.platform, env = process.env, lookup, privacyCheck = assertPrivateMeshDirectory, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, adLoginBudgetVerifier = assertAdLoginBudget, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   if (Object.keys(env).some(name => /^meshcentral_/i.test(name))) fail('ENV_OVERRIDE_DENIED', 'MeshCentral environment overrides must be moved into the reviewed configuration before startup.');
   if (typeof configPath !== 'string' || !configPath.trim() || /[\0\r\n]/.test(configPath)) fail('CONFIG_REQUIRED', 'Specify --config or ABIT_MESH_CONFIG with the private config.json path.');
@@ -336,15 +352,16 @@ export async function preflightMesh({ configPath, root = repository, platform = 
   const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
   const adPatch = details.adAuth ? await verifyAdEntry(dependencies.meshEntry, adVerifier) : undefined;
   const adRuntime = details.adAuth ? await verifyAdRuntimeEntry(adRuntimeVerifier) : undefined;
+  const adLoginBudget = details.adAuth ? await verifyAdLoginBudgetEntry(details.adLoginAttemptDatabase, adLoginBudgetVerifier) : undefined;
   const oidcPatch = details.adAuth ? undefined : details.entraOidc ? await verifyEntraOidcEntry(dependencies.meshEntry, entraOidcVerifier) : details.googleOidc ? await verifyGoogleOidcEntry(dependencies.meshEntry, oidcVerifier) : undefined;
   const admissionPatch = details.deviceAdmissionDatabase ? await verifyDeviceAdmissionEntry(dependencies.meshEntry, details.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier) : undefined;
-  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}), ...(adPatch ? { adPatch, adRuntime } : {}), ...(admissionPatch ? { admissionPatch } : {}) };
+  return { configPath: filename, dataPath, ...details, ...dependencies, securityPatch, ...(oidcPatch ? { oidcPatch } : {}), ...(adPatch ? { adPatch, adRuntime, adLoginBudget } : {}), ...(admissionPatch ? { admissionPatch } : {}) };
 }
-export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
+export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, adLoginBudgetVerifier = assertAdLoginBudget, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
   await verifyMeshEntry(plan.meshEntry, securityVerifier);
-  if (plan.adAuth) { await verifyAdEntry(plan.meshEntry, adVerifier); await verifyAdRuntimeEntry(adRuntimeVerifier); }
+  if (plan.adAuth) { await verifyAdEntry(plan.meshEntry, adVerifier); await verifyAdRuntimeEntry(adRuntimeVerifier); await verifyAdLoginBudgetEntry(plan.adLoginAttemptDatabase, adLoginBudgetVerifier); }
   else if (plan.entraOidc) await verifyEntraOidcEntry(plan.meshEntry, entraOidcVerifier);
   else if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
   if (plan.deviceAdmissionDatabase) await verifyDeviceAdmissionEntry(plan.meshEntry, plan.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier);

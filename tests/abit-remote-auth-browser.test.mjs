@@ -317,3 +317,86 @@ test('native Chromium Google form crosses to the account chooser, returns withou
   assert.ok(!browserCookies.some(item => item.name === 'xid' || item.name === 'xid.sig' || item.value.includes('synthetic-private-mesh')));
   assert.deepEqual(observed, [{ method: 'POST', origin }, { method: 'POST', origin }]);
 });
+
+
+test('native Chromium AD form preserves Origin, skips app MFA and switches immutable work accounts', {
+  timeout: 60000,
+  skip: browserAvailable ? false : 'Pinned Chromium is not installed; run with PLAYWRIGHT_BROWSERS_PATH.'
+}, async t => {
+  // The credential and directory boundaries are explicit fixtures. This verifies
+  // real browser form/cookie navigation without claiming a live AD password test.
+  const folder=mkdtempSync(join(tmpdir(),'abit-ad-browser-')),server=createServer();
+  let platform,browser;
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='http://127.0.0.1:'+server.address().port;
+  const domainSid='S-1-5-21-111-222-333';
+  const ad={
+    realm:'ABITCONS.COM',upnSuffix:'abitcons.com',dcHostname:'devserver16.abitcons.com',
+    searchBase:'DC=abitcons,DC=com',domainSid,netbiosDomain:'ABITCONSULTING',
+    requiredGroupSids:[domainSid+'-513']
+  };
+  const accounts=new Map([
+    ['jam.kamran@abitcons.com',domainSid+'-1001'],
+    ['jamal.nasir@abitcons.com',domainSid+'-1002']
+  ]);
+  const observed=[],authenticated=[];
+  const auth=createRemoteAuth({
+    dbPath:join(folder,'auth.sqlite'),keyFile:join(folder,'auth.key'),publicUrl:origin,
+    meshBaseUrl:'http://127.0.0.1:39999/console/',ad,
+    adStatusCheck:async({sid})=>({allowed:[...accounts.values()].includes(sid)}),
+    loginMesh:async({username,password,token})=>{
+      const upn=username.toLowerCase(),sid=accounts.get(upn);
+      assert.equal(password,PASSWORD);assert.equal(token,undefined);assert.ok(sid);
+      authenticated.push(upn);
+      return {cookie:'synthetic-ad-native-cookie-'+sid,identity:{
+        _id:'user/console/~ad:'+sid,name:upn.split('@')[0],email:upn
+      }};
+    }
+  });
+  platform=createRemotePlatform({
+    publicUrl:origin,meshBaseUrl:'http://127.0.0.1:39999/console/',runtimeDirectory:folder,ad,auth,
+    meshFactory:ctx=>({connect:async()=>({_id:ctx.userId}),listDevices:async()=>[],close(){}})
+  });
+  server.on('request',(req,res)=>{
+    if(req.method==='POST'&&new URL(req.url,origin).pathname==='/login'){
+      observed.push({method:req.method,origin:req.headers.origin??null});
+    }
+    platform.app(req,res);
+  });
+  t.after(async()=>{
+    await browser?.close();server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));await platform?.close();
+    rmSync(folder,{recursive:true,force:true});
+  });
+  browser=await chromium.launch({headless:true});
+  const context=await browser.newContext({serviceWorkers:'block'}),page=await context.newPage();
+  async function submit(username){
+    assert.equal(await page.locator('#token').count(),0);
+    assert.equal(await page.getByRole('button',{name:'Continue with Google',exact:true}).count(),0);
+    await page.locator('#username').fill(username);await page.locator('#password').fill(PASSWORD);
+    const [response]=await Promise.all([
+      page.waitForResponse(value=>value.request().method()==='POST'&&new URL(value.url()).pathname==='/login'),
+      page.locator('form[action="/login"] button[type="submit"]').click()
+    ]);
+    assert.equal(response.status(),303);assert.equal(response.request().headers().origin,origin);
+    assert.equal(response.headers().location,'/');
+    await page.waitForURL(origin+'/');
+    await page.locator('#accountEmail').filter({hasText:username.toLowerCase()}).waitFor();
+    assert.doesNotMatch(await page.content(),/Set up your authenticator/);
+    return (await context.request.get(origin+'/api/me')).json();
+  }
+  const loginPage=await page.goto(origin+'/login');
+  assert.equal(loginPage.headers()['referrer-policy'],'same-origin');
+  const first=await submit('JAM.KAMRAN@ABITCONS.COM');
+  assert.equal(first.userId,'user/console/~ad:'+domainSid+'-1001');
+  await page.getByRole('link',{name:'Switch / add account',exact:true}).click();
+  const second=await submit('jamal.nasir@abitcons.com');
+  assert.equal(second.userId,'user/console/~ad:'+domainSid+'-1002');
+  assert.notEqual(second.sessionId,first.sessionId);
+  assert.equal((await context.request.get(origin+'/api/devices',{headers:{'X-Abit-Session':first.sessionId}})).status(),401);
+  assert.deepEqual(authenticated,['jam.kamran@abitcons.com','jamal.nasir@abitcons.com']);
+  assert.deepEqual(observed,[{method:'POST',origin},{method:'POST',origin}]);
+  const cookies=await context.cookies(origin);
+  assert.ok(cookies.some(item=>item.name==='abit_remote_session'&&item.httpOnly&&item.sameSite==='Lax'));
+  assert.ok(!cookies.some(item=>item.name==='xid'||item.name==='xid.sig'||item.value.includes('synthetic-ad-native-cookie')));
+});

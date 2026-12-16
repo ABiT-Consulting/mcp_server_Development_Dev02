@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 export const MESH_AD_PATCH = Object.freeze({
   patchId:'abit-meshcentral-1.3.2-direct-ad-1', meshVersion:'1.3.2',
   baseSha256:MESH_OIDC_PATCH.patchedSha256,
-  patchedSha256:'926d723d5eb8edcbfa5f831cf2b95b03bc210cf9215fd3613530925ab44280a7',
+  patchedSha256:'8ccae69bc9f3fc59d76a40c649d9d03e124b8f8a66eb279a5147165f745cda72',
   userOriginalSha256:'a11b1ec5ffa5253767e6a143ae9068cb8e29ba27d574d57c7e7444f3abc58d21',
   userPatchedSha256:'ea104ccb3caa1333f40de40974ff2c75d91da80eeca004c7795cee7f54ab906a'
 });
@@ -37,7 +37,7 @@ export const AD_LDAP_SOURCE=[
   "                        realm:v.realm, upnSuffix:v.upn_suffix, dcHostname:v.dc_hostname, searchBase:v.search_base,",
   "                        domainSid:v.domain_sid, netbiosDomain:v.netbios_domain, requiredGroupSids:v.required_group_sids",
   "                    });",
-  "                    const result = await adapter.authenticateAd({username:name, password:pass, configuration:configuration});",
+  "                    const result = await adapter.authenticateAd({username:name, password:pass, configuration:configuration, databasePath:parent.config.settings.abitadloginattemptdatabase});",
   "                    const identity = adUserFromResult(result, configuration);",
   "                    if (!identity) { throw new Error('ABIT_AD_SIGNIN_FAILED'); }",
   "                    return identity;",

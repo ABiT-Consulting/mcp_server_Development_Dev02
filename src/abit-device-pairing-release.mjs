@@ -55,7 +55,9 @@ export function verifyPairingIdentityProvider({ plan, config, googleClientId, en
         JSON.stringify(adConfigurationFromNative(domain.abitad)) !== JSON.stringify(expected) ||
         JSON.stringify(plan.ad) !== JSON.stringify(expected) || plan.adGoogleMigration !== adGoogleMigration ||
         (domain.abitad_google_migration === true) !== adGoogleMigration || (typeof googleClientId === 'string') !== adGoogleMigration ||
-        plan.googleOidc !== adGoogleMigration) fail();
+        plan.googleOidc !== adGoogleMigration || typeof plan.adLoginAttemptDatabase !== 'string' ||
+        typeof config.settings?.abitadloginattemptdatabase !== 'string' ||
+        !samePath(plan.adLoginAttemptDatabase, config.settings.abitadloginattemptdatabase)) fail();
     if (adGoogleMigration && (domain.authstrategies?.oidc?.custom?.preset !== 'google' ||
         domain.authstrategies.oidc.client?.client_id !== googleClientId)) fail();
     return adGoogleMigration ? 'ad-google-migration' : 'ad';
@@ -85,7 +87,8 @@ export async function loadDevicePairingRelease({
   const databasePath = path.join(path.resolve(runtimeDirectory), 'auth.sqlite');
   verifyPairingIdentityProvider({ plan, config, googleClientId, entra, ad, adGoogleMigration });
   if (plan.publicUrl !== new URL(publicUrl).origin ||
-      typeof config.settings?.abitdeviceadmissiondatabase !== 'string' || !samePath(config.settings.abitdeviceadmissiondatabase, databasePath)) fail();
+      typeof config.settings?.abitdeviceadmissiondatabase !== 'string' || !samePath(config.settings.abitdeviceadmissiondatabase, databasePath) ||
+      (ad !== undefined && (typeof plan.adLoginAttemptDatabase !== 'string' || !samePath(plan.adLoginAttemptDatabase, databasePath)))) fail();
   const web = new URL(meshBaseUrl), agent = new URL(meshAgentBaseUrl);
   if (![web, agent].every(url => url.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(url.hostname) && url.pathname === '/console/' && !url.username && !url.password && !url.search && !url.hash) ||
       Number(web.port) !== plan.meshPort || Number(agent.port) !== plan.agentPort) fail();

@@ -166,6 +166,7 @@ export function buildReleasePlan(options = {}, environment = process.env) {
     gatewayEnv.ABIT_ENTRA_UPN_DOMAINS = entra.config.upnDomains.join(',');
   }
   if (ad) {
+    meshConfig.settings.abitAdLoginAttemptDatabase = path.join(output, 'gateway', 'auth.sqlite');
     Object.assign(meshConfig.domains.console, {
       auth:'abit-ad', abitad:adNativeConfiguration(ad),
       ldapUserKey:'abitImmutableId', ldapUserName:'samAccountName',

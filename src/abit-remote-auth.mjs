@@ -3,6 +3,7 @@ import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './a
 import { createEntraSignIn, validateEntraConfiguration } from './abit-entra-signin.mjs';
 import { validateAdConfiguration, isAdUpn, isAdNativeIdentity } from './abit-ad-profile.mjs';
 import { createAdAuthorization } from './abit-ad-authorization.mjs';
+import { prepareAdLoginBudget } from './abit-ad-login-budget.mjs';
 import { remoteBrandHead, remoteBrandStyles, renderRemoteBrand } from './abit-remote-brand.mjs';
 import { createMfaEnrollment } from './abit-remote-enrollment.mjs';
 import { createOwnerInvitation } from './abit-remote-invitation.mjs';
@@ -141,6 +142,7 @@ export function createRemoteAuth({
   const savedResource = db.prepare('SELECT value FROM auth_meta WHERE key=?').get('resource')?.value;
   if (savedResource && savedResource !== resource) { db.close(); key.fill(0); throw new Error('Auth database belongs to a different public resource'); }
   db.prepare('INSERT OR IGNORE INTO auth_meta(key,value) VALUES (?,?)').run('resource', resource);
+  try { prepareAdLoginBudget(db); } catch (error) { db.close(); key.fill(0); throw error; }
   let closed = false, installed = false, meshLogin = loginMesh;
   const time = () => Math.floor(now() / 1000);
   const notifyWorkIdentityEnded = userId => { try { onWorkIdentityEnded?.(userId); } catch { /* Authorization revocation is independent of resource cleanup. */ } };
@@ -649,7 +651,7 @@ export function createRemoteAuth({
         result = await meshLogin({ baseUrl: meshBaseUrl, username: username.trim(), password, ...(token ? { token } : {}), tlsCa });
       } catch (error) {
         const mfa = error?.code === 'MFA_REQUIRED' || error?.code === 'MFA_INVALID';
-        return showLogin(req, res, form.return_to, adConfiguration ? 'Sign in failed. Check your company account and Windows password, or contact your administrator.' : mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
+        return showLogin(req, res, form.return_to, adConfiguration ? 'Sign in failed. Check your company account and Windows password. After failed retries, wait 15 minutes before trying again, or contact your administrator.' : mfa ? 'Your account requires a valid verification code. Re-enter your password and verification code.' : 'Sign in failed. Check your credentials and verification code.', 401);
       } finally {
         delete req.body.password; delete req.body.token;
       }

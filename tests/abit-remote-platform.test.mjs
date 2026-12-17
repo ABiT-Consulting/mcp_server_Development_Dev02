@@ -33,7 +33,7 @@ async function fixture(options={}){
   if(options.requireWorkIdentity)auth.requireWorkIdentity=options.requireWorkIdentity;
   const meshFactory=ctx=>({
     async connect(){return {_id:ctx.userId};},
-    async listDevices(){return ctx.userId.endsWith('/alice')?[{_id:'node/console/one',name:'Test device',meshid:'mesh/console/qa',osdesc:'Windows 2022',conn:1,agent:{id:4}}]:[];},
+    async listDevices(){if(options.devicesFor)return options.devicesFor(ctx.userId);return ctx.userId.endsWith('/alice')?[{_id:'node/console/one',name:'Test device',meshid:'mesh/console/qa',osdesc:'Windows 2022',conn:1,agent:{id:4}}]:[];},
     async listGroups(){return [{_id:'mesh/console/qa',name:'QA',mtype:2,privateField:'should-not-export'}];},
     async listFiles(){return {path:'C:\\fixture',dir:[{n:'example.txt',t:3,s:4}]};},
     async readFile(){return Buffer.from('hello');},
@@ -79,6 +79,61 @@ test('MCP device actions deny another account and dashboard mutations require CS
     const noCsrf=await fetch(f.publicUrl+'/api/jobs',{method:'POST',headers:{'x-test-account':'alice','Content-Type':'application/json'},body:'{}'});assert.equal(noCsrf.status,403);
     const foreign=await fetch(f.publicUrl+'/api/me',{headers:{'x-test-account':'alice',Origin:'https://evil.example'}});assert.equal(foreign.status,403);
     const me=await fetch(f.publicUrl+'/api/me',{headers:{'x-test-account':'alice'}}).then(r=>r.json());assert.equal(me.csrf,'fixture-csrf');assert.equal(me.meshCookie,undefined);
+  }finally{await f.close();}
+});
+test('device labels stay account-scoped, resolve exactly and never replace device IDs',async()=>{
+  const target={_id:'node/console/one',name:'ORIGINAL-ONE',meshid:'mesh/console/qa',osdesc:'Windows',conn:1,host:'not-for-export.example.test'};
+  const second={...target,_id:'node/console/two',name:'ORIGINAL-TWO'};
+  let aliceDevices=[target,second];
+  const f=await fixture({devicesFor:user=>user.endsWith('/alice')?aliceDevices:[target]});
+  try{
+    const alias='qa.example.test:3389';
+    const update={device_id:target._id,display_name:'QA receiving',endpoint_alias:'QA.Example.Test:3389'};
+    const put=(account,body,csrf='fixture-csrf')=>fetch(f.publicUrl+'/api/devices/label',{method:'PUT',headers:{'x-test-account':account,'x-csrf-token':csrf,Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    assert.equal((await put('alice',update,'invalid')).status,403);
+    assert.equal((await put('bob',{...update,device_id:second._id})).status,403);
+    assert.equal((await put('alice',{...update,endpoint_alias:'https://qa.example.test:3389'})).status,400);
+    assert.equal((await put('alice',{...update,endpoint_alias:'qa.example.test:65536'})).status,400);
+    assert.equal((await put('alice',{...update,ownerId:'user/console/bob'})).status,400);
+    const saved=await put('alice',update);
+    assert.equal(saved.status,200);
+    assert.equal((await saved.json()).endpointAlias,alias);
+    for(const reference of [alias.toUpperCase(),'qa receiving','original-one']){
+      const r=await rpc(f,'alice','resolve_device',{reference});
+      assert.equal(r.result.deviceId,target._id);
+      assert.equal(r.result.agentName,target.name);
+      assert.equal(r.result.host,undefined);
+    }
+    const find = (who,reference)=>rpc(f,who,'resolve_device',{reference});
+    assert.equal((await find('alice','qa.example.test')).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await find('alice','3389')).result.error.code,'INVALID_ARGUMENT');
+    const references=['Intermarket QA','APP.example.test','192.0.2.10','192.0.2.10:3389','2001:0db8::ac','[2001:0db8::ac]:443','intermarket QA'];
+    const expanded=await put('alice',{...update,lookup_references:references});
+    assert.equal(expanded.status,200);
+    assert.deepEqual((await expanded.json()).lookupReferences,
+      ['intermarket qa','app.example.test','192.0.2.10','192.0.2.10:3389','2001:db8::ac','[2001:db8::ac]:443']);
+    for(const reference of references) assert.equal((await find('alice',reference)).result.deviceId,target._id,reference);
+    assert.equal((await find('alice','192.0.2.10:443')).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await find('alice','example.test')).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await find('bob','intermarket qa')).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await put('alice',{...update,lookup_references:['192.999.0.1']})).status,400);
+    assert.equal((await put('alice',{...update,lookup_references:Array(17).fill('fixture')})).status,400);
+    assert.equal((await put('alice',{...update,display_name:'Receiving QA'})).status,200,
+      'a client using the old endpoint-only shape can still update without erasing extra references');
+    assert.equal((await find('alice','app.example.test')).result.deviceId,target._id);
+    assert.equal((await find('bob',alias)).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await find('bob','original-one')).result.name,target.name);
+    assert.equal((await rpc(f,'alice','read_text_file',{device_id:alias,path:'C:\\example.txt'})).result.error.code,'INVALID_DEVICE');
+    const sealed=f.platform.jobs.db.prepare('SELECT metadata FROM remote_device_labels WHERE owner_id=? AND device_id=?').get(f.principals.alice.userId,target._id).metadata;
+    assert.ok(!sealed.includes(alias)&&!sealed.includes(update.display_name));
+    assert.equal((await put('alice',{...update,device_id:second._id,lookup_references:['192.0.2.10']})).status,200);
+    assert.equal((await find('alice',alias)).result.error.code,'DEVICE_REFERENCE_AMBIGUOUS');
+    assert.equal((await find('alice','192.0.2.10')).result.error.code,'DEVICE_REFERENCE_AMBIGUOUS');
+    assert.equal((await put('alice',{device_id:second._id,display_name:'',endpoint_alias:'',lookup_references:[]})).status,200);
+    assert.equal((await find('alice',alias)).result.deviceId,target._id);
+    aliceDevices=[second];
+    assert.equal((await find('alice',alias)).result.error.code,'DEVICE_REFERENCE_NOT_FOUND');
+    assert.equal((await put('alice',update)).status,403);
   }finally{await f.close();}
 });
 test('job output is owner scoped and rechecks current device permission',async()=>{
@@ -378,11 +433,13 @@ test('directory status denial blocks every MCP tool and dashboard action before 
   try{
     f.platform.service.listDevices=async()=>{work++;return[];};
     f.platform.service.submitShell=async()=>{work++;return{unexpected:true};};
+    f.platform.service.resolveDevice=async()=>{work++;return{unexpected:true};};
+    f.platform.service.setDeviceLabel=async()=>{work++;return{unexpected:true};};
     assert.equal((await rpc(f,'alice','list_devices')).body.result.isError,undefined);
     assert.equal(work,1);
     admitted=false;
     for(const [name,args] of [
-      ['who_am_i',{}],['list_devices',{}],['list_jobs',{}],
+      ['who_am_i',{}],['list_devices',{}],['resolve_device',{reference:'qa.example.test:3389'}],['list_jobs',{}],
       ['run_shell',{device_id:'node/console/one',request_id:'denied-operation-1',command:'hostname'}],
       ['browser_action',{device_id:'node/console/one',request_id:'denied-operation-2',client_id:'qa',environment_id:'fixture',action:'open',options:{url:'https://example.test'}}]
     ]){
@@ -392,6 +449,8 @@ test('directory status denial blocks every MCP tool and dashboard action before 
     }
     const api=await fetch(f.publicUrl+'/api/jobs',{method:'POST',headers:{'x-test-account':'alice','x-csrf-token':'fixture-csrf',Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify({device_id:'node/console/one',request_id:'denied-operation-3',command:'hostname'})});
     assert.equal(api.status,403);
+    const label=await fetch(f.publicUrl+'/api/devices/label',{method:'PUT',headers:{'x-test-account':'alice','x-csrf-token':'fixture-csrf',Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify({device_id:'node/console/one',display_name:'Fixture',endpoint_alias:''})});
+    assert.equal(label.status,403);
     assert.equal(work,1,'No denied operation may reach the device service');
   }finally{await f.close();}
 });

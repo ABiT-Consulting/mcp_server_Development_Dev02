@@ -513,14 +513,20 @@ export function createRemoteAuth({
       return setupBackend.provision({ ...approval, userId: context.userId, meshCookie: context.meshCookie });
     }
   });
+  function rejectLoginForm(res, message) {
+    return res.status(403).type('html').send(page('Request could not be completed',
+      '<p role="alert">' + escapeHtml(message) + '</p>' +
+      '<p>If you started connecting ABiT Remote in ChatGPT, go back to ChatGPT and select Connect again to start a fresh request.</p>' +
+      '<p>For standalone ABiT Remote access, <a href="/login">open a new sign-in form</a>.</p>'));
+  }
   function consumeLoginForm(req, res) {
     const raw = cookie(req, loginCookie);
     const form = raw ? db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?').get(sha(raw)) : null;
     if (!sameOrigin(req) || !form || form.expires_at <= time() || typeof req.body?.csrf !== 'string' || !same(form.csrf_hash, sha(req.body.csrf))) {
-      safeError(res, 403, 'Sign-in form expired or came from another origin. Open Sign in again.'); return null;
+      rejectLoginForm(res, 'This sign-in form could not be verified. It may have expired.'); return null;
     }
     const consumed = db.prepare('DELETE FROM auth_login_forms WHERE form_hash=?').run(form.form_hash);
-    if (consumed.changes !== 1) { safeError(res, 403, 'Sign-in form was already used.'); return null; }
+    if (consumed.changes !== 1) { rejectLoginForm(res, 'This sign-in form was already used.'); return null; }
     setCookie(res, loginCookie, '', 0);
     return form;
   }

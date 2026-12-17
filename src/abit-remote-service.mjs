@@ -4,6 +4,7 @@ import path from 'node:path';
 import {createFileWriteScript} from './abit-file-write.mjs';
 import { buildCommandEnvelope } from './abit-command-envelope.mjs';
 import { redactOutput } from './abit-remote-jobs.mjs';
+import { deviceLabelInput, resolveDeviceReference } from './abit-remote-device-labels.mjs';
 
 export const MAX_FILE_BYTES = 1024 * 1024;
 export function publicError(error) {
@@ -51,7 +52,25 @@ export class RemoteService {
       return operation(client, device);
     });
   }
-  async listDevices(ctx) { return this.withMesh(ctx, async client => (await client.listDevices()).map(safeDevice)); }
+  displayDevice(ctx, rawDevice) {
+    const device = safeDevice(rawDevice), label = this.jobs.deviceLabel(ctx.userId, device.deviceId);
+    if (!label) return device;
+    return { ...device, agentName: device.name, name: label.displayName || device.name,
+      displayName: label.displayName || null, endpointAlias: label.endpointAlias || null, lookupReferences: label.lookupReferences };
+  }
+  async listDevices(ctx) {
+    return this.withMesh(ctx, async client => (await client.listDevices()).map(device => this.displayDevice(ctx, device)));
+  }
+  async resolveDevice(ctx, reference) {
+    return resolveDeviceReference(await this.listDevices(ctx), reference);
+  }
+  async setDeviceLabel(ctx, input) {
+    const label = deviceLabelInput(input);
+    return this.permittedDevice(ctx, input.device_id, async (_client, device) => {
+      this.jobs.saveDeviceLabel(ctx.userId, device._id, label);
+      return this.displayDevice(ctx, device);
+    });
+  }
   async listGroups(ctx) { return this.withMesh(ctx, client => client.listGroups()); }
   enqueue(deviceId, task) {
     const prior = this.queues.get(deviceId) || Promise.resolve();

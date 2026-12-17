@@ -148,6 +148,10 @@ export class RemoteJobStore {
         UNIQUE(owner_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS remote_jobs_owner_created ON remote_jobs(owner_id, created_at);
+      CREATE TABLE IF NOT EXISTS remote_device_labels (
+        owner_id TEXT NOT NULL, device_id TEXT NOT NULL, metadata TEXT NOT NULL,
+        PRIMARY KEY(owner_id,device_id)
+      );
       CREATE TABLE IF NOT EXISTS remote_audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, owner_id TEXT NOT NULL,
         device_id TEXT, job_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL
@@ -180,6 +184,35 @@ export class RemoteJobStore {
           previousFinishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null
         });
       }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  deviceLabel(ownerId, deviceId) {
+    const row = this.db.prepare('SELECT metadata FROM remote_device_labels WHERE owner_id=? AND device_id=?').get(ownerId, deviceId);
+    if (!row) return null;
+    try {
+      const label = this.unseal(row.metadata);
+      if (label?.ownerId === ownerId && label.deviceId === deviceId &&
+          typeof label.displayName === 'string' && typeof label.endpointAlias === 'string' &&
+          (label.lookupReferences === undefined || (Array.isArray(label.lookupReferences) &&
+            label.lookupReferences.length <= 16 && label.lookupReferences.every(item => typeof item === 'string' && item.length <= 259)))) {
+        return { ...label, lookupReferences: label.lookupReferences || [] };
+      }
+    } catch {}
+    throw new JobError('DEVICE_LABEL_UNAVAILABLE', 'Saved device labels could not be verified.');
+  }
+  saveDeviceLabel(ownerId, deviceId, { displayName, endpointAlias, lookupReferences }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const previous = this.deviceLabel(ownerId, deviceId);
+      endpointAlias ??= previous?.endpointAlias || '';
+      lookupReferences ??= previous?.lookupReferences || [];
+      if (displayName || endpointAlias || lookupReferences.length) {
+        const metadata = this.seal({ ownerId, deviceId, displayName, endpointAlias, lookupReferences });
+        this.db.prepare('INSERT INTO remote_device_labels(owner_id,device_id,metadata) VALUES(?,?,?) ON CONFLICT(owner_id,device_id) DO UPDATE SET metadata=excluded.metadata')
+          .run(ownerId, deviceId, metadata);
+      } else this.db.prepare('DELETE FROM remote_device_labels WHERE owner_id=? AND device_id=?').run(ownerId, deviceId);
+      this.audit(ownerId, deviceId, null, 'device.label_saved', { displayNameSet: Boolean(displayName), endpointAliasSet: Boolean(endpointAlias), lookupReferenceCount: lookupReferences.length });
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }

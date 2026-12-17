@@ -212,6 +212,26 @@ Disable caching and browser-only login challenges on native/OAuth/MCP routes; pr
 Test 600-second-or-greater WebSocket idle settings on the actual edge; CDN certificate consistency is an explicit gate.
 Dashboard CSP permits its inline stylesheet/self-hosted script; do not impose that policy indiscriminately on Mesh pages.
 
+### Device display names and endpoint alias lookup
+
+The Devices dashboard's **Edit label** stores a private display name and up to
+16 extra lookup references for the signed-in ABiT account. Enter one domain,
+IPv4/IPv6 address, host:port (IPv6 with port uses brackets), or custom alias per
+line. A raw port without a host is not a lookup reference. The earlier
+single endpoint alias remains supported. Blank values clear the corresponding
+labels. Labels are encrypted in the existing private job database. They do not
+rename the Windows/Linux host, change the Mesh device, transfer ownership or
+grant access.
+
+Use `resolve_device` to match an exact name or explicitly saved reference; then
+verify the returned device ID and use that ID for any separately authorized
+action. DNS names and custom aliases match without regard to case, IPv6 literals
+are canonicalized, and a saved `host:port` does not implicitly create a reference
+for the bare host or another port. Lookup sees the acting account's current Mesh
+inventory only, fails for zero or multiple matches, and does not connect to the
+endpoint, perform DNS discovery or probe ports. Use the exact ID from
+`list_devices` to disambiguate. Another account needs its own grants and labels.
+
 ## 9. ChatGPT connector and callback policy
 
 Public discovery and the earlier SDK OAuth/MCP flow passed at https://mcp.abit.ai/mcp. The temporary https://mcp.abit.ai/qa/callback belonged only to the owned QA client and was removed after that acceptance.

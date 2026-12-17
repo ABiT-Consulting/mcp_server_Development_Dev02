@@ -182,7 +182,11 @@ test('login and dashboard writes require same-origin CSRF; form replay and open 
   const signed = await f.call('/login', { method: 'POST', jar, form: fields });
   assert.equal(signed.status, 303);
   assert.match(signed.headers.getSetCookie().join(';'), /HttpOnly; SameSite=Lax/);
-  assert.equal((await f.call('/login', { method: 'POST', jar, form: fields })).status, 403);
+  const replay = await f.call('/login', { method: 'POST', jar, form: fields });
+  assert.equal(replay.status, 403);
+  assert.match(replay.text, /go back to ChatGPT and select Connect again/);
+  assert.match(replay.text, /href="\/login">open a new sign-in form/);
+  assert.equal(f.calls.length, 1);
   const session = await f.call('/session', { jar });
   assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {} })).status, 403);
   assert.equal((await f.call('/api/change', { method: 'POST', jar, json: {}, headers: { 'X-CSRF-Token': session.data.csrf, Origin: 'https://evil.invalid' } })).status, 403);
@@ -926,7 +930,15 @@ test('expired consent and login forms cannot be used later', async t => {
   const f = await fixture(t, { requestTtlSeconds: 1 }), jar = new Map(), client = await register(f);
   const form = await f.call('/login', { jar });
   f.advance(2);
-  assert.equal((await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(form.text, 'csrf'), username: 'alice', password: PASSWORD } })).status, 403);
+  const expired = await f.call('/login', { method: 'POST', jar, form: {
+    csrf: hidden(form.text, 'csrf'), username: 'alice', password: PASSWORD, returnTo: '/unverified-return'
+  } });
+  assert.equal(expired.status, 403);
+  assert.match(expired.text, /go back to ChatGPT and select Connect again/);
+  assert.match(expired.text, /href="\/login">open a new sign-in form/);
+  assert.doesNotMatch(expired.text, /unverified-return/);
+  assert.equal(expired.location, null);
+  assert.equal(f.calls.length, 0);
   await login(f, jar);
   const p = await pending(f, jar, client);
   f.advance(2);

@@ -101,7 +101,7 @@ test('desktop inventory, truthful counts, filters and local theme render without
   assert.equal(await page.locator('#accountEmail').textContent(), me.email);
   assert.match(await page.locator('#limitLabel').textContent(), /No monthly call cap/);
   assert.equal(await page.locator('#deviceRows tr').count(), 3);
-  assert.equal(await page.locator('#deviceRows tr').nth(2).locator('button').isDisabled(), true);
+  assert.equal(await page.locator('#deviceRows tr').nth(2).locator('[data-action="command"]').isDisabled(), true);
   assert.equal(await page.locator('#addDeviceButton').getAttribute('href'), '/connect');
   assert.equal(fixture.requests.filter(item => ['/api/jobs', '/api/audit'].includes(item.path)).length, 0);
   await page.locator('#deviceFilter').selectOption('online');
@@ -119,6 +119,30 @@ test('desktop inventory, truthful counts, filters and local theme render without
   await page.locator('#themeButton').click();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.deepEqual(fixture.errors, []);
+});
+test('device label dialog edits only the exact selected device and searches its saved alias', async t => {
+  const {page,fixture}=await scenario(t);
+  const original=fixture.devices[0],alias='qa.example.test:3389',name='Warehouse QA';
+  const references=['warehouse.example.test','192.0.2.10','receiving'];
+  fixture.overrides.set('PUT /api/devices/label',entry=>{
+    assert.equal(entry.headers['x-csrf-token'],me.csrf);
+    assert.deepEqual(entry.body,{device_id:original.deviceId,display_name:name,endpoint_alias:alias,lookup_references:references});
+    const device={...original,name,displayName:name,endpointAlias:alias,lookupReferences:references,agentName:original.name};
+    fixture.devices[0]=device;
+    return {body:device};
+  });
+  await page.getByRole('button',{name:'Edit label for WINDOWS-QA-01'}).click();
+  await waitText(page,'deviceLabelTarget',original.deviceId);
+  await page.getByLabel('Display name (optional)').fill(name);
+  await page.getByLabel('Endpoint alias (optional)').fill(alias);
+  await page.getByLabel('Extra lookup references (optional)').fill(references.join('\n'));
+  await page.getByRole('button',{name:'Save label'}).click();
+  await page.locator('#deviceRows').getByText(name,{exact:true}).waitFor();
+  await page.locator('#deviceSearch').fill(references[1]);
+  assert.equal(await page.locator('#deviceRows tr').count(),1);
+  assert.equal(await page.locator('#deviceRows tr [data-field="endpoint-alias"]').textContent(),alias+' (+3)');
+  assert.equal(fixture.requests.filter(item=>item.method==='PUT').length,1);
+  assert.deepEqual(fixture.errors,[]);
 });
 test('mobile empty states are honest and all navigation stays within the viewport', async t => {
   const { page, fixture } = await scenario(t, { viewport: { width: 375, height: 812 }, devices: [] });

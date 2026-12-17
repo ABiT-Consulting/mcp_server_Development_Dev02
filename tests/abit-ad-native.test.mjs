@@ -21,8 +21,10 @@ const result=extra=>({sid:USER_SID,userPrincipalName:'jam.kamran@abitcons.com',s
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const require=createRequire(import.meta.url),meshRoot=path.dirname(require.resolve('meshcentral/package.json'));
 const installed=await readFile(path.join(meshRoot,'webserver.js')),installedHash=sha(installed);
-const google=patchMeshOidcSource(installed),patched=patchMeshAdSource(installed),text=patched.toString('utf8');
-const installedUser=await readFile(path.join(meshRoot,'meshuser.js')),installedUserHash=sha(installedUser),patchedUser=patchMeshAdUserSource(installedUser);
+const google=installedHash===MESH_AD_PATCH.patchedSha256?restoreGoogleOidcSource(installed):patchMeshOidcSource(installed);
+const patched=patchMeshAdSource(google),text=patched.toString('utf8');
+const currentUser=await readFile(path.join(meshRoot,'meshuser.js')),installedUserHash=sha(currentUser);
+const installedUser=restoreMeshAdUserSource(currentUser),patchedUser=patchMeshAdUserSource(installedUser);
 const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k.toLowerCase(),normalize(v)])):value;
 function nativeFixture(adapterResult=result()) {
   const log=[],saved=[],users={},adapterCalls=[],adapter={validateAdConfiguration,authenticateAd:async input=>{

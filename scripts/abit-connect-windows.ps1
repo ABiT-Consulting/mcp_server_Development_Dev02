@@ -600,6 +600,46 @@ function Assert-AbitOwnedInstallation([string]$ReceiptPath) {
     receipt=$ReceiptPath
   }
 }
+# A pairing that expired before package redemption can be retried with a new
+# approval. Never reuse the token or recover an uncertain redemption/install.
+function Test-AbitExpiredApprovalRecord($Record,[string]$Hostname,[long]$Now) {
+  if (-not $Record -or
+      $Record.schema -cne 'abit-windows-agent-pending/v1' -or
+      $Record.phase -cne 'awaiting-approval' -or
+      $Record.publicOrigin -cne $script:AbitPublicOrigin -or
+      -not [string]::Equals([string]$Record.hostname,$Hostname,[StringComparison]::OrdinalIgnoreCase) -or
+      $Record.reviewRequired -isnot [bool] -or -not $Record.reviewRequired -or
+      $Record.lastFailure.stage -cne 'awaiting-approval' -or
+      -not (($Record.lastFailure.category -ceq 'network' -and $Record.lastErrorCode -ceq 'INSTALLATION_IO_FAILED') -or
+            ($Record.lastFailure.category -ceq 'checked-error' -and $Record.lastErrorCode -ceq 'PAIRING_EXPIRED')) -or
+      ($Record.expiresAt -isnot [int] -and $Record.expiresAt -isnot [long]) -or
+      $Record.expiresAt -le 0 -or $Record.expiresAt -gt $Now -or
+      $Record.pairingId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $false }
+  $allowed=@('schema','phase','publicOrigin','hostname','pairingId','deviceToken','expiresAt','createdAt','lastErrorCode','lastFailure','reviewRequired')
+  foreach ($property in $Record.PSObject.Properties) {
+    if ($allowed -cnotcontains $property.Name) { return $false }
+  }
+  return $true
+}
+function Move-AbitExpiredApprovalAside([string]$StateRoot,[string]$PendingPath,[string]$ReceiptPath) {
+  # Called only with the installer lock held; use the same private directory so
+  # the original incident record retains its ACL and no package is deleted.
+  $pending=Read-AbitPrivateJson $PendingPath 32768
+  if (-not (Test-AbitExpiredApprovalRecord $pending $env:COMPUTERNAME (Get-AbitNow)) -or
+      (Test-Path -LiteralPath $ReceiptPath) -or
+      (Test-Path -LiteralPath (Join-Path $env:ProgramData 'ABiT-Remote-Bootstrap')) -or
+      (Test-Path -LiteralPath (Join-Path (Get-AbitNativeProgramFiles) 'ABiT Remote')) -or
+      @(Get-AbitMeshServices).Count -gt 0 -or
+      @(Get-ChildItem -LiteralPath $StateRoot -Filter 'package-*' -Force -ErrorAction Stop).Count -gt 0) {
+    Stop-AbitInstall 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW'
+  }
+  $archive=Join-Path $StateRoot ('expired-approval-'+$pending.pairingId+'.json')
+  Assert-AbitLocalPath $archive
+  if (Test-Path -LiteralPath $archive) { Stop-AbitInstall 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' }
+  [IO.File]::Move($PendingPath,$archive)
+  Assert-AbitPrivatePath $archive
+  Write-Host 'The previous approval expired before installation. A fresh approval is required.'
+}
 function Invoke-AbitConnect {
   $ErrorActionPreference='Stop'
   if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem -or [Environment]::OSVersion.Version.Major -lt 10) { Stop-AbitInstall 'WINDOWS_X64_REQUIRED' }
@@ -618,10 +658,11 @@ function Invoke-AbitConnect {
   New-AbitPrivateDirectory $stateRoot
   $pendingPath=Join-Path $stateRoot 'pending-installation.json'
   $lockPath=Join-Path $stateRoot 'installation.lock'
-  if ((Test-Path -LiteralPath $pendingPath) -or (Test-Path -LiteralPath $lockPath)) { Stop-AbitInstall 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' }
+  if (Test-Path -LiteralPath $lockPath) { Stop-AbitInstall 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' }
   $lock=New-AbitPrivateFile $lockPath
   $started=$null; $transaction=$null; $packageDirectory=$null
   try {
+    if (Test-Path -LiteralPath $pendingPath) { Move-AbitExpiredApprovalAside $stateRoot $pendingPath $receiptPath }
     Write-Host 'Preparing a secure ABiT device connection...'
     $started=Invoke-AbitHttp -Uri ($script:AbitPublicOrigin+'/pair/device/start') -Method POST -Body @{hostname=$env:COMPUTERNAME;platform='win32';architecture='x64'}
     if ($started.protocolVersion -ne 1 -or $started.deviceToken -notmatch '^[A-Za-z0-9_-]{32,512}$' -or $started.userCode -notmatch '^[A-Z0-9-]{6,24}$' -or $started.verificationUri -cne ($script:AbitPublicOrigin+'/pair/approve') -or $started.intervalSeconds -lt 5 -or $started.intervalSeconds -gt 30) { Stop-AbitInstall 'PAIRING_START_INVALID' }
@@ -789,7 +830,11 @@ if ($MyInvocation.InvocationName -ne '.') {
     $code=$_.Exception.Data['AbitCode']
     if (-not $code -or $code -notmatch '^[A-Z0-9_]{1,80}$') { $code='INSTALLATION_IO_FAILED' }
     Write-Host ('ABiT connection was not completed: '+$code+'.')
-    Write-Host 'No success is claimed. Existing agent identity was preserved. Inspect the private ABiT installation record before retrying an uncertain installation.'
+    if ($code -ceq 'EXISTING_AGENT_REQUIRES_REVIEW') {
+      Write-Host 'An existing agent was found and left unchanged. Ask the ABiT Remote administrator to grant your authorized account access to this existing device. Do not uninstall the agent or retry setup to change ownership.'
+    } else {
+      Write-Host 'No success is claimed. Existing agent identity was preserved. Inspect the private ABiT installation record before retrying an uncertain installation.'
+    }
     $global:LASTEXITCODE=1
     if ($PSCommandPath) { exit 1 }
     return

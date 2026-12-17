@@ -280,6 +280,97 @@ test('public Windows script and gateway release pins agree, with one fixed-origi
   assert.equal(rendered.includes('https://mcp.abit.ai'),false);
 });
 
+
+const expiredApprovalPolicy=String.raw`
+. ./scripts/abit-connect-windows.ps1
+function Check([bool]$Ok,[string]$Message) { if (-not $Ok) { throw $Message } }
+function Get-Record {
+  [pscustomobject]@{schema='abit-windows-agent-pending/v1';phase='awaiting-approval';publicOrigin=$script:AbitPublicOrigin;hostname='HOST-ONE';pairingId='0b6c0aa8-a692-4d5a-9d03-ce6c6dd414ad';expiresAt=999;reviewRequired=$true;lastErrorCode='INSTALLATION_IO_FAILED';lastFailure=@{stage='awaiting-approval';category='network'}}
+}
+Check (Test-AbitExpiredApprovalRecord (Get-Record) 'host-one' 1000) 'Expired pre-package network failure should be recoverable'
+$timeoutRecord=Get-Record
+$timeoutRecord.lastErrorCode='PAIRING_EXPIRED'
+$timeoutRecord.lastFailure.category='checked-error'
+Check (Test-AbitExpiredApprovalRecord $timeoutRecord 'HOST-ONE' 1000) 'Ordinary pre-package expiry should be recoverable'
+$timeoutRecord.phase='package-requesting'
+Check (-not (Test-AbitExpiredApprovalRecord $timeoutRecord 'HOST-ONE' 1000)) 'Unknown package redemption must never restart'
+
+foreach($change in @(
+  @{phase='package-requesting'},@{phase='native-install-started'},@{phase='bound-awaiting-connection'},
+  @{schema='wrong'},@{expiresAt=1001},@{expiresAt='999'},@{expiresAt=0},@{hostname='another'},
+  @{publicOrigin='https://wrong.invalid'},@{pairingId='..\wrong'},@{reviewRequired='true'},
+  @{lastErrorCode='PAIRING_REVOKED'},@{lastFailure=@{stage='awaiting-approval';category='operation'}},@{lastFailure=@{stage='native-installation';category='network'}}
+)) {
+  $record=Get-Record
+  foreach($key in $change.Keys) { $record.$key=$change[$key] }
+  Check (-not (Test-AbitExpiredApprovalRecord $record 'HOST-ONE' 1000)) ('Unexpected recovery: '+($change.Keys -join ','))
+}
+foreach($property in @('package','nodeId','stage')) {
+  $record=Get-Record
+  $record | Add-Member -NotePropertyName $property -NotePropertyValue $null
+  Check (-not (Test-AbitExpiredApprovalRecord $record 'HOST-ONE' 1000)) ('Unexpected pending field: '+$property)
+}
+'ABIT_TEST_PASS'
+`;
+
+const approvalShell=process.platform==='win32'?'powershell.exe':'pwsh';
+const approvalShellAvailable=spawnSync(approvalShell,['-NoProfile','-NonInteractive','-Command','exit 0'],{stdio:'ignore'}).status===0;
+test('expired interrupted approval is recoverable only before package redemption', {skip:!approvalShellAvailable},()=>{
+  const body="$ErrorActionPreference='Stop'\n"+expiredApprovalPolicy;
+  const result=spawnSync(approvalShell,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(body,'utf16le').toString('base64')],{cwd:root,encoding:'utf8',timeout:15000});
+  assert.equal(result.status,0,String(result.error||'')+result.stdout+result.stderr);
+  assert.match(result.stdout,/ABIT_TEST_PASS/);
+});
+const expiredApprovalArchive = String.raw`
+$state=Join-Path $Fixture 'state'
+New-AbitPrivateDirectory $state
+$script:AbitFixtureProgramFiles=Join-Path $Fixture 'program'
+$script:AbitFixtureService=$false
+function Get-AbitNativeProgramFiles { return $script:AbitFixtureProgramFiles }
+function Get-AbitMeshServices {
+  if ($script:AbitFixtureService) { return [pscustomobject]@{Name='Synthetic fixture'} }
+}
+$originalProgramData=$env:ProgramData
+$env:ProgramData=Join-Path $Fixture 'program-data'
+try {
+  $pending=Join-Path $state 'pending-installation.json'
+  $receipt=Join-Path $state 'receipt.json'
+  $lockPath=Join-Path $state 'installation.lock'
+  $record=@{
+    schema='abit-windows-agent-pending/v1'; phase='awaiting-approval'
+    publicOrigin=$script:AbitPublicOrigin; hostname=$env:COMPUTERNAME
+    pairingId='0b6c0aa8-a692-4d5a-9d03-ce6c6dd414ad'; deviceToken=('t'*43)
+    expiresAt=(Get-AbitNow)-120; lastErrorCode='INSTALLATION_IO_FAILED'; reviewRequired=$true
+    lastFailure=@{category='network';stage='awaiting-approval'}
+  }
+  Write-AbitPrivateJson $pending $record
+  $digest=(Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash
+  $acl=(Get-Acl -LiteralPath $pending).Sddl
+  $archive=Join-Path $state ('expired-approval-'+$record.pairingId+'.json')
+  $lock=New-AbitPrivateFile $lockPath
+  try {
+    $script:AbitFixtureService=$true
+    Assert-Code 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' { Move-AbitExpiredApprovalAside $state $pending $receipt }
+    $script:AbitFixtureService=$false
+    $package=Join-Path $state 'package-fixture'
+    New-AbitPrivateDirectory $package
+    Assert-Code 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' { Move-AbitExpiredApprovalAside $state $pending $receipt }
+    [IO.Directory]::Delete($package)
+    Assert-True (Test-Path -LiteralPath $pending) 'Blocked recovery changed the original record'
+    Assert-True (-not (Test-Path -LiteralPath $archive)) 'Blocked recovery created an archive'
+    Move-AbitExpiredApprovalAside $state $pending $receipt
+    Assert-True (-not (Test-Path -LiteralPath $pending)) 'Expired record was not moved'
+    Assert-True ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ceq $digest) 'Archive bytes changed'
+    Assert-True ((Get-Acl -LiteralPath $archive).Sddl -ceq $acl) 'Archive ACL changed'
+    Assert-True (-not (Test-Path -LiteralPath $receipt)) 'Recovery created an install receipt'
+    Write-AbitPrivateJson $pending $record
+    Assert-Code 'PREVIOUS_INSTALLATION_REQUIRES_REVIEW' { Move-AbitExpiredApprovalAside $state $pending $receipt }
+    Assert-True ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ceq $digest) 'Existing archive overwritten'
+  } finally { $lock.Dispose() }
+} finally { $env:ProgramData=$originalProgramData }
+`;
+
+test('Windows expired approval archives exact private bytes and refuses active install evidence',windows,t=>run(t,expiredApprovalArchive));
 test('Windows manifest binds origin, owner group, exact packages, expiry and safe settings',windows,t=>run(t,manifest));
 test('Windows private records reject unsafe read/write ACLs and replace only owned records',windows,t=>run(t,privacy));
 test('Windows Node extraction rejects wrong roots, traversal and case collisions before runtime commit',windows,t=>run(t,archive));
@@ -296,6 +387,7 @@ test('Windows IEX preserves the interactive host while file invocation returns s
   assert.equal(source.split(anchor).length,2);
   for(const [label,replacement,expected] of [
     ['failure',"Stop-AbitInstall 'SYNTHETIC_FAILURE'; $result=$null",1],
+    ['existing-agent',"Stop-AbitInstall 'EXISTING_AGENT_REQUIRES_REVIEW'; $result=$null",1],
     ['stopped',"$result=[pscustomobject]@{status='already-installed';serviceRunning=$false}",2],
     ['connected',"$result=[pscustomobject]@{status='connected';serviceRunning=$true}",0]
   ]){
@@ -303,6 +395,10 @@ test('Windows IEX preserves the interactive host while file invocation returns s
     writeFileSync(script,source.replace(anchor,replacement));
     const file=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],{encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:1048576});
     assert.equal(file.status,expected,file.stdout+file.stderr);
+    if(label==='existing-agent') {
+      assert.match(file.stdout,/grant your authorized account access to this existing device/);
+      assert.match(file.stdout,/Do not uninstall the agent/);
+    }
     const command="$ErrorActionPreference='Stop'; $global:LASTEXITCODE=123; Invoke-Expression ([IO.File]::ReadAllText("+quoted(script)+")); if($global:LASTEXITCODE -ne "+expected+"){throw 'Exit status was lost'}; Write-Output 'INTERACTIVE_HOST_REMAINED_OPEN'";
     const inline=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(command,'utf16le').toString('base64')],{encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:1048576});
     assert.equal(inline.status,0,inline.stdout+inline.stderr);

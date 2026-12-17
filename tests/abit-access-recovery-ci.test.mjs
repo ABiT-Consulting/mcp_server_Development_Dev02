@@ -24,7 +24,9 @@ function fixture() {
     ABIT_GOOGLE_CLIENT_ID: '123456789-ci-fixture.apps.googleusercontent.com',
     ABIT_GOOGLE_CLIENT_SECRET: 'synthetic-google-secret-for-ci-only'
   });
-  return { configuration: plan.meshConfig, environment: plan.gatewayEnv };
+  // The plan intentionally freezes its native directory profile. Negative
+  // tests vary a copy so they exercise the verifier, not JavaScript's setter.
+  return { configuration: clone(plan.meshConfig), environment: clone(plan.gatewayEnv) };
 }
 const validate = value => validateCurrentAdCiProfile(value.configuration, value.environment, { runtime });
 

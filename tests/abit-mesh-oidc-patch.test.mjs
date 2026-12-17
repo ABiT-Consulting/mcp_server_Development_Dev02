@@ -8,12 +8,15 @@ import path from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
 import { MESH_OIDC_PATCH, applyOidcPatch, inspectOidcPatch, patchMeshOidcSource, verifyOidcPatch } from '../scripts/abit-mesh-oidc-patch.mjs';
+import { MESH_AD_PATCH, restoreGoogleOidcSource } from '../scripts/abit-mesh-ad-patch.mjs';
 
 const require = createRequire(import.meta.url);
 const { Issuer, Strategy } = require('openid-client');
 const meshRoot = path.dirname(require.resolve('meshcentral/package.json'));
-const installedSource = await readFile(path.join(meshRoot, 'webserver.js'));
+const currentSource = await readFile(path.join(meshRoot, 'webserver.js'));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+// Reconstruct only an exact, reviewed AD source in memory. Do not edit the installed package.
+const installedSource = sha256(currentSource) === MESH_AD_PATCH.patchedSha256 ? restoreGoogleOidcSource(currentSource) : currentSource;
 const installedHash = sha256(installedSource);
 assert.ok([MESH_OIDC_PATCH.originalSha256, MESH_OIDC_PATCH.patchedSha256].includes(installedHash));
 const patchModule = await readFile(new URL('../scripts/abit-mesh-oidc-patch.mjs', import.meta.url), 'utf8');
@@ -211,5 +214,5 @@ test('pinned native OIDC performs real state/S256/nonce/token validation and con
   }
 });
 test('fixture tests leave installed upstream bytes untouched', async () => {
-  assert.equal(sha256(await readFile(path.join(meshRoot, 'webserver.js'))), installedHash);
+  assert.equal(sha256(await readFile(path.join(meshRoot, 'webserver.js'))), sha256(currentSource));
 });

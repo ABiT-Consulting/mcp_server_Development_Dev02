@@ -12,7 +12,7 @@
     error: { devices: false, jobs: false, audit: false },
     timer: null, controller: null, refreshId: 0, jobId: null, job: null,
     jobBusy: false, commandBusy: false, draft: null, output: '', noticeKind: '',
-    focus: new Map(), layout: 'list'
+    focus: new Map(), layout: 'list', labelDeviceId: null, labelBusy: false
   };
   const labelStates = {
     queued: 'Queued', accepted: 'Accepted', dispatching: 'Dispatching', dispatched: 'Dispatched',
@@ -58,7 +58,7 @@
     if (state.me === null && state.noticeKind === 'auth') return;
     state.me = null; clearTimeout(state.timer);
     state.data = { devices: null, jobs: null, audit: null };
-    for (const name of ['commandDialog', 'jobDialog']) if ($(name).open) $(name).close();
+    for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog']) if ($(name).open) $(name).close();
     $('signoutButton').disabled = true;
     text($('accountName'), 'Sign-in required'); text($('accountEmail'), 'Session unavailable');
     text($('updateStatus'), 'Sign-in required');
@@ -118,6 +118,15 @@
     text(node.querySelector('[data-field="os"]'), device.os, 'Operating system not reported');
     badge(node.querySelector('[data-field="status"]'), online(device) ? 'online' : 'offline', online(device) ? 'Online' : 'Offline');
     text(node.querySelector('[data-field="seen"]'), card ? 'Last seen: ' + formatTime(device.lastSeen) : formatTime(device.lastSeen));
+    const alias = node.querySelector('[data-field="endpoint-alias"]');
+    const references = [device.endpointAlias, ...(Array.isArray(device.lookupReferences) ? device.lookupReferences : [])].filter(Boolean);
+    alias.hidden = !references.length;
+    text(alias, references.length > 1 ? references[0] + ' (+' + (references.length - 1) + ')' : references[0]);
+    alias.title = references.join(', ');
+    const labelButton = node.querySelector('[data-action="device-label"]');
+    labelButton.dataset.deviceId = plain(device.deviceId);
+    labelButton.disabled = !state.me;
+    labelButton.setAttribute('aria-label', 'Edit label for ' + plain(device.name, 'this device'));
     const command = node.querySelector('[data-action="command"]');
     command.dataset.deviceId = plain(device.deviceId);
     command.disabled = !state.me || !canCommand(device);
@@ -137,7 +146,7 @@
     }
     const query = $('deviceSearch').value.trim().toLowerCase(), filter = $('deviceFilter').value;
     const selected = all.filter(device => {
-      const matchesText = [device.name, device.deviceId, device.os].some(value => plain(value).toLowerCase().includes(query));
+      const matchesText = [device.name, device.agentName, device.endpointAlias, ...(device.lookupReferences || []), device.deviceId, device.os].some(value => plain(value).toLowerCase().includes(query));
       return matchesText && (filter === 'all' || (filter === 'online') === online(device));
     });
     text($('metricTotal'), all.length);
@@ -268,6 +277,39 @@
     const dialog = $(id);
     if (!dialog.open) { state.focus.set(id, document.activeElement); dialog.showModal(); }
     queueMicrotask(() => (focusId ? $(focusId) : dialog.querySelector('button'))?.focus());
+  }
+  function deviceLabelError(message) { text($('deviceLabelError'), message); $('deviceLabelError').hidden = !message; }
+  function editDeviceLabel(id) {
+    const device = deviceById(id);
+    if (!device || !state.me || state.labelBusy) return;
+    state.labelDeviceId = device.deviceId;
+    text($('deviceLabelTarget'), 'Device: ' + plain(device.agentName || device.name) + ' (' + device.deviceId + ')');
+    $('deviceDisplayName').value = device.displayName || '';
+    $('deviceEndpointAlias').value = device.endpointAlias || '';
+    $('deviceLookupReferences').value = (device.lookupReferences || []).join('\n');
+    deviceLabelError('');
+    openDialog('deviceLabelDialog', 'deviceDisplayName');
+  }
+  async function submitDeviceLabel(event) {
+    event.preventDefault();
+    const id = state.labelDeviceId;
+    if (!state.me || !deviceById(id) || state.labelBusy) return;
+    state.labelBusy = true;
+    $('saveDeviceLabel').disabled = true;
+    deviceLabelError('');
+    try {
+      const device = await api('/api/devices/label', { method: 'PUT', json: {
+        device_id: id, display_name: $('deviceDisplayName').value, endpoint_alias: $('deviceEndpointAlias').value,
+        lookup_references: $('deviceLookupReferences').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
+      } });
+      if (device?.deviceId !== id) throw new Error('Device label could not be confirmed. Refresh before trying again.');
+      $('deviceLabelDialog').close();
+      notice('Device label saved for your account.', 'success');
+      await refreshActive();
+    } catch (error) {
+      if ($('deviceLabelDialog').open) deviceLabelError(safeMessage(error));
+      else if (state.me) notice(safeMessage(error));
+    } finally { state.labelBusy = false; $('saveDeviceLabel').disabled = false; }
   }
   function commandError(message) { text($('commandError'), message); $('commandError').hidden = !message; }
   function setCommandBusy(busy) {
@@ -447,13 +489,15 @@
     const viewButton = target?.closest('[data-view]');
     if (viewButton) { event.preventDefault(); setView(viewButton.dataset.view); return; }
     const closeButton = target?.closest('[data-close]');
-    if (closeButton && ['commandDialog', 'jobDialog'].includes(closeButton.dataset.close)) { $(closeButton.dataset.close).close(); return; }
+    if (closeButton && ['commandDialog', 'jobDialog', 'deviceLabelDialog'].includes(closeButton.dataset.close)) { $(closeButton.dataset.close).close(); return; }
+    const labelButton = target?.closest('[data-action="device-label"]');
+    if (labelButton && !labelButton.disabled) { editDeviceLabel(labelButton.dataset.deviceId); return; }
     const commandButton = target?.closest('[data-action="command"]');
     if (commandButton && !commandButton.disabled) { openCommand(commandButton.dataset.deviceId); return; }
     const jobButton = target?.closest('[data-action="job"]');
     if (jobButton) openJob(jobButton.dataset.jobId);
   });
-  for (const id of ['commandDialog', 'jobDialog']) {
+  for (const id of ['commandDialog', 'jobDialog', 'deviceLabelDialog']) {
     $(id).addEventListener('keydown', event => {
       if (event.key !== 'Tab') return;
       const dialog = $(id);
@@ -470,6 +514,7 @@
     });
   }
   $('commandForm').addEventListener('submit', submitCommand);
+  $('deviceLabelForm').addEventListener('submit', submitDeviceLabel);
   $('checkJobsButton').addEventListener('click', checkSubmittedJob);
   $('refreshJobButton').addEventListener('click', () => loadJob(state.jobId));
   $('cancelJobButton').addEventListener('click', () => mutateJob('cancel'));

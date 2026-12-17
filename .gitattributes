@@ -1,0 +1,8 @@
+# Exact Linux authentication artifacts: preserve reviewed bytes and shebangs.
+/scripts/abit-ad-verify-tgt.py text eol=lf
+/scripts/abit-ad-verify-tgt.socket text eol=lf
+/scripts/abit-ad-verify-tgt@.service text eol=lf
+/scripts/abit-ad-verifier.tmpfiles text eol=lf
+/scripts/abit-ad-status.socket text eol=lf
+/scripts/abit-ad-status@.service text eol=lf
+/scripts/abit-ad-install.py text eol=lf

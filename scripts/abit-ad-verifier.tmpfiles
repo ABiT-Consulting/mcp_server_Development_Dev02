@@ -1,0 +1,5 @@
+d /run/abit-ad-verifier 0700 root root 15m
+x /run/abit-ad-verifier/slot-0 - - - -
+x /run/abit-ad-verifier/slot-1 - - - -
+x /run/abit-ad-verifier/slot-2 - - - -
+x /run/abit-ad-verifier/slot-3 - - - -

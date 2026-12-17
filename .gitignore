@@ -1,2 +1,8 @@
 .runtime/
 *.log
+
+node_modules/
+
+.env
+
+.env.*

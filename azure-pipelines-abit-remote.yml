@@ -18,6 +18,15 @@ parameters:
   type: boolean
   default: false
 
+- name: retainedAdPriorCommit
+  displayName: Optional exact currently running commit for read-only retained-AD release inspection
+  type: string
+  default: ''
+- name: retainedAdPriorRun
+  displayName: Optional original successful activation build ID for the running commit
+  type: string
+  default: ''
+
 - name: activateAd
   displayName: Activate the explicitly approved direct AD transition
   type: boolean
@@ -68,6 +77,8 @@ jobs:
       activate_ad = os.environ.get('ACTIVATE_AD', '').lower()
       rollback_ad = os.environ.get('ROLLBACK_AD', '').lower()
       verify_current_ad = os.environ.get('VERIFY_CURRENT_AD', '').lower()
+      retained_prior_commit = os.environ.get('RETAINED_AD_PRIOR_COMMIT', '')
+      retained_prior_run = os.environ.get('RETAINED_AD_PRIOR_RUN', '')
       ad_approval = os.environ.get('AD_APPROVAL_REFERENCE', '')
       ad_plan_hash = os.environ.get('AD_REVIEWED_PLAN_SHA256', '')
       ad_activation_run = os.environ.get('AD_ACTIVATION_RUN_ID', '')
@@ -147,6 +158,11 @@ jobs:
           require(activate_ad in ('true', 'false') and rollback_ad in ('true', 'false') and
                   verify_current_ad in ('true', 'false'), 'AD_PARAMETER_INVALID')
           require(sum(value == 'true' for value in (deploy, activate_ad, rollback_ad, verify_current_ad)) <= 1, 'RELEASE_MODES_CONFLICT')
+          if retained_prior_commit or retained_prior_run:
+              require(verify_current_ad == 'true' and
+                      re.fullmatch('[a-f0-9]{40}', retained_prior_commit) is not None and retained_prior_commit != expected and
+                      re.fullmatch('[0-9]{1,16}', retained_prior_run) is not None and retained_prior_run != run_id,
+                      'CURRENT_AD_INSPECTION_REQUIRES_EXACT_PRIOR_RELEASE')
           if activate_ad == 'true' or rollback_ad == 'true':
               require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{5,127}', ad_approval) is not None, 'EXPLICIT_AD_APPROVAL_REQUIRED')
               require(re.fullmatch('[a-f0-9]{64}', ad_plan_hash) is not None, 'REVIEWED_AD_PLAN_HASH_REQUIRED')
@@ -319,6 +335,24 @@ jobs:
 
           # Current-AD verification cannot prepare, activate, roll back, or operate services.
           # The original Google release path retains its existing explicit preparation gates.
+          if retained_prior_commit:
+              inspection = run([node, 'scripts/abit-remote-retained-ad-inspect.mjs', expected, run_id,
+                                retained_prior_commit, retained_prior_run], check=False, timeout=80)
+              if inspection.returncode != 0:
+                  try:
+                      failure = json.loads(inspection.stderr.strip().splitlines()[-1]).get('code', '')
+                  except (ValueError, AttributeError, IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'RETAINED_AD_INSPECTION_FAILED')
+              observed = json.loads(inspection.stdout)
+              require(observed.get('status') == 'read_only_release_preflight_passed' and
+                      observed.get('candidate') == expected and observed.get('ciRun') == run_id and
+                      observed.get('rollbackSource') == retained_prior_commit and observed.get('priorActivationRun') == retained_prior_run and
+                      observed.get('activationPermitted') is False and observed.get('activationAttempted') is False,
+                      'RETAINED_AD_INSPECTION_RESULT_INVALID')
+              record['retainedAdInspection'] = observed
+              atomic_record()
+              print(json.dumps(observed),flush=True)
           if verify_current_ad != 'true':
               ad_action('prepare')
           if activate_ad == 'true':
@@ -354,6 +388,8 @@ jobs:
       ACTIVATE_AD: ${{ parameters.activateAd }}
       ROLLBACK_AD: ${{ parameters.rollbackAd }}
       VERIFY_CURRENT_AD: ${{ parameters.verifyCurrentAd }}
+      RETAINED_AD_PRIOR_COMMIT: ${{ parameters.retainedAdPriorCommit }}
+      RETAINED_AD_PRIOR_RUN: ${{ parameters.retainedAdPriorRun }}
       AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
       AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}

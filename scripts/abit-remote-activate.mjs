@@ -55,6 +55,7 @@ const OPTIONAL_TEST_FILES = Object.freeze([
   'tests/abit-ad-activation.test.mjs',
   'tests/abit-device-access-recovery.test.mjs',
   'tests/abit-access-recovery-ci.test.mjs',
+  'tests/abit-remote-retained-ad-inspect.test.mjs',
 ]);
 const terminalStates = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'rejected', 'expired']);
 const sha256 = value => createHash('sha256').update(value).digest('hex');

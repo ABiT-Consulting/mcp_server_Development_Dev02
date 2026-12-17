@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {validateRetainedAdPlan} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+const fixture=()=>{
+ const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
+ const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
+ const tapHash='1'.repeat(64),priorInstallerHash='2'.repeat(64);
+ const services={gateway:{MainPID:'10'}};
+ const baseline={provider,readOnly:true,activationPermitted:false,testFiles,services};
+ const ci={schema:1,phase:'verified',commit:ids.candidate,runId:ids.ciRun,remoteHeadVerified:ids.candidate,testExitCode:0,
+  testSummary:{pass:10,fail:0},verifyCurrentAdRequested:true,deployBrandingRequested:false,activateAdRequested:false,
+  baseline:structuredClone(baseline),testFiles,sourceBefore:ids.candidate,tapSHA256:tapHash};
+ const prior={schema:1,phase:'activated',sourceCommit:ids.priorCommit,runId:ids.priorRun,provider,
+  configurationChangeVerified:true,servicesAfter:structuredClone(services)};
+ return {ids,ci,baseline,prior,tapHash,priorIsAncestor:true,priorInstallerHash,
+  publicInstallerHash:priorInstallerHash,candidateInstallerHash:'3'.repeat(64)};
+};
+test('retained AD plan identifies the rollback source from distinct running activation evidence, never sourceBefore',()=>{
+ const f=fixture(), r=validateRetainedAdPlan(f);
+ assert.equal(r.rollbackSource,f.ids.priorCommit);
+ assert.equal(r.activationPermitted,false);
+ assert.equal(r.activationAttempted,false);
+});
+test('AD plan refuses old activation modes, inconsistent test evidence, and inexact source',()=>{
+ for(const mutate of [f=>f.ci.activateAdRequested=true,f=>f.ci.deployBrandingRequested=true,f=>f.ci.verifyCurrentAdRequested=false,
+   f=>f.ci.testSummary.fail=1,f=>f.baseline.activationPermitted=true,f=>f.tapHash='9'.repeat(64),f=>f.ci.commit='c'.repeat(40)]){
+  const f=fixture();mutate(f);assert.throws(()=>validateRetainedAdPlan(f),{code:'CURRENT_AD_CI_EVIDENCE_MISMATCH'});
+ }
+});
+test('AD plan refuses stale activation receipts, unknown installer bytes and nonancestor rollback',()=>{
+ for(const mutate of [f=>f.prior.servicesAfter.gateway.MainPID='11',f=>f.prior.phase='preflight',f=>f.priorIsAncestor=false]){
+  const f=fixture();mutate(f);assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_RELEASE_RECEIPT_MISMATCH'});
+ }
+ const f=fixture();f.publicInstallerHash=f.candidateInstallerHash;
+ assert.throws(()=>validateRetainedAdPlan(f),{code:'PUBLIC_INSTALLER_BASELINE_MISMATCH'});
+});

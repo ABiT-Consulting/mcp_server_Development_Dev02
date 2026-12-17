@@ -115,7 +115,7 @@ function actualPipelineSections() {
   }
   return {
     guards: section("    require(re.fullmatch('[a-f0-9]{40}', expected)", "    require(run(['id', '-un'])"),
-    preparation: section("    if verify_current_ad != 'true':", "    print(json.dumps({'status': 'completed'"),
+    preparation: section("    if retained_prior_commit:", "    print(json.dumps({'status': 'completed'"),
     capture: section("    capture_name =", "    baseline ="),
     integrity: section("    require(json.loads(run([node, '--input-type=module', '-e', capture]).stdout) == baseline,",
                        "    require(untracked_fingerprints()"),
@@ -123,7 +123,7 @@ function actualPipelineSections() {
   };
 }
 function exercisePipeline(input) {
-  const python = "\nimport json,re,sys\nfrom types import SimpleNamespace\nvalue=json.load(sys.stdin)\ndef require(ok,code):\n if not ok: raise RuntimeError(code)\nbase=dict(expected='a'*40,run_id='12345',deploy='false',activate_ad='false',\n rollback_ad='false',verify_current_ad='true',ad_approval='',ad_plan_hash='',ad_activation_run='')\nresults=[]\nfor overrides in value.get('modes',[]):\n scope=dict(base,**overrides);actions=[]\n scope.update(require=require,re=re,ad_action=lambda mode:actions.append(mode),\n  run=lambda *args,**kwargs:(_ for _ in ()).throw(RuntimeError('UNEXPECTED_PROCESS')),\n  node='unused',expected='a'*40,run_id='12345')\n try:\n  exec(value['guards'],scope)\n  exec(value['capture'],scope)\n  exec(value['preparation'],scope)\n  results.append(dict(accepted=True,actions=actions,capture=scope['capture_name']))\n except RuntimeError as error: results.append(dict(accepted=False,code=str(error),actions=actions))\nchecks=[]\nbaseline=dict(protectedHashes={'config.json':'fixture-config','gateway/auth.key':'fixture-key'},\n nativeHashes={'native.js':'fixture-native'},recoveryDriverHashes={'driver.js':'fixture-driver'},services={'mesh':{'MainPID':'42'}})\nfor field in ['unchanged','protectedHashes','nativeHashes','recoveryDriverHashes','services']:\n observed=json.loads(json.dumps(baseline))\n if field!='unchanged': observed[field]={'changed':'must-reject'}\n scope=dict(require=require,json=json,node='unused',capture='unused',baseline=baseline,\n  run=lambda *args,**kwargs:SimpleNamespace(stdout=json.dumps(observed)))\n try:\n  exec(value['integrity'],scope);checks.append(dict(field=field,accepted=True))\n except RuntimeError as error:checks.append(dict(field=field,accepted=False,code=str(error)))\nprint(json.dumps(dict(modes=results,integrity=checks)))\n";
+  const python = "\nimport json,re,sys\nfrom types import SimpleNamespace\nvalue=json.load(sys.stdin)\ndef require(ok,code):\n if not ok: raise RuntimeError(code)\nbase=dict(expected='a'*40,run_id='12345',deploy='false',activate_ad='false',\n rollback_ad='false',verify_current_ad='true',ad_approval='',ad_plan_hash='',ad_activation_run='',retained_prior_commit='',retained_prior_run='')\nresults=[]\nfor overrides in value.get('modes',[]):\n scope=dict(base,**overrides);actions=[]\n def inspection(args,**kwargs):\n  if args != ['unused','scripts/abit-remote-retained-ad-inspect.mjs','a'*40,'12345',scope['retained_prior_commit'],scope['retained_prior_run']]: raise RuntimeError('UNEXPECTED_PROCESS')\n  actions.append('read_only_inspection')\n  observed=dict(status='read_only_release_preflight_passed',candidate='a'*40,ciRun='12345',rollbackSource=scope['retained_prior_commit'],priorActivationRun=scope['retained_prior_run'],activationAttempted=False,activationPermitted=scope.get('pretend_activation_permitted',False))\n  return SimpleNamespace(returncode=0,stdout=json.dumps(observed))\n scope.update(require=require,re=re,json=json,ad_action=lambda mode:actions.append(mode),\n  run=inspection,record={},atomic_record=lambda:None,print=lambda *args,**kwargs:None,\n  node='unused',expected='a'*40,run_id='12345')\n try:\n  exec(value['guards'],scope)\n  exec(value['capture'],scope)\n  exec(value['preparation'],scope)\n  results.append(dict(accepted=True,actions=actions,capture=scope['capture_name']))\n except RuntimeError as error: results.append(dict(accepted=False,code=str(error),actions=actions))\nchecks=[]\nbaseline=dict(protectedHashes={'config.json':'fixture-config','gateway/auth.key':'fixture-key'},\n nativeHashes={'native.js':'fixture-native'},recoveryDriverHashes={'driver.js':'fixture-driver'},services={'mesh':{'MainPID':'42'}})\nfor field in ['unchanged','protectedHashes','nativeHashes','recoveryDriverHashes','services']:\n observed=json.loads(json.dumps(baseline))\n if field!='unchanged': observed[field]={'changed':'must-reject'}\n scope=dict(require=require,json=json,node='unused',capture='unused',baseline=baseline,\n  run=lambda *args,**kwargs:SimpleNamespace(stdout=json.dumps(observed)))\n try:\n  exec(value['integrity'],scope);checks.append(dict(field=field,accepted=True))\n except RuntimeError as error:checks.append(dict(field=field,accepted=False,code=str(error)))\nprint(json.dumps(dict(modes=results,integrity=checks)))\n";
   const run = spawnSync('python3', ['-c', python], {
     input: JSON.stringify(input), encoding: 'utf8', timeout: 10000
   });
@@ -158,4 +158,19 @@ test('actual pipeline verification rejects changed protected, native or service 
     assert.equal(item.accepted, false);
     assert.equal(item.code, 'PROTECTED_STATE_CHANGED_BY_TESTS');
   }
+});
+
+
+test('retained AD release inspection is confined to exact read-only pipeline mode', () => {
+  const prior={retained_prior_commit:'b'.repeat(40),retained_prior_run:'12344'};
+  const modes=exercisePipeline({...actualPipelineSections(),modes:[
+    prior,
+    {...prior,verify_current_ad:'false'},
+    {...prior,retained_prior_commit:'a'.repeat(40)},
+    {...prior,retained_prior_run:''},
+    {...prior,pretend_activation_permitted:true}
+  ]}).modes;
+  assert.deepEqual(modes[0],{accepted:true,actions:['read_only_inspection'],capture:'captureCurrentAdCIBaseline'});
+  for(const x of modes.slice(1,4)) assert.deepEqual(x,{accepted:false,actions:[],code:'CURRENT_AD_INSPECTION_REQUIRES_EXACT_PRIOR_RELEASE'});
+  assert.deepEqual(modes[4],{accepted:false,actions:['read_only_inspection'],code:'RETAINED_AD_INSPECTION_RESULT_INVALID'});
 });

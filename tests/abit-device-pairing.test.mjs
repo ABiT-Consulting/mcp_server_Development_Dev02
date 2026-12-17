@@ -19,6 +19,13 @@ function fixture(t, options = {}) {
   const key = randomBytes(32), agent = Buffer.alloc(1024, 4); agent.writeUInt16LE(0x5a4d, 0);
   const agentPath = path.join(root, 'agent.exe'); fs.writeFileSync(agentPath, agent);
   const publicUrl = options.publicUrl || 'https://mcp.example.test';
+  const linuxAgent = Buffer.alloc(1024);
+  linuxAgent.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+  linuxAgent.writeUInt16LE(options.linuxMachine ?? 62, 18);
+  const linuxPath = path.join(root, 'linux-agent'); fs.writeFileSync(linuxPath, linuxAgent);
+  const linuxPin = { nativeAgent: { path: linuxPath, sha384: createHash('sha384').update(linuxAgent).digest('hex'), size: linuxAgent.length },
+    bootstrap: { url: publicUrl + '/install/linux-bootstrap.sh', sha256: 'c'.repeat(64) },
+    nodeRuntime: { version: pin.version, url: publicUrl + '/install/node-v24.24.0-linux-x64.tar.xz', sha256: 'd'.repeat(64) } };
   const context = { userId: owner, sessionId: 'session-one', meshCookie: 'xid=synthetic', expiresAt: now + 3600, displayName: 'Owner', email: 'verified@example.test' };
   const other = { ...context, userId: stranger, sessionId: 'session-two', email: 'other@example.test' };
   let current = context;
@@ -41,7 +48,7 @@ function fixture(t, options = {}) {
     authenticateDashboard: () => current, dashboardCsrf: () => 'synthetic-csrf',
     requireDashboardCsrf(req) { if (req.get('origin') !== publicUrl || (req.get('x-csrf-token') || req.body?.csrf) !== 'synthetic-csrf') throw Object.assign(new Error('invalid CSRF'), { status: 403 }); },
     resolveDashboardSession: (sid, userId) => current?.sessionId === sid && current?.userId === userId ? current : null,
-    artifacts: { nativeAgent: { path: agentPath, sha384: createHash('sha384').update(agent).digest('hex'), size: agent.length }, bootstrap: { url: publicUrl + '/install/windows-bootstrap.ps1', sha256: 'a'.repeat(64) }, nodeRuntime: pin },
+    artifacts: { nativeAgent: { path: agentPath, sha384: createHash('sha384').update(agent).digest('hex'), size: agent.length }, bootstrap: { url: publicUrl + '/install/windows-bootstrap.ps1', sha256: 'a'.repeat(64) }, nodeRuntime: pin, ...(options.linux ? { linuxX64: linuxPin } : {}) },
     backend, maxPending: options.maxPending || 100
   });
   const guards = [];
@@ -192,4 +199,30 @@ test('browser approval retains same-origin native form policy, CSRF and account 
   f.setCurrent(f.context);
   assert.equal((await submit(base)).status, 200);
   assert.equal(f.groupCount(), 1);
+});
+
+const linuxStart = (f, architecture = 'x64') => f.start({ hostname: 'LINUX-TEST', platform: 'linux', architecture });
+test('Linux enrollment stays unavailable without a reviewed artifact configuration', t => {
+  const f = fixture(t);
+  assert.throws(() => linuxStart(f), { code: 'PAIRING_DEVICE_INVALID' });
+  assert.equal(f.groupCount(), 0);
+});
+test('Linux x64 receives only Linux artifacts after owner approval; Windows gets Windows artifacts', async t => {
+  const f = fixture(t, { linux: true });
+  assert.throws(() => linuxStart(f, 'arm64'), { code: 'PAIRING_DEVICE_INVALID' });
+  const challenge = linuxStart(f);
+  await assert.rejects(f.agentBytes(challenge), { code: 'PAIRING_ARTIFACT_UNAVAILABLE' });
+  await f.approve(f.context, { userCode: challenge.userCode });
+  const packet = f.redeem(challenge), windows = f.redeem(await approved(f));
+  assert.equal(packet.platform, 'linux');
+  assert.match(packet.bootstrap.url, /linux-bootstrap[.]sh$/);
+  assert.match(packet.nodeRuntime.url, /linux-x64[.]tar[.]xz$/);
+  assert.match(windows.bootstrap.url, /windows-bootstrap[.]ps1$/);
+  assert.equal((await f.agentBytes(challenge)).subarray(0, 4).toString('hex'), '7f454c46');
+});
+test('Linux x64 refuses even a hash-matching ELF for a different architecture', async t => {
+  const f = fixture(t, { linux: true, linuxMachine: 183 });
+  const challenge = linuxStart(f);
+  await f.approve(f.context, { userCode: challenge.userCode });
+  await assert.rejects(f.agentBytes(challenge), { code: 'PAIRING_ARTIFACT_INVALID' });
 });

@@ -60,6 +60,26 @@ export function createDevicePairing({
   if (!native || !path.isAbsolute(native.path || '') || !/^[0-9a-f]{96}$/.test(native.sha384 || '') || !Number.isSafeInteger(native.size) || native.size < 1024 || native.size > 16 * 1024 * 1024 ||
       !bootstrap || bootstrap.url !== origin.origin + '/install/windows-bootstrap.ps1' || !/^[0-9a-f]{64}$/.test(bootstrap.sha256 || '') ||
       !artifacts.nodeRuntime || Object.keys(nodePin).some(key => artifacts.nodeRuntime[key] !== nodePin[key])) throw new Error('Device pairing requires exact verified artifact pins.');
+  // Linux stays disabled until the release loader supplies independently verified pins.
+  // No request may select an artifact path, URL, or architecture outside this registry.
+  const linux = artifacts?.linuxX64;
+  if (linux !== undefined) {
+    const agent = linux?.nativeAgent, helper = linux?.bootstrap, runtime = linux?.nodeRuntime;
+    if (!agent || !path.isAbsolute(agent.path || '') || !/^[0-9a-f]{96}$/.test(agent.sha384 || '') ||
+        !Number.isSafeInteger(agent.size) || agent.size < 1024 || agent.size > 16 * 1024 * 1024 ||
+        helper?.url !== origin.origin + '/install/linux-bootstrap.sh' || !/^[0-9a-f]{64}$/.test(helper.sha256 || '') ||
+        runtime?.version !== nodePin.version || runtime?.url !== origin.origin + '/install/node-v24.24.0-linux-x64.tar.xz' ||
+        !/^[0-9a-f]{64}$/.test(runtime.sha256 || '')) throw new Error('Linux pairing requires exact verified artifact pins.');
+  }
+  const variants = new Map([['win32:x64', { nativeAgent: { ...native }, bootstrap: { ...bootstrap }, nodeRuntime: nodePin }]]);
+  if (linux) variants.set('linux:x64', {
+    nativeAgent: { ...linux.nativeAgent }, bootstrap: { ...linux.bootstrap }, nodeRuntime: { ...linux.nodeRuntime }
+  });
+  function packageFor(row) {
+    const variant = variants.get(row.platform + ':' + row.architecture);
+    if (!variant) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 409);
+    return variant;
+  }
   prepareDevicePairingRegistry(db);
   const nativeBackend = backend || createMeshDeviceProvisioningBackend({ baseUrl: meshBaseUrl, publicUrl, tlsCa });
   const router = express.Router();
@@ -113,7 +133,7 @@ export function createDevicePairing({
       ...(record?.node_id ? { nodeId: record.node_id } : {}) };
   }
   function start(input, rateKey = 'internal') {
-    if (closed || input?.platform !== 'win32' || input?.architecture !== 'x64' || typeof input.hostname !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.hostname)) throw fault('PAIRING_DEVICE_INVALID');
+    if (closed || typeof input?.platform !== 'string' || input.architecture !== 'x64' || !variants.has(input.platform + ':x64') || typeof input.hostname !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.hostname)) throw fault('PAIRING_DEVICE_INVALID');
     cleanup();
     if (!rate('start:' + rateKey, 5, 300)) throw fault('PAIRING_RATE_LIMITED', 429);
     const pairingId = randomUUID(), deviceToken = randomBytes(32).toString('base64url'), userCode = newCode(), expiresAt = time() + ttlSeconds;
@@ -135,6 +155,7 @@ export function createDevicePairing({
     if (!rate('approve:' + context.sessionId, 12, 300)) throw fault('PAIRING_RATE_LIMITED', 429);
     const row = findCode(userCode);
     if (decision !== 'approve' && decision !== 'deny') throw fault('PAIRING_DECISION_INVALID');
+    if (decision === 'approve') packageFor(row);
     const next = decision === 'deny' ? 'denied' : 'provisioning';
     if (db.prepare("UPDATE abit_device_pairings SET state=?,owner_user_id=?,owner_session_id=? WHERE id=? AND state='pending' AND expires_at>?")
       .run(next, context.userId, context.sessionId, row.id, time()).changes !== 1) throw fault('PAIRING_ALREADY_DECIDED', 409);
@@ -195,12 +216,13 @@ export function createDevicePairing({
       const row = byDevice(pairingId, deviceToken, { allowConnected: false });
       if (row.state !== 'approved' || row.expires_at <= time() || !row.package_enc) throw fault('PAIRING_PACKAGE_UNAVAILABLE', 409);
       ownerSession(row);
+      const variant = packageFor(row);
       const settings = JSON.parse(decrypt(row.package_enc, 'device-pairing:' + row.id + ':' + row.owner_user_id));
       if (db.prepare("UPDATE abit_device_pairings SET state='delivered',package_enc=NULL,delivered_at=? WHERE id=? AND state='approved'").run(time(), row.id).changes !== 1) throw fault('PAIRING_PACKAGE_UNAVAILABLE', 409);
       return { protocolVersion: 1, pairingId: row.id, publicOrigin: origin.origin, expiresAt: row.expires_at, platform: row.platform, architecture: row.architecture,
         ownerUserId: row.owner_user_id, groupId: row.group_id,
-        nativeAgent: { url: origin.origin + '/pair/device/agent?pairingId=' + row.id, sha384: native.sha384, size: native.size }, ...settings,
-        bootstrap: { ...bootstrap }, nodeRuntime: { ...nodePin } };
+        nativeAgent: { url: origin.origin + '/pair/device/agent?pairingId=' + row.id, sha384: variant.nativeAgent.sha384, size: variant.nativeAgent.size }, ...settings,
+        bootstrap: { ...variant.bootstrap }, nodeRuntime: { ...variant.nodeRuntime } };
     });
   }
   function bind({ pairingId, deviceToken, nodeIdHex }) {
@@ -224,10 +246,14 @@ export function createDevicePairing({
     const row = byDevice(pairingId, deviceToken, { allowConnected: false });
     if (!['approved', 'delivered', 'bound'].includes(row.state) || row.expires_at <= time()) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 409);
     if (!rate('artifact:' + row.id, 5, 300)) throw fault('PAIRING_RATE_LIMITED', 429);
+    const { nativeAgent: native } = packageFor(row);
     const stat = await lstat(native.path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== native.size) throw fault('PAIRING_ARTIFACT_INVALID', 503);
     const bytes = await readFile(native.path);
-    if (bytes.length !== native.size || createHash('sha384').update(bytes).digest('hex') !== native.sha384 || bytes.readUInt16LE(0) !== 0x5a4d) throw fault('PAIRING_ARTIFACT_INVALID', 503);
+    const expectedFormat = bytes.length >= 20 && (row.platform === 'linux'
+      ? bytes.subarray(0, 4).toString('hex') === '7f454c46' && bytes[4] === 2 && bytes[5] === 1 && bytes.readUInt16LE(18) === 62
+      : bytes.readUInt16LE(0) === 0x5a4d);
+    if (bytes.length !== native.size || createHash('sha384').update(bytes).digest('hex') !== native.sha384 || !expectedFormat) throw fault('PAIRING_ARTIFACT_INVALID', 503);
     const fresh = byDevice(pairingId, deviceToken, { allowConnected: false });
     if (terminal.has(fresh.state) || fresh.expires_at <= time()) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 409);
     return bytes;
@@ -283,8 +309,9 @@ export function createDevicePairing({
   router.post('/pair/device/package', json, wrapped(async (req, res) => res.json(redeem(deviceArgs(req)))));
   router.post('/pair/device/bind', json, wrapped(async (req, res) => res.json(bind({ ...deviceArgs(req), nodeIdHex: req.body?.nodeIdHex }))));
   router.get('/pair/device/agent', wrapped(async (req, res) => {
-    const bytes = await agentBytes(deviceArgs(req));
-    res.type('application/octet-stream').set('Content-Disposition', 'attachment; filename="meshagent64.exe"').send(bytes);
+    const args = deviceArgs(req), bytes = await agentBytes(args);
+    const filename = byDevice(args.pairingId, args.deviceToken, { allowConnected: false }).platform === 'linux' ? 'meshagent-x64' : 'meshagent64.exe';
+    res.type('application/octet-stream').set('Content-Disposition', 'attachment; filename="' + filename + '"').send(bytes);
   }));
   router.get('/pair/approve', wrapped(async (req, res) => {
     const context = authenticateDashboard(req);

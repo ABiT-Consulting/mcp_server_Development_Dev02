@@ -13,6 +13,11 @@ parameters:
   type: boolean
   default: false
 
+- name: verifyCurrentAd
+  displayName: Verify only while retaining the currently activated AD profile
+  type: boolean
+  default: false
+
 - name: activateAd
   displayName: Activate the explicitly approved direct AD transition
   type: boolean
@@ -62,6 +67,7 @@ jobs:
       deploy = os.environ.get('DEPLOY_BRANDING', '').lower()
       activate_ad = os.environ.get('ACTIVATE_AD', '').lower()
       rollback_ad = os.environ.get('ROLLBACK_AD', '').lower()
+      verify_current_ad = os.environ.get('VERIFY_CURRENT_AD', '').lower()
       ad_approval = os.environ.get('AD_APPROVAL_REFERENCE', '')
       ad_plan_hash = os.environ.get('AD_REVIEWED_PLAN_SHA256', '')
       ad_activation_run = os.environ.get('AD_ACTIVATION_RUN_ID', '')
@@ -138,8 +144,9 @@ jobs:
           require(re.fullmatch('[a-f0-9]{40}', expected) is not None, 'EXACT_REVIEWED_COMMIT_REQUIRED')
           require(re.fullmatch('[0-9]{1,16}', run_id) is not None, 'BUILD_ID_REQUIRED')
           require(deploy in ('true', 'false'), 'DEPLOY_PARAMETER_INVALID')
-          require(activate_ad in ('true', 'false') and rollback_ad in ('true', 'false'), 'AD_PARAMETER_INVALID')
-          require(sum(value == 'true' for value in (deploy, activate_ad, rollback_ad)) <= 1, 'RELEASE_MODES_CONFLICT')
+          require(activate_ad in ('true', 'false') and rollback_ad in ('true', 'false') and
+                  verify_current_ad in ('true', 'false'), 'AD_PARAMETER_INVALID')
+          require(sum(value == 'true' for value in (deploy, activate_ad, rollback_ad, verify_current_ad)) <= 1, 'RELEASE_MODES_CONFLICT')
           if activate_ad == 'true' or rollback_ad == 'true':
               require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{5,127}', ad_approval) is not None, 'EXPLICIT_AD_APPROVAL_REQUIRED')
               require(re.fullmatch('[a-f0-9]{64}', ad_plan_hash) is not None, 'REVIEWED_AD_PLAN_HASH_REQUIRED')
@@ -197,7 +204,9 @@ jobs:
           require(file_hash(repo / 'package-lock.json') == lock_hash, 'PACKAGE_LOCK_CHANGED')
           require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
 
-          capture = "import {captureCIBaseline} from './scripts/abit-remote-activate.mjs';process.stdout.write(JSON.stringify(captureCIBaseline(process.env.EXPECTED_COMMIT)));"
+          capture_name = 'captureCurrentAdCIBaseline' if verify_current_ad == 'true' else 'captureCIBaseline'
+          capture = ("import {" + capture_name + "} from './scripts/abit-remote-activate.mjs';"
+                     "process.stdout.write(JSON.stringify(" + capture_name + "(process.env.EXPECTED_COMMIT)));")
           baseline = json.loads(run([node, '--input-type=module', '-e', capture]).stdout)
           tests = baseline['testFiles']
           stem = run_id + '-' + expected[:12]
@@ -211,6 +220,7 @@ jobs:
               'startedAt': datetime.now(timezone.utc).isoformat(),
               'testFiles': tests, 'baseline': baseline, 'deployBrandingRequested': deploy == 'true',
               'activateAdRequested': activate_ad == 'true',
+              'verifyCurrentAdRequested': verify_current_ad == 'true',
               'unrelatedUntrackedFilesPreserved': True
           }
           descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -307,8 +317,10 @@ jobs:
           atomic_record()
           print(json.dumps({'stage': 'verified', 'commit': expected, 'summary': summary, 'privateEvidence': str(record_path)}), flush=True)
 
-          # Preparation writes only a private plan and administrator command, without root or service changes.
-          ad_action('prepare')
+          # Current-AD verification cannot prepare, activate, roll back, or operate services.
+          # The original Google release path retains its existing explicit preparation gates.
+          if verify_current_ad != 'true':
+              ad_action('prepare')
           if activate_ad == 'true':
               ad_action('activate')
               ad_activated = True
@@ -320,7 +332,8 @@ jobs:
               require(result.returncode == 0, 'ACTIVATION_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
               activated = True
           print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated,
-                            'adActivated': ad_activated, 'provider': 'ad-with-existing-google-transition' if ad_activated else 'google'}), flush=True)
+                            'adActivated': ad_activated, 'verifyCurrentAd': verify_current_ad == 'true',
+                            'provider': 'ad-with-existing-google-transition' if ad_activated else baseline['provider']}), flush=True)
       except Exception as error:
           code = str(error) if isinstance(error, GateError) else type(error).__name__
           if record is not None:
@@ -340,6 +353,7 @@ jobs:
       DEPLOY_BRANDING: ${{ parameters.deployBranding }}
       ACTIVATE_AD: ${{ parameters.activateAd }}
       ROLLBACK_AD: ${{ parameters.rollbackAd }}
+      VERIFY_CURRENT_AD: ${{ parameters.verifyCurrentAd }}
       AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
       AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}

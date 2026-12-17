@@ -551,3 +551,90 @@ The same temporary migration profile preserves the exact existing local administ
 The intended first transition is the existing jmkamran3@gmail.com connection to the verified jam.kamran@abitcons.com SID. DEV-02 is currently visible through an individual device grant; JAM is in a separate private pairing group. Transfer only those reviewed rights through an authorized administrative operation after target identity verification, preserving device certificates and identifiers. Do not grant the entire pilot group or infer ownership from an email address. Any ownership update for an already-connected pairing must also preserve its admission/revocation state and the original audit history. No such ownership transfer has been performed at this checkpoint.
 
 The Google transition flag should be retired only after the actual AD login, device visibility, a selected-device read-only command, the new ChatGPT authorization and an explicit administrative handover are accepted. Retiring it must not strand management of an existing server or its access grants. Public AD activation, that account/device migration, the actual ChatGPT icon setting and the remaining installer/reboot/upgrade acceptance in section 17 remain unfinished at this checkpoint.
+
+
+## Scoped offline DEV-02 access recovery
+
+The existing DEV-02 pilot agent has no receipt from the later one-command
+installer. Its device identity, ownership and pilot membership must remain intact.
+The reviewed one-time maintenance tool is `scripts/abit-device-access-recovery.mjs`.
+It acts as the real local service operator; it never impersonates an account.
+
+The fixed scope adds exactly two reciprocal direct-device links with rights
+`131080` (remote control/relay and remote commands), between the existing DEV-02
+node and the verified AD identity `jam.kamran@abitcons.com`. Conflicting/existing
+grants, AD group grants, changed pilot membership and changed original grants
+are refused. Passwords, MFA, site-administrator roles, group links, other nodes,
+certificates, private keys and every other logical native field remain unchanged.
+
+### Prepare and approve
+
+Run pipeline 207 with `verifyCurrentAd=true` in current-AD verification-only mode.
+Preparation requires exact successful CI commit/run evidence, this tool's tests,
+`baseline.provider=ad-with-existing-google-migration`, read-only/non-activation
+flags and current protected/native/driver hashes equal to the tested baseline.
+
+Use `--inspect` or `--prepare` with `--expected-commit <commit> --run-id <run>`.
+Inspection never constructs a live datastore. Preparation writes only an
+exclusive owner-only plan in the existing runtime. Review its exact scope and
+SHA-256 and obtain explicit authorization for the grant and brief interruption
+of the gateway/native hub before applying it. Do not use password reset, master
+cookie keys, global admin promotion, fabricated installer receipts or a new
+agent identity as substitutes.
+
+### Mandatory service isolation
+
+The reviewed orchestration must hold an exclusive, nonblocking flock on the
+existing `ar-ci.lock` throughout stop/mask/apply/verify/restore. Check that lock
+file's private ownership, mode and inode and keep the locking descriptor open
+while invoking Node. Preserve the existing lock file. This excludes concurrent
+pipeline source promotion and activation.
+
+The two live unit files are under
+`/home/jimran@abitcons.com/.config/systemd/user`, ahead of the runtime unit path.
+A simple runtime mask is insufficient. Preserve verified original unit bytes,
+hashes, ownership, modes and enablement links; stop only
+`abit-remote-gateway.service` and `abit-remote-mesh.service`; temporarily place
+effective masks at their real unit paths; reload the manager; and verify both
+units are masked, inactive/dead, with MainPID zero. Preserve the tunnel and
+Linux-agent services. Restore original unit files explicitly afterward:
+`unmask` alone does not recover displaced local unit definitions.
+
+Use `XDG_CONFIG_HOME=/home/jimran@abitcons.com/.config`,
+`XDG_RUNTIME_DIR=/run/user/722237112` and
+`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/722237112/bus`.
+Do not repurpose `HOME` or alter ExecStart/launcher guards. The CLI never
+controls services; the reviewed operator orchestration owns isolation and recovery.
+
+### Apply and verify
+
+After isolation, use `--apply` with the same commit/run plus
+`--reviewed-plan-sha256 <hash> --approval-reference <approved-reference>`.
+The CLI requires the real service operator, a verified active AD session,
+no unfinished jobs or known native writer, effective offline masks, unchanged
+source/protected state and a fixed exclusive recovery lock across run IDs.
+
+It records private intent, saves original database bytes, stages a copy through
+pinned NeDB 4.1.2, and proves the entire logical snapshot differs only in the two
+link values. Unsupported/TTL indexes are rejected. It rechecks source, masks,
+processes, original/candidate bytes, protected state and lock ownership before
+atomic publication. Receipt output is bounded and never contains secrets.
+
+After `committed_verified`, run `--verify` in a fresh process while services remain
+isolated. Require `device_access_verified` against the original backup and receipt.
+Then restore the exact original units, reload/start only those two services,
+verify public health and unchanged other-service identities, refresh the real
+AD dashboard and run one harmless device command under that account.
+
+On uncertainty, do not replay or restore a whole database automatically.
+`--reconcile` is read-only: it can prove unchanged original bytes even if failure
+preceded receipt/backup creation, or prove candidate bytes using the full backup.
+It always requires operator review and never upgrades uncertainty into success.
+Keep the global nonce lock, receipts, backup and staging evidence private.
+This operation changes direct access only; do not claim ownership was transferred.
+
+### Verified acceptance checkpoint — 17 December 2026
+
+The earlier pre-activation checkpoint above is historical. AD activation completed in ADO run 11242 at cbb2137b2abb471522988541f13197c8bc441340 (466 passed, zero failed, two expected skips). The real jam.kamran@abitcons.com browser login was accepted. JAM's native access and two gateway ownership records were handed over with preserved history; its AD-owned hostname job a4d0d38b-2806-4605-910e-3038c599a306 completed with exit code 0 and output jam.
+
+DEV-02 remains online under its original native identity, with AD device access still pending. The scoped recovery implementation in this section has been statically reviewed; exact-commit CI and explicit live execution approval are required before applying it. The existing ChatGPT connector still uses its Google account; AD connector authorization and its displayed app icon remain to be accepted separately.

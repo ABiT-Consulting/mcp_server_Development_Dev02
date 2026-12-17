@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateMeshConfiguration } from './abit-mesh-start.mjs';
@@ -52,6 +53,8 @@ const OPTIONAL_TEST_FILES = Object.freeze([
   'tests/abit-ad-login-budget.test.mjs',
   'tests/abit-ad-install.test.mjs',
   'tests/abit-ad-activation.test.mjs',
+  'tests/abit-device-access-recovery.test.mjs',
+  'tests/abit-access-recovery-ci.test.mjs',
 ]);
 const terminalStates = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'rejected', 'expired']);
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -160,6 +163,161 @@ export function captureCIBaseline(expectedCommit) {
     logoSHA256: hashFile(path.join(REPOSITORY, 'src/abit-remote-ar.png'))
   };
 }
+
+// Separate read-only verification of the already activated company-AD profile.
+// This does not authorize activation, prepare an AD plan, or change authentication.
+export const CURRENT_AD_CI_PROVIDER = 'ad-with-existing-google-migration';
+export const CURRENT_AD_CI_ENVIRONMENT = Object.freeze({
+  ABIT_AD_ENABLED: '1',
+  ABIT_AD_REALM: 'ABITCONS.COM',
+  ABIT_AD_UPN_SUFFIX: 'abitcons.com',
+  ABIT_AD_DC_HOSTNAME: 'devserver16.abitcons.com',
+  ABIT_AD_SEARCH_BASE: 'DC=abitcons,DC=com',
+  ABIT_AD_DOMAIN_SID: 'S-1-5-21-2761477701-903393555-3608614079',
+  ABIT_AD_NETBIOS_DOMAIN: 'ABITCONSULTING',
+  ABIT_AD_REQUIRED_GROUP_SIDS: 'S-1-5-21-2761477701-903393555-3608614079-513',
+  ABIT_AD_GOOGLE_MIGRATION: '1'
+});
+export function validateCurrentAdCiProfile(configuration, environment, {
+  runtime = RUNTIME, inheritedEnvironment = {}
+} = {}) {
+  requireCondition(configuration && typeof configuration === 'object' &&
+    environment && typeof environment === 'object' && !Array.isArray(environment),
+    'CURRENT_AD_PROFILE_REQUIRED');
+  requireCondition(!Object.keys(inheritedEnvironment).some(name => /^ABIT_(?:ENTRA|AD)_/i.test(name)),
+    'CURRENT_AD_INHERITED_OVERRIDE_DENIED');
+  requireCondition(!Object.keys(environment).some(name => /^ABIT_ENTRA_/i.test(name)) &&
+    Object.keys(environment).filter(name => /^ABIT_AD_/i.test(name))
+      .every(name => Object.hasOwn(CURRENT_AD_CI_ENVIRONMENT, name)) &&
+    Object.entries(CURRENT_AD_CI_ENVIRONMENT).every(([name, value]) => environment[name] === value),
+    'CURRENT_AD_ENVIRONMENT_MISMATCH');
+  const checked = validateMeshConfiguration(configuration, runtime);
+  requireCondition(checked.adAuth === true && checked.adGoogleMigration === true &&
+    checked.googleOidc === true && checked.entraOidc !== true &&
+    checked.publicUrl === PUBLIC_ORIGIN, 'CURRENT_AD_PROVIDER_REQUIRED');
+  const expectedPolicy = {
+    realm: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_REALM,
+    upnSuffix: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_UPN_SUFFIX,
+    dcHostname: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_DC_HOSTNAME,
+    searchBase: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_SEARCH_BASE,
+    domainSid: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_DOMAIN_SID,
+    netbiosDomain: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_NETBIOS_DOMAIN,
+    requiredGroupSids: CURRENT_AD_CI_ENVIRONMENT.ABIT_AD_REQUIRED_GROUP_SIDS.split(',')
+  };
+  requireCondition(Object.entries(expectedPolicy).every(([name, value]) => same(checked.ad[name], value)),
+    'CURRENT_AD_POLICY_MISMATCH');
+  requireCondition(environment.ABIT_PUBLIC_URL === PUBLIC_ORIGIN &&
+    environment.ABIT_GOOGLE_CLIENT_ID === configuration.domains.console.authStrategies.oidc.client.client_id,
+    'CURRENT_AD_PUBLIC_PROVIDER_MISMATCH');
+  requireCondition(path.resolve(environment.ABIT_RUNTIME_DIR || '') === path.join(runtime, 'gateway') &&
+    path.resolve(environment.ABIT_MESH_CONFIG || '') === path.join(runtime, 'config.json') &&
+    checked.adLoginAttemptDatabase === path.join(runtime, 'gateway', 'auth.sqlite') &&
+    checked.deviceAdmissionDatabase === checked.adLoginAttemptDatabase &&
+    environment.ABIT_DEVICE_PAIRING_ENABLED === '1',
+    'CURRENT_AD_RUNTIME_MISMATCH');
+  requireCondition(environment.ABIT_MESH_BASE_URL === 'http://127.0.0.1:' + checked.meshPort + '/console/' &&
+    environment.ABIT_MESH_AGENT_BASE_URL === 'http://127.0.0.1:' + checked.agentPort + '/console/',
+    'CURRENT_AD_NATIVE_ROUTE_MISMATCH');
+  return Object.freeze({ provider: CURRENT_AD_CI_PROVIDER, readOnly: true, activationPermitted: false });
+}
+export function currentAdNativeHashes() {
+  const extra = [
+    'node_modules/meshcentral/common.js',
+    'node_modules/@seald-io/nedb/package.json',
+    'node_modules/@seald-io/nedb/lib/datastore.js',
+    'node_modules/@seald-io/nedb/lib/model.js',
+    'node_modules/@seald-io/nedb/lib/persistence.js',
+    'node_modules/@seald-io/nedb/lib/storage.js'
+  ];
+  requireCondition(JSON.parse(fs.readFileSync(path.join(REPOSITORY, 'node_modules/meshcentral/package.json'), 'utf8')).version === '1.3.2' &&
+    JSON.parse(fs.readFileSync(path.join(REPOSITORY, extra[1]), 'utf8')).version === '4.1.2',
+    'CURRENT_AD_NATIVE_VERSION_MISMATCH');
+  return { ...nativeHashes(), ...Object.fromEntries(extra.map(name => [name, hashFile(path.join(REPOSITORY, name))])) };
+}
+
+// Hash only the exact installed driver used by bounded offline recovery.
+// No datastore, database collection or authentication object is constructed.
+export function accessRecoveryDriverHashes() {
+  const meshPackage = path.join(REPOSITORY, 'node_modules/meshcentral/package.json');
+  const fromMesh = createRequire(meshPackage);
+  const driverPackage = fromMesh.resolve('@seald-io/nedb/package.json');
+  const driverEntry = fromMesh.resolve('@seald-io/nedb');
+  const driverRoot = path.join(REPOSITORY, 'node_modules/@seald-io/nedb');
+  requireCondition(driverPackage === path.join(driverRoot, 'package.json') &&
+    driverEntry === path.join(driverRoot, 'index.js'), 'RECOVERY_DRIVER_PATH_MISMATCH');
+  for (const filename of [meshPackage, driverPackage, driverEntry]) {
+    noLinks(filename);
+    regularFile(filename);
+  }
+  const lock = JSON.parse(fs.readFileSync(path.join(REPOSITORY, 'package-lock.json'), 'utf8'));
+  requireCondition(JSON.parse(fs.readFileSync(meshPackage, 'utf8')).version === '1.3.2' &&
+    JSON.parse(fs.readFileSync(driverPackage, 'utf8')).version === '4.1.2' &&
+    lock.packages?.['node_modules/meshcentral']?.version === '1.3.2' &&
+    lock.packages?.['node_modules/@seald-io/nedb']?.version === '4.1.2',
+    'RECOVERY_DRIVER_VERSION_MISMATCH');
+  const filenames = new Set([
+    'package-lock.json', 'node_modules/meshcentral/package.json',
+    'node_modules/meshcentral/common.js',
+    'node_modules/@seald-io/nedb/package.json', 'node_modules/@seald-io/nedb/index.js'
+  ]);
+  const pending = [path.join(driverRoot, 'lib')];
+  let visited = 0;
+  while (pending.length) {
+    const directory = pending.pop();
+    noLinks(directory);
+    requireCondition(fs.lstatSync(directory).isDirectory() && ++visited <= 100,
+      'RECOVERY_DRIVER_TREE_INVALID');
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const filename = path.join(directory, entry.name);
+      requireCondition(!entry.isSymbolicLink(), 'RECOVERY_DRIVER_PATH_MISMATCH');
+      if (entry.isDirectory()) pending.push(filename);
+      else {
+        requireCondition(entry.isFile(), 'RECOVERY_DRIVER_TREE_INVALID');
+        if (entry.name.endsWith('.js')) filenames.add(path.relative(REPOSITORY, filename).split(path.sep).join('/'));
+      }
+    }
+  }
+  requireCondition(filenames.size > 5 && filenames.size <= 100, 'RECOVERY_DRIVER_TREE_INVALID');
+  return Object.fromEntries([...filenames].sort().map(name => {
+    const filename = path.join(REPOSITORY, name);
+    noLinks(filename);
+    return [name, hashFile(filename)];
+  }));
+}
+
+function currentAdMeshUnitHash() {
+  const name = 'abit-remote-mesh.service';
+  const unit = systemctl(['cat', name]).stdout;
+  const effective = systemctl(['show', name, '--property=WorkingDirectory,Environment,EnvironmentFiles,FragmentPath,DropInPaths,Type,User,Group,NeedDaemonReload']).stdout;
+  const execution = systemctl(['show', name, '--property=ExecStart']).stdout;
+  requireCondition(effective.includes('WorkingDirectory=' + REPOSITORY + '\n') &&
+    effective.includes('NeedDaemonReload=no\n') &&
+    execution.includes('abit-mesh-start.mjs') && execution.includes('config.json'),
+    'CURRENT_AD_MESH_UNIT_MISMATCH');
+  requireCondition(!/ABIT_(?:ENTRA|AD)_[A-Z_]*=/.test(unit + effective),
+    'CURRENT_AD_INHERITED_OVERRIDE_DENIED');
+  return sha256(JSON.stringify({ unit, effective }));
+}
+export function captureCurrentAdCIBaseline(expectedCommit) {
+  assertSource(expectedCommit);
+  const profile = validateCurrentAdCiProfile(
+    JSON.parse(fs.readFileSync(path.join(RUNTIME, 'config.json'), 'utf8')), envFile(),
+    { inheritedEnvironment: process.env });
+  const testFiles = focusedTestFiles();
+  for (const filename of testFiles) regularFile(path.join(REPOSITORY, filename));
+  const services = servicesState();
+  assertActive(services);
+  return {
+    repository: REPOSITORY, branch: BRANCH, commit: expectedCommit, ...profile, testFiles,
+    protectedHashes: protectedHashes(), nativeHashes: currentAdNativeHashes(),
+    recoveryDriverHashes: accessRecoveryDriverHashes(),
+    services, gatewayUnitSHA256: serviceDefinition(), meshUnitSHA256: currentAdMeshUnitHash(),
+    managerEnvironmentSHA256: managerProviderHash(),
+    packageLockSHA256: hashFile(path.join(REPOSITORY, 'package-lock.json')),
+    logoSHA256: hashFile(path.join(REPOSITORY, 'src/abit-remote-ar.png'))
+  };
+}
+
 const serviceEnvironment = () => ({
   ...process.env,
   XDG_RUNTIME_DIR: '/run/user/' + process.getuid(),

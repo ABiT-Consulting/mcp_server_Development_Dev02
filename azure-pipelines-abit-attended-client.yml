@@ -17,6 +17,19 @@ steps:
   displayName: Test attended session protocol
 - bash: |
     set -euo pipefail
+    shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+    cmp package-lock.json "$shared/package-lock.json"
+    test -d "$shared/node_modules"
+    if test -e node_modules || test -L node_modules; then
+      test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+    else
+      ln -s "$shared/node_modules" node_modules
+      trap 'unlink node_modules' EXIT
+    fi
+    /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
+  displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
+- bash: |
+    set -euo pipefail
     dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
     "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
     test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"

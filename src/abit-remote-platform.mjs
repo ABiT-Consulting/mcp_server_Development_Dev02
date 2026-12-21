@@ -1,6 +1,7 @@
 import express from 'express';
 import http from 'node:http';
-import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync,lstatSync,realpathSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -62,7 +63,13 @@ export function createRemotePlatform(options={}){
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
   let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup;
+  const attendedOperators=new Set();
+  let attendedClientBytes;
   try{
+    if(options.enableAttendedSupport===true){
+      if(!Array.isArray(options.attendedOperators))throw new Error('Explicit attended-support operator allowlist required');
+      for(const id of options.attendedOperators)attendedOperators.add(id);
+    }
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
@@ -126,7 +133,7 @@ export function createRemotePlatform(options={}){
       try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
       catch(error){next(error);}
     });
-    api.get('/me',(req,res)=>res.json({userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    api.get('/me',(req,res)=>res.json({attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
     api.get('/devices',async(req,res)=>res.json(await service.listDevices(req.abitPrincipal)));
     api.put('/devices/label',async(req,res)=>res.json(await service.setDeviceLabel(req.abitPrincipal,req.body)));
     api.get('/jobs',(req,res)=>res.json(jobs.list(req.abitPrincipal.userId,Number(req.query.limit)||50)));
@@ -137,8 +144,23 @@ export function createRemotePlatform(options={}){
     api.get('/audit',(req,res)=>res.json(jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
     if(options.enableAttendedSupport===true){
-      const allowedOperators=new Set(options.attendedOperators||[]);
+      const allowedOperators=attendedOperators;
       if(!allowedOperators.size||[...allowedOperators].some(id=>typeof id!=='string'||!/^user\/[^/]*\/[^/]+$/.test(id)))throw new Error('Explicit attended-support operator allowlist required');
+      if(options.attendedClientSha256!==undefined){
+        const filename=path.join(runtimeDirectory,'ABiT.Remote.Client.exe');
+        const st=lstatSync(filename);
+        if(!/^[a-f0-9]{64}$/.test(options.attendedClientSha256)||!st.isFile()||st.isSymbolicLink()||realpathSync(filename)!==filename||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size<2||st.size>134217728)throw new Error('Invalid private attended client artifact');
+        const bytes=readFileSync(filename);
+        if(bytes.subarray(0,2).toString()!=='MZ'||createHash('sha256').update(bytes).digest('hex')!==options.attendedClientSha256)throw new Error('Attended client artifact hash mismatch');
+        attendedClientBytes=bytes;
+        // Authenticated download only; neither a static path nor an anonymous URL.
+        app.get('/attended/download',async(req,res)=>{
+          const ctx=await authenticateDashboard(req);
+          if(!ctx)return res.status(401).set('Cache-Control','no-store').end();
+          if(!allowedOperators.has(ctx.userId))return res.status(403).set('Cache-Control','no-store').end();
+          res.set({'Cache-Control':'private, no-store','Content-Disposition':'attachment; filename="ABiT.Remote.Client.exe"','X-Content-Type-Options':'nosniff','Content-Type':'application/octet-stream','X-ABit-SHA256':options.attendedClientSha256}).send(attendedClientBytes);
+        });
+      }
       const registry=new AttendedRegistry({audit:event=>console.log(JSON.stringify(event))});
       attendedCleanup=setInterval(()=>registry.reap(),1000);attendedCleanup.unref();
       const operatorPage=async(req,res)=>{
@@ -253,6 +275,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
     enableAttendedSupport:process.env.ABIT_ENABLE_ATTENDED_SUPPORT==='1',
     attendedOperators:process.env.ABIT_ATTENDED_OPERATORS?JSON.parse(process.env.ABIT_ATTENDED_OPERATORS):[],
+    attendedClientSha256:process.env.ABIT_ATTENDED_CLIENT_SHA256||undefined,
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],
     trustLoopbackProxy:process.env.ABIT_TRUST_LOOPBACK_PROXY==='true',

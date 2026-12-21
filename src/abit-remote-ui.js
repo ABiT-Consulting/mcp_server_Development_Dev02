@@ -552,6 +552,8 @@
       const me = await api('/api/me');
       if (!me || typeof me.userId !== 'string' || typeof me.csrf !== 'string') throw new Error('The account response could not be verified.');
       state.me = me;
+      $('attendedSupportLink').hidden = me.attendedSupport !== true;
+      $('attendedDownloadLink').hidden = me.attendedDownload !== true;
       text($('accountName'), me.displayName || me.userId);
       text($('accountEmail'), me.email || me.userId); $('accountEmail').title = plain(me.email || me.userId);
       const name = plain(me.displayName || me.userId).trim();

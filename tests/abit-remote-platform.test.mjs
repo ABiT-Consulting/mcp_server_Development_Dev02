@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {gzipSync} from 'node:zlib';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {createRemotePlatform,adOptionsFromEnvironment} from '../src/abit-remote-platform.mjs';
@@ -17,6 +18,7 @@ async function reservePort(){
 async function fixture(options={}){
   const port=await reservePort(),publicUrl='http://127.0.0.1:'+port;
   const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-platform-'));
+  if(options.attendedClientFixture)writeFileSync(path.join(runtime,'ABiT.Remote.Client.exe'),options.attendedClientFixture,{mode:0o600});
   const principals={
     alice:{userId:'user/console/alice',displayName:'Alice',email:'alice@example.test',meshCookie:'private-alice-cookie'},
     bob:{userId:'user/console/bob',displayName:'Bob',email:'bob@example.test',meshCookie:'private-bob-cookie'}
@@ -453,4 +455,30 @@ test('directory status denial blocks every MCP tool and dashboard action before 
     assert.equal(label.status,403);
     assert.equal(work,1,'No denied operation may reach the device service');
   }finally{await f.close();}
+});
+
+test('private attended client download is opt-in, exact-account scoped and hash pinned',async()=>{
+  const bytes=Buffer.from('MZ test fixture, not a client binary');
+  const hash=createHash('sha256').update(bytes).digest('hex');
+  const f=await fixture({enableAttendedSupport:true,attendedOperators:['user/console/alice'],attendedClientFixture:bytes,attendedClientSha256:hash});
+  try{
+    const get=(who)=>fetch(f.publicUrl+'/attended/download',{headers:who?{'x-test-account':who}:{}});
+    assert.equal((await get()).status,401);
+    assert.equal((await get('bob')).status,403);
+    const res=await get('alice');assert.equal(res.status,200);
+    assert.equal(res.headers.get('content-disposition'),'attachment; filename="ABiT.Remote.Client.exe"');
+    assert.match(res.headers.get('cache-control'),/no-store/);
+    assert.equal(res.headers.get('x-abit-sha256'),hash);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()),bytes);
+    const me=async(who)=>fetch(f.publicUrl+'/api/me',{headers:{'x-test-account':who}}).then(r=>r.json());
+    assert.equal((await me('alice')).attendedDownload,true);
+    assert.equal((await me('bob')).attendedDownload,false);
+    const request=(who,csrf)=>fetch(f.publicUrl+'/api/attended/request',{method:'POST',headers:{'x-test-account':who,'Content-Type':'application/json','x-csrf-token':csrf,Origin:f.publicUrl},body:JSON.stringify({id:'123456789',control:true})});
+    assert.equal((await request('alice','wrong')).status,403);
+    assert.equal((await request('bob','fixture-csrf')).status,403);
+    assert.equal((await request('alice','fixture-csrf')).status,404);
+  }finally{await f.close();}
+  const disabled=await fixture();
+  try{assert.equal((await fetch(disabled.publicUrl+'/attended/download',{headers:{'x-test-account':'alice'}})).status,404);}
+  finally{await disabled.close();}
 });

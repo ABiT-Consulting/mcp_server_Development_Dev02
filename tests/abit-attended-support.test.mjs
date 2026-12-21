@@ -51,3 +51,28 @@ test('capture pause clears pixels and input; only fresh consent-bound frame rest
  assert.throws(()=>reg.frame(id,t,rid,image),/NOT_ACCEPTED/);
  assert.throws(()=>reg.select(ctx,id,rid,1),/NOT_ACCEPTED/);
 });
+
+test('pointer gestures require explicit control consent and advertised host support; move events coalesce',()=>{
+ const {reg,host,request}=fixture();const id=host.id,t=host.token,rid=request.requestId;
+ reg.decide(id,t,rid,true,1,true);const f=reg.frame(id,t,rid,image,0,0,{x:.5,y:.5});
+ const move={kind:'move',x:.2,y:.3};reg.input(ctx,id,rid,f.seq,move);
+ reg.input(ctx,id,rid,f.seq,{...move,x:.4});
+ reg.input(ctx,id,rid,f.seq,{kind:'drag',x:.2,y:.3,toX:.7,toY:.8});
+ reg.input(ctx,id,rid,f.seq,{kind:'wheel',x:.3,y:.4,steps:-2});
+ assert.deepEqual(reg.pollHost(id,t).events,[{...move,x:.4},{kind:'drag',x:.2,y:.3,toX:.7,toY:.8},{kind:'wheel',x:.3,y:.4,steps:-2}]);
+ assert.deepEqual(reg.status(ctx,id,rid).frame.cursor,{x:.5,y:.5});
+ for(const e of [{kind:'move',x:1,y:0},{kind:'drag',x:0,y:0,toX:-1,toY:0},{kind:'wheel',x:0,y:0,steps:4}])assert.throws(()=>reg.input(ctx,id,rid,f.seq,e),/INVALID_INPUT/);
+ const old=fixture();old.reg.decide(old.host.id,old.host.token,old.request.requestId,true);const prev=old.reg.frame(old.host.id,old.host.token,old.request.requestId,image);
+ assert.throws(()=>old.reg.input(ctx,old.host.id,old.request.requestId,prev.seq,move),/POINTER_GESTURES_UNAVAILABLE/);
+ const view=fixture(false);view.reg.decide(view.host.id,view.host.token,view.request.requestId,true,1,true);const v=view.reg.frame(view.host.id,view.host.token,view.request.requestId,image);
+ assert.throws(()=>view.reg.input(ctx,view.host.id,view.request.requestId,v.seq,move),/CONTROL_NOT_ACCEPTED/);
+});
+test('gesture queue expires with stale pixels and is dropped on display change or stop',()=>{
+ const {reg,host,request,advance}=fixture();const id=host.id,t=host.token,rid=request.requestId;
+ reg.decide(id,t,rid,true,2,true);let f=reg.frame(id,t,rid,image);
+ reg.input(ctx,id,rid,f.seq,{kind:'drag',x:.2,y:.2,toX:.8,toY:.8});advance(3100);
+ assert.deepEqual(reg.pollHost(id,t).events,[]);
+ f=reg.frame(id,t,rid,image);reg.input(ctx,id,rid,f.seq,{kind:'move',x:.5,y:.7});
+ reg.select(ctx,id,rid,1);assert.deepEqual(reg.pollHost(id,t).events,[]);
+ reg.stopHost(id,t,rid);assert.throws(()=>reg.input(ctx,id,rid,f.seq,{kind:'move',x:.5,y:.7}),/CONTROL_NOT_ACCEPTED/);
+});

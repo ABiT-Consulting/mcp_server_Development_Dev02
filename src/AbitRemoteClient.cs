@@ -155,7 +155,7 @@ namespace ABiT.AttendedSupport {
      if(g!=generation)return;
      bool accept=confirm;
      phase="decision";
-     var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept,"monitors",screens.Length),t);
+     var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept,"monitors",screens.Length,"pointerGestures",true),t);
      if(g!=generation)return;
      active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");approvedScreens=active?screens:null;
      TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
@@ -187,7 +187,7 @@ namespace ABiT.AttendedSupport {
      if(active&&g==generation){
       if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
       phase="frame upload";
-      await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg,"monitor",monitor,"displayRevision",displayRevision),t);
+      await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg,"monitor",monitor,"displayRevision",displayRevision,"cursor",CursorIn(bounds)),t);
      }
      if(g==generation){capturePaused=false;lastMonitor=monitor;lastDisplayRevision=displayRevision;transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — Screen "+(monitor+1)+" of "+screens.Length+". STOP SHARING at any time.";}
     } else if(active){await EndSession("Connection ended. Sharing stopped.");}
@@ -228,7 +228,6 @@ namespace ABiT.AttendedSupport {
   // Explicitly attended input only. No elevation, hooks, hidden agent, command execution or persistence.
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   bool FocusOnMonitor(Rectangle bounds){var window=GetForegroundWindow();return window!=IntPtr.Zero&&!ContainsFocus&&Screen.FromHandle(window).Bounds==bounds;}
-  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [StructLayout(LayoutKind.Sequential)] struct INPUT {public uint type;public UNION u;}
   [StructLayout(LayoutKind.Explicit)] struct UNION {[FieldOffset(0)]public MOUSEINPUT mouse;[FieldOffset(0)]public KEYBDINPUT key;}
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT {public int dx,dy;public uint data,flags,time;public UIntPtr extra;}
@@ -236,16 +235,51 @@ namespace ABiT.AttendedSupport {
   [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,INPUT[] inputs,int size);
   static void Key(ushort vk,ushort scan,uint flags){var down=new INPUT{type=1,u=new UNION{key=new KEYBDINPUT{vk=vk,scan=scan,flags=flags}}};var up=down;up.u.key.flags|=2;SendInput(2,new[]{down,up},Marshal.SizeOf(typeof(INPUT)));}
   static readonly Dictionary<string,ushort> Keys=new Dictionary<string,ushort>{{"Enter",13},{"Tab",9},{"Escape",27},{"Backspace",8},{"Delete",46},{"ArrowUp",38},{"ArrowDown",40},{"ArrowLeft",37},{"ArrowRight",39},{"Home",36},{"End",35},{"PageUp",33},{"PageDown",34}};
+  Dictionary<string,object> CursorIn(Rectangle bounds){
+   var p=Cursor.Position;
+   return bounds.Contains(p)?Map("x",(double)(p.X-bounds.Left)/bounds.Width,"y",(double)(p.Y-bounds.Top)/bounds.Height):null;
+  }
+  static bool TryPoint(Dictionary<string,object> input,string kx,string ky,Rectangle b,out Point target){
+   target=Point.Empty;
+   if(!input.TryGetValue(kx,out var vx)||!input.TryGetValue(ky,out var vy)||!(vx is double x)||!(vy is double y)||!Double.IsFinite(x)||!Double.IsFinite(y)||x<0||x>=1||y<0||y>=1)return false;
+   target=new Point(b.Left+(int)(x*b.Width),b.Top+(int)(y*b.Height));
+   return b.Contains(target);
+  }
+  bool LocalControlAt(Point p)=>Visible&&Bounds.Contains(p);
+  static INPUT Mouse(uint flags,uint data=0)=>new INPUT{type=0,u=new UNION{mouse=new MOUSEINPUT{flags=flags,data=data}}};
+  static INPUT MoveTo(Point target){
+   var v=SystemInformation.VirtualScreen;
+   int x=(int)Math.Round((target.X-v.Left)*65535.0/Math.Max(1,v.Width-1)),y=(int)Math.Round((target.Y-v.Top)*65535.0/Math.Max(1,v.Height-1));
+   return new INPUT{type=0,u=new UNION{mouse=new MOUSEINPUT{flags=0xC001,dx=x,dy=y}}};
+  }
+  void Gesture(INPUT[] inputs,uint release=0){
+   if(!active||!control||!NormalInputDesktop())return;
+   uint count=SendInput((uint)inputs.Length,inputs,Marshal.SizeOf(typeof(INPUT)));
+   // A partial native delivery must not leave a held mouse button.
+   if(count!=(uint)inputs.Length&&count>0&&release!=0)SendInput(1,new[]{Mouse(release)},Marshal.SizeOf(typeof(INPUT)));
+   if(count!=(uint)inputs.Length)status.Text="Windows did not accept all mouse input. Use a normal, non-elevated application.";
+  }
   void Apply(Dictionary<string,object> input,Rectangle b){
    if(!active||!control)return;
    string kind=Str(input,"kind");
-   if(kind=="click"){
-    double x=Convert.ToDouble(input["x"]),y=Convert.ToDouble(input["y"]);if(double.IsNaN(x)||double.IsNaN(y)||x<0||x>=1||y<0||y>=1)return;
-    string button=Str(input,"button");if(button!="left"&&button!="right")return;
-    var target=new Point(b.Left+(int)(x*b.Width),b.Top+(int)(y*b.Height));
-    // The operator cannot click the local control window, which remains available to the client.
-    if(Bounds.Contains(target)&&Visible)return;
-    Cursor.Position=target;mouse_event(button=="left"?2u:8u,0,0,0,UIntPtr.Zero);mouse_event(button=="left"?4u:16u,0,0,0,UIntPtr.Zero);
+   if(kind=="click"||kind=="move"||kind=="drag"||kind=="wheel"){
+    if(!TryPoint(input,"x","y",b,out var target)||LocalControlAt(target))return;
+    if(kind=="move"){Gesture(new[]{MoveTo(target)});return;}
+    if(kind=="click"){
+     string button=Str(input,"button");if(button!="left"&&button!="right")return;
+     uint down=button=="left"?2u:8u,up=button=="left"?4u:16u;
+     Gesture(new[]{MoveTo(target),Mouse(down),Mouse(up)},up);return;
+    }
+    if(kind=="wheel"){
+     if(!input.TryGetValue("steps",out var val)||!(val is double steps)||steps==0||steps!=Math.Truncate(steps)||Math.Abs(steps)>3)return;
+     Gesture(new[]{MoveTo(target),Mouse(0x800,unchecked((uint)((int)steps*120)))});return;
+    }
+    if(!TryPoint(input,"toX","toY",b,out var end)||LocalControlAt(end))return;
+    // A bounded atomic drag cannot leave a down event outstanding across a network loss.
+    // Reject trajectories crossing the local Stop Sharing window, conservatively by bounding rectangle.
+    var path=Rectangle.FromLTRB(Math.Min(target.X,end.X),Math.Min(target.Y,end.Y),Math.Max(target.X,end.X)+1,Math.Max(target.Y,end.Y)+1);
+    if(Visible&&Bounds.IntersectsWith(path))return;
+    Gesture(new[]{MoveTo(target),Mouse(2),MoveTo(end),Mouse(4)},4);
    }else if(kind=="key"){
     ushort key;if(Keys.TryGetValue(Str(input,"key")??"",out key)&&FocusOnMonitor(b))Key(key,0,(key>=33&&key<=40)||key==46?1u:0u);
    }else if(kind=="text"&&FocusOnMonitor(b)){

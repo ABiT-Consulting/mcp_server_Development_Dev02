@@ -83,6 +83,31 @@ function inspectUnfinishedJobs(ci) {
     return validateRetainedUnknownJobs(rows,ci.retainedGatewayApproval);
   } finally {db.close();}
 }
+// Public verification is read-only. Retry temporary transport failures, never service actions.
+export function decodePublicCurl(output,maximumBytes) {
+  requireValue(Buffer.isBuffer(output) && output.length>=4 && output.length<=maximumBytes+4,'PUBLIC_RESPONSE_TOO_LARGE');
+  const trailer=output.subarray(-4).toString('ascii');
+  requireValue(/^\n[1-5][0-9]{2}$/.test(trailer),'PUBLIC_RESPONSE_INVALID');
+  return {status:Number(trailer.slice(1)),bytes:output.subarray(0,-4)};
+}
+async function fetchRetainedPublic(relative,maximumBytes=1048576) {
+  requireValue(['/health','/install/windows.ps1','/install/linux.sh','/connect'].includes(relative),'PUBLIC_PATH_NOT_APPROVED');
+  for(let attempt=0;attempt<3;attempt++){
+    const result=spawnSync('/usr/bin/curl',['--disable','--proto','=https','--connect-timeout','4','--max-time','7',
+      '--max-filesize',String(maximumBytes),'--silent','--show-error','--output','-','--write-out','\n%{http_code}',g.publicOrigin+relative],
+      {cwd:g.repository,timeout:9000,encoding:null,maxBuffer:maximumBytes+1024});
+    if(!result.error && result.status===0) return decodePublicCurl(result.stdout,maximumBytes);
+    if(attempt<2)await delay(500);
+  }
+  fail('PUBLIC_HTTPS_TRANSPORT_FAILED');
+}
+async function retainedHealth(){
+  const response=await fetchRetainedPublic('/health',65536);
+  requireValue(response.status===200,'PUBLIC_HEALTH_HTTP_FAILED');
+  let body;try{body=JSON.parse(response.bytes.toString('utf8'));}catch{fail('PUBLIC_HEALTH_INVALID');}
+  requireValue(body.status==='ok'&&body.service==='abit-remote','PUBLIC_HEALTH_INVALID');
+  return {status:body.status,service:body.service,version:body.version};
+}
 export async function inspectRetainedAdRelease(ids) {
   assertIdentifiers(ids);
   const baseline=captureCurrentAdCIBaseline(ids.candidate);
@@ -94,8 +119,8 @@ export async function inspectRetainedAdRelease(ids) {
   const tapHash=g.hashFile(tap,{privateFile:true});
   git(['merge-base','--is-ancestor',ids.priorCommit,ids.candidate]);
   const retainedUnknown=inspectUnfinishedJobs(ci);
-  const health=await g.health();
-  const published=await g.fetchPublic('/install/windows.ps1',262144);
+  const health=await retainedHealth();
+  const published=await fetchRetainedPublic('/install/windows.ps1',262144);
   requireValue(published.status === 200 && published.bytes.length > 0,'PUBLIC_INSTALLER_UNAVAILABLE');
   const candidateHash=sha256(git(['show',ids.candidate+':scripts/abit-connect-windows.ps1']));
   const result=validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor:true,
@@ -161,11 +186,11 @@ export async function activateRetainedGateway(ids,approval) {
       try {
         after=captureCurrentAdCIBaseline(ids.candidate);
         requireValue(after.services['abit-remote-gateway.service'].MainPID!==before.services['abit-remote-gateway.service'].MainPID,'GATEWAY_PID_UNCHANGED');
-        health=await g.health(); break;
+        health=await retainedHealth(); break;
       } catch(error) { if(attempt===9)throw error; await delay(1000); }
     }
     requireValue(same(stableBaseline(after),stableBaseline(before)),'UNRELATED_RELEASE_STATE_CHANGED');
-    const win=await g.fetchPublic('/install/windows.ps1',262144),linux=await g.fetchPublic('/install/linux.sh',262144),connect=await g.fetchPublic('/connect');
+    const win=await fetchRetainedPublic('/install/windows.ps1',262144),linux=await fetchRetainedPublic('/install/linux.sh',262144),connect=await fetchRetainedPublic('/connect');
     requireValue(win.status===200 && sha256(win.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-windows.ps1'])),'WINDOWS_INSTALLER_MISMATCH');
     requireValue(linux.status===200 && sha256(linux.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-linux.sh'])),'LINUX_INSTALLER_MISMATCH');
     requireValue(connect.status===200 && connect.bytes.toString('utf8').includes('linuxInstallCommand'),'LINUX_CONNECT_PAGE_MISSING');

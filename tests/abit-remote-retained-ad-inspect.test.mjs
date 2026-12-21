@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateRetainedAdPlan,validateGatewayApproval,validateRetainedUnknownJobs} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+import {validateRetainedAdPlan,validateGatewayApproval,validateRetainedUnknownJobs,decodePublicCurl} from '../scripts/abit-remote-retained-ad-inspect.mjs';
 const fixture=()=>{
  const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
  const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
@@ -60,4 +60,12 @@ test('exact approved expired unknown job stays intact; no other unfinished jobs 
  assert.throws(()=>validateRetainedUnknownJobs([row],'unapproved',now),{code:'UNFINISHED_REMOTE_JOBS'});
  assert.throws(()=>validateRetainedUnknownJobs([row],approval,row.expires_at),{code:'UNFINISHED_REMOTE_JOBS'});
  assert.equal(validateRetainedUnknownJobs([{...row,state:'completed'}],'unapproved',now),null);
+});
+
+test('public TLS readback validates exact bytes, status trailer and size bound',()=>{
+ const bytes=Buffer.from([0,255,10,42]);
+ const r=decodePublicCurl(Buffer.concat([bytes,Buffer.from('\n200')]),4);
+ assert.equal(r.status,200);assert.deepEqual(r.bytes,bytes);
+ assert.throws(()=>decodePublicCurl(Buffer.concat([bytes,Buffer.from('\n200')]),3),{code:'PUBLIC_RESPONSE_TOO_LARGE'});
+ assert.throws(()=>decodePublicCurl(Buffer.from('body\n000'),4),{code:'PUBLIC_RESPONSE_INVALID'});
 });

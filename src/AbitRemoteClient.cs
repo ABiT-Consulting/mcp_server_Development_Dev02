@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
@@ -35,17 +36,22 @@ namespace ABiT.AttendedSupport {
   readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer { Interval=350 };
   readonly Label status=new Label(), code=new Label(), operatorLabel=new Label();
   readonly Button start=new Button(), stop=new Button(), copy=new Button();
-  string id,token,requestId; bool active,control,busy,stopping; int generation;
+  string id,token,requestId; bool active,control,busy,stopping; int generation,transientFailures;
+  readonly Stopwatch recovery=new Stopwatch();
+  string phase="idle";
+  sealed class GatewayFailure:Exception { public readonly int Status; public readonly string Code; public GatewayFailure(int status,string code):base("HTTP "+status+" "+code){Status=status;Code=code;} }
+  static string FailureCode(Exception ex){if(ex is GatewayFailure failure)return "HTTP "+failure.Status+" "+failure.Code;if(ex is TaskCanceledException)return "NETWORK_TIMEOUT";if(ex is HttpRequestException)return "NETWORK_ERROR";return ex.GetType().Name;}
+  static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
-   http=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false,UseCookies=false }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(4),MaxResponseContentBufferSize=2000000 };
+   http=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false,UseCookies=false }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
    Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
    var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
    var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
    code.Text="—";code.Font=new Font("Segoe UI",27,FontStyle.Bold);code.Location=new Point(24,91);code.Size=new Size(330,48);
    copy.Text="Copy ID";copy.Location=new Point(350,100);copy.Size=new Size(85,34);copy.Enabled=false;
    copy.Click+=(s,e)=>{if(id!=null)Clipboard.SetText(id);};
-   status.Text="Start a support session to get an ID.";status.Location=new Point(25,153);status.Size=new Size(410,42);
-   operatorLabel.Location=new Point(25,195);operatorLabel.Size=new Size(410,43);
+   status.Text="Start a support session to get an ID.";status.Location=new Point(25,153);status.Size=new Size(410,54);
+   operatorLabel.Location=new Point(25,208);operatorLabel.Size=new Size(410,30);
    start.Text="Get support ID";start.Location=new Point(25,243);start.Size=new Size(170,35);start.Click+=async(s,e)=>await StartSession();
    stop.Text="STOP SHARING";stop.Location=new Point(255,243);stop.Size=new Size(180,35);stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
    Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop});
@@ -66,8 +72,12 @@ namespace ABiT.AttendedSupport {
     if(secret!=null)req.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",secret);
     req.Content=new StringContent(JsonSerializer.Serialize(body),Encoding.UTF8,"application/json");
     using(var result=await http.SendAsync(req)) {
-     if(!result.IsSuccessStatusCode)throw new InvalidOperationException("Gateway response: "+(int)result.StatusCode);
-     var raw=await result.Content.ReadAsStringAsync();if(raw.Length>2000000)throw new InvalidOperationException("Oversized response");
+     var raw=await result.Content.ReadAsStringAsync();
+     if(!result.IsSuccessStatusCode){
+      string errorCode="GATEWAY_ERROR";
+      try{using(var errorDoc=JsonDocument.Parse(raw)){if(errorDoc.RootElement.TryGetProperty("error",out var err)&&err.ValueKind==JsonValueKind.Object&&err.TryGetProperty("code",out var value)&&value.ValueKind==JsonValueKind.String){var candidate=value.GetString();if(candidate!=null&&candidate.Length<=64&&candidate.All(ch=>Char.IsUpper(ch)||Char.IsDigit(ch)||ch=='_'))errorCode=candidate;}}}catch(JsonException){}
+      throw new GatewayFailure((int)result.StatusCode,errorCode);
+     }if(raw.Length>2000000)throw new InvalidOperationException("Oversized response");
      using(var doc=JsonDocument.Parse(raw))return ConvertElement(doc.RootElement) as Dictionary<string,object>;
     }
    }
@@ -87,9 +97,9 @@ namespace ABiT.AttendedSupport {
   async Task StartSession() {
    if(busy||id!=null)return;busy=true;start.Enabled=false;status.Text="Connecting to ABiT Remote…";
    try{var r=await Post("/attended-host/register",Map(),null);id=Str(r,"id");token=Str(r,"token");if(id==null||id.Length!=9||!id.All(Char.IsDigit)||token==null||token.Length!=43)throw new InvalidOperationException("Invalid registration");code.Text=id.Substring(0,3)+" "+id.Substring(3,3)+" "+id.Substring(6);copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";generation++;timer.Start();}
-   catch{Reset("Connection failed. Try again.");}finally{busy=false;}
+   catch(Exception ex){Reset("Connection failed: "+FailureCode(ex));}finally{busy=false;}
   }
-  void Reset(string message){active=false;control=false;generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
+  void Reset(string message){active=false;control=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
   async Task EndSession(string message){
    if(stopping)return;stopping=true;
    string h=id,t=token,r=requestId;Reset(message);
@@ -100,6 +110,7 @@ namespace ABiT.AttendedSupport {
    if(busy||stopping||id==null)return;busy=true;int g=generation;
    string h=id,t=token;
    try {
+    phase="poll";
     var reply=await Post(PathFor(h,"poll"),Map(),t);
     if(g!=generation)return;
     var r=reply.ContainsKey("request")?reply["request"] as Dictionary<string,object>:null;
@@ -111,19 +122,38 @@ namespace ABiT.AttendedSupport {
      var confirm=AskLocalConsent(who,permission);
      if(g!=generation)return;
      bool accept=confirm;
+     phase="decision";
      var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept),t);
      if(g!=generation)return;
      active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");
      TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
     } else if(state=="active"&&active&&rid==requestId) {
-     if(control&&reply.ContainsKey("events")) {var events=reply["events"] as IEnumerable;if(events!=null)foreach(object entry in events){if(!active||g!=generation)break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input);}}
-     if(active&&g==generation)await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",CapturePrimaryFrame()),t);
+     // Discard queued input during network recovery, never replay an uncertain delivery.
+     if(control&&transientFailures==0&&reply.ContainsKey("events")) {var events=reply["events"] as IEnumerable;if(events!=null)foreach(object entry in events){if(!active||g!=generation)break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input);}}
+     if(active&&g==generation){
+      phase="capture";
+      string jpeg=CapturePrimaryFrame();
+      phase="frame upload";
+      await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg),t);
+     }
+     if(g==generation){transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — use STOP SHARING at any time.";}
     } else if(active){await EndSession("Connection ended. Sharing stopped.");}
-   }catch{if(g==generation)await EndSession("Connection lost. Sharing stopped; reconnect manually.");}finally{busy=false;}
+   }catch(Exception ex){
+    if(g==generation){
+     string reason=phase+": "+FailureCode(ex);
+     // A brief transport interruption may recover within the original consent lease.
+     // Do not retry decisions, capture failures, auth errors, or any local stop.
+     if(active&&(phase=="poll"||phase=="frame upload")&&IsTransient(ex)&&++transientFailures<=2){
+      if(!recovery.IsRunning)recovery.Start();
+      if(recovery.Elapsed.TotalSeconds<8){status.Text="Connection interrupted ("+reason+"). Retrying…";return;}
+     }
+     await EndSession("Sharing stopped: "+reason+". Reconnect manually.");
+    }
+   }finally{busy=false;}
   }
   bool AskLocalConsent(string who,string permission){
    using(var dialog=new Form{Text="ABiT Remote connection request",ClientSize=new Size(430,220),FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,MaximizeBox=false,MinimizeBox=false,TopMost=true,Font=new Font("Segoe UI",10)}){
-    var text=new Label{Text=who+" requests permission to "+permission+".\\n\\nAccept only if you know and trust this person. You can stop sharing at any time.",Location=new Point(18,18),Size=new Size(394,128)};
+    var text=new Label{Text=who+" requests permission to "+permission+".\n\nAccept only if you know and trust this person. You can stop sharing at any time.",Location=new Point(18,18),Size=new Size(394,128)};
     var accept=new Button{Text="Accept",DialogResult=DialogResult.Yes,Location=new Point(205,164),Size=new Size(98,36)};
     var reject=new Button{Text="Reject",DialogResult=DialogResult.No,Location=new Point(314,164),Size=new Size(98,36)};
     dialog.Controls.AddRange(new Control[]{text,accept,reject});dialog.AcceptButton=reject;dialog.CancelButton=reject;dialog.Shown+=(s,e)=>reject.Focus();

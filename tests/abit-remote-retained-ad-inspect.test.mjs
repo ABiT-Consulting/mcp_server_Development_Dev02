@@ -97,3 +97,13 @@ test('explicit attended release retains the prior verified gateway and exact his
  assert.equal(validateRetainedUnknownJobs([row],approval,row.expires_at+1).state,'outcome_unknown');
  assert.throws(()=>validateRetainedUnknownJobs([row,{...row,id:'different'}],approval,row.expires_at+1),{code:'UNFINISHED_REMOTE_JOBS'});
 });
+
+test('attended retry update requires exact prior rollout and tested new artifact',()=>{
+ const f=fixture();f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval='chat-20261221-attended-retry-update';
+ f.ids.priorRun='11324';f.ids.priorCommit='a32b1e244e83c3083056333597f8ea2ccba4a064';
+ f.ci.attendedArtifact={run:'11325',sha256:'4'.repeat(64)};
+ f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:'11324',protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.ci.attendedArtifact.run='11323';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+});

@@ -54,6 +54,7 @@ const OPTIONAL_TEST_FILES = Object.freeze([
   'tests/abit-ad-install.test.mjs',
   'tests/abit-ad-activation.test.mjs',
   'tests/abit-device-access-recovery.test.mjs',
+  'tests/abit-linux-access-recovery.test.mjs',
   'tests/abit-access-recovery-ci.test.mjs',
   'tests/abit-remote-retained-ad-inspect.test.mjs',
 ]);

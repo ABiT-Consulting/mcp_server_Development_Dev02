@@ -57,6 +57,11 @@ parameters:
   type: string
   default: ''
 
+- name: linuxAccessApproval
+  displayName: Exact approved Linux direct-device grant and service maintenance reference
+  type: string
+  default: ''
+
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
   demands:
@@ -163,6 +168,9 @@ jobs:
           return value
       os.umask(0o077)
       try:
+          linux_access_mode = os.environ.get('LINUX_ACCESS_APPROVAL','')
+          if linux_access_mode:
+              require(linux_access_mode == 'chat-20261221-linux-ad-grant-restart-approved' and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','LINUX_ACCESS_APPROVAL_REQUIRED')
           require(release_retained in ('true','false'), 'GATEWAY_RELEASE_PARAMETER_INVALID')
           if release_retained == 'true':
               require(verify_current_ad == 'true' and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false'
@@ -405,6 +413,23 @@ jobs:
                       'RETAINED_GATEWAY_ACTIVATION_RESULT_INVALID')
               record['retainedGatewayActivation'] = outcome
               atomic_record()
+          linux_access = os.environ.get('LINUX_ACCESS_APPROVAL','')
+          if linux_access:
+              require(linux_access == 'chat-20261221-linux-ad-grant-restart-approved' and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','LINUX_ACCESS_APPROVAL_REQUIRED')
+              result = subprocess.run(['python3','scripts/abit-linux-access-maintenance.py',expected,run_id,linux_access,str(lock_fd)],cwd=repo,capture_output=True,text=True,timeout=900,pass_fds=(lock_fd,))
+              if result.stdout.strip():
+                  print(result.stdout.strip(),flush=True)
+              if result.returncode != 0:
+                  try:
+                      failure = json.loads(result.stderr.strip().splitlines()[-1]).get('code','')
+                  except (ValueError,AttributeError,IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'LINUX_ACCESS_NOT_VERIFIED')
+              outcome = json.loads(result.stdout.strip().splitlines()[-1])
+              require(outcome.get('phase') == 'verified' and outcome.get('servicesRestored') is True,'LINUX_ACCESS_NOT_VERIFIED')
+              record['linuxAccessGrant'] = outcome
+              atomic_record()
+
       except Exception as error:
           code = str(error) if isinstance(error, GateError) else type(error).__name__
           if record is not None:
@@ -432,6 +457,7 @@ jobs:
       AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
       AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}
+      LINUX_ACCESS_APPROVAL: ${{ parameters.linuxAccessApproval }}
       CI_RUN_ID: $(Build.BuildId)
       GIT_TERMINAL_PROMPT: '0'
       PLAYWRIGHT_BROWSERS_PATH: /srv/abit-dev-linux/.cache/ms-playwright

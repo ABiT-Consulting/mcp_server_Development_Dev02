@@ -133,3 +133,13 @@ test('reconciliation accepts only the original failed transport outcome and exac
  assert.throws(()=>validateAttendedReconciliation({...prior,phase:'verified'},{original,verified},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
  assert.throws(()=>validateAttendedReconciliation(prior,{original,verified:{...verified,retainedGatewayActivationRequested:true}},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
 });
+
+test('pointer update requires exact previous successful deployment and candidate bytes',()=>{
+ const f=fixture();f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval='chat-20261221-attended-pointer-update';
+ f.ids.priorRun='11332';f.ids.priorCommit='1a59d5bad7be9458a216a1f27c67bc0a353c80a0';
+ f.ci.attendedArtifact={run:'11334',sha256:'9352d50481fe869f1a9952e5077eac625ea9736b2d5e402297a28a53a9228e5a',bytes:71651084};
+ f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:'11332',protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.ci.attendedArtifact.sha256='0'.repeat(64);assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+});

@@ -46,7 +46,7 @@ test('retained gateway activation requires the exact explicit approval and inspe
 test('exact approved expired unknown job stays intact; no other unfinished jobs permitted',()=>{
  const approval='chat-20261221-retain-10b3dcbc-linux-release';
  const row={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',
- request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'898e351b52a0a4652f4b7e883a96f3a2cae5422f4cbb157ffd4eb8d276d87adf',
+ request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756',
  expires_at:1797541671546,finished_at:null,result:'opaque fixture'};
  const now=row.expires_at+1;
  const retained=validateRetainedUnknownJobs([row],approval,now);

@@ -65,7 +65,7 @@ export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
   requireValue(row.id==='10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656' &&
     row.kind==='file_write' && row.state==='outcome_unknown' &&
     row.request_id==='intermarket-gl-sid-20261218-bundle-001-v1' &&
-    row.request_hash==='898e351b52a0a4652f4b7e883a96f3a2cae5422f4cbb157ffd4eb8d276d87adf' &&
+    row.request_hash==='6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756' &&
     row.expires_at===1797541671546 && row.expires_at<now && row.finished_at===null,
     'UNFINISHED_REMOTE_JOBS');
   return {jobId:row.id,state:row.state,rowSHA256:sha256(JSON.stringify(row))};

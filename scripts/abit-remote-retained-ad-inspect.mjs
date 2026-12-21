@@ -19,7 +19,7 @@ function assertIdentifiers(ids) {
     ids.candidate !== ids.priorCommit && ids.ciRun !== ids.priorRun,'EXACT_DISTINCT_RELEASE_IDS_REQUIRED');
 }
 
-export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor,publicInstallerHash,priorInstallerHash,candidateInstallerHash}) {
+export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor,publicInstallerHash,priorInstallerHash,candidateInstallerHash,shellMaintenance=null}) {
   assertIdentifiers(ids);
   requireValue(ci?.schema === 1 && ci.phase === 'verified' && ci.commit === ids.candidate &&
     ci.runId === ids.ciRun && ci.remoteHeadVerified === ids.candidate && ci.testExitCode === 0 &&
@@ -29,11 +29,22 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
     baseline.activationPermitted === false && same(ci.baseline,baseline) &&
     same(ci.testFiles,baseline.testFiles) && commitId.test(ci.sourceBefore) &&
     /^[a-f0-9]{64}$/.test(tapHash) && tapHash === ci.tapSHA256,'CURRENT_AD_CI_EVIDENCE_MISMATCH');
-  requireValue(prior?.schema === 1 && prior.phase === 'activated' && prior.sourceCommit === ids.priorCommit &&
+  if(shellMaintenance) {
+    requireValue(ci.retainedGatewayActivationRequested===true && ci.retainedGatewayApproval===shellFixApproval &&
+      ids.priorRun==='11317' && ids.priorCommit==='657cd8e582fd811b40f15764bb1e6e33fa47e691' &&
+      prior?.phase==='verified' && prior.runId===ids.priorRun && prior.commit===ids.priorCommit &&
+      prior.testExitCode===0 && prior.testSummary?.fail===0 && prior.verifyCurrentAdRequested===true &&
+      prior.linuxAccessGrant?.phase==='verified' && prior.linuxAccessGrant.servicesRestored===true &&
+      prior.linuxAccessGrant.unrelatedServicesUnchanged===true && prior.linuxAccessGrant.retainedJobPreserved===true &&
+      same(prior.linuxAccessGrant.scope,shellMaintenance.grant?.scope) && shellMaintenance.grant?.phase==='device_access_verified' &&
+      shellMaintenance.stage==='verified' && priorIsAncestor===true &&
+      Object.keys(baseline.services).every(u=>['Id','MainPID','ActiveState','SubState'].every(k=>baseline.services[u][k]===shellMaintenance.after?.[u]?.[k])),
+      'RUNNING_LINUX_MAINTENANCE_RECEIPT_MISMATCH');
+  } else requireValue(prior?.schema === 1 && prior.phase === 'activated' && prior.sourceCommit === ids.priorCommit &&
     prior.runId === ids.priorRun && prior.provider === CURRENT_AD_CI_PROVIDER && prior.configurationChangeVerified === true &&
     priorIsAncestor === true && same(prior.servicesAfter,baseline.services),'RUNNING_RELEASE_RECEIPT_MISMATCH');
   requireValue(/^[a-f0-9]{64}$/.test(priorInstallerHash) && /^[a-f0-9]{64}$/.test(candidateInstallerHash) &&
-    candidateInstallerHash !== priorInstallerHash && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
+    (shellMaintenance ? candidateInstallerHash === priorInstallerHash : candidateInstallerHash !== priorInstallerHash) && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
   return {
     status:'read_only_release_preflight_passed', candidate:ids.candidate, ciRun:ids.ciRun,
     rollbackSource:ids.priorCommit, priorActivationRun:ids.priorRun,
@@ -55,6 +66,7 @@ function git(args) {
   return result.stdout;
 }
 // One explicitly approved historical uncertainty; all other unfinished jobs still block.
+const shellFixApproval='chat-20261221-linux-bash-fix-verified-job-close';
 const retainedUnknownApproval='chat-20261221-retain-10b3dcbc-linux-release';
 const terminalJobStates=new Set(['completed','failed','timed_out','cancelled','rejected','expired']);
 export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
@@ -70,8 +82,20 @@ export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
     'UNFINISHED_REMOTE_JOBS');
   return {jobId:row.id,state:row.state,rowSHA256:sha256(JSON.stringify(row))};
 }
+export function validateShellFixUnfinished(rows,approval,now=Date.now()){
+  requireValue(approval===shellFixApproval,'EXACT_LINUX_SHELL_APPROVAL_REQUIRED');
+  const unfinished=rows.filter(row=>!terminalJobStates.has(row.state));
+  const linux=unfinished.find(row=>row.id==='7da1f93b-35ef-4344-8b6c-ffcdacea501a');
+  requireValue(unfinished.length===2 && linux?.kind==='shell' && linux.state==='outcome_unknown' &&
+    linux.request_id==='linux-ad-grant-11317-hostname-verify' && linux.request_hash==='4b5d55459a06de64630f929cc2c1c661cc1fcd3dd2cac6b5b02dc65c3a75bf36' &&
+    linux.finished_at===null && linux.expires_at<=now &&
+    sha256(JSON.stringify(linux))==='627b7a2cc28b1d41adb8bf12bff9528d1f6831f9a10b21edaf13140dad721754','UNFINISHED_REMOTE_JOBS');
+  const older=validateRetainedUnknownJobs(unfinished.filter(row=>row!==linux),retainedUnknownApproval,now);
+  requireValue(older?.rowSHA256==='41fbd0ef28098c4e3ecab7354ecdc42563818cd6c022f355cc9705a46bcaf2db','UNFINISHED_REMOTE_JOBS');
+  return [older,{jobId:linux.id,state:linux.state,rowSHA256:sha256(JSON.stringify(linux))}];
+}
 function inspectUnfinishedJobs(ci) {
-  if (ci.retainedGatewayActivationRequested!==true || ci.retainedGatewayApproval!==retainedUnknownApproval) {
+  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval].includes(ci.retainedGatewayApproval)) {
     g.assertNoUnfinishedJobs(); return null;
   }
   const filename=path.join(g.runtime,'gateway/jobs.sqlite');
@@ -80,7 +104,7 @@ function inspectUnfinishedJobs(ci) {
   try {
     db.exec('PRAGMA query_only=ON');
     const rows=db.prepare("SELECT * FROM remote_jobs WHERE state NOT IN ('completed','failed','timed_out','cancelled','rejected','expired') ORDER BY id").all();
-    return validateRetainedUnknownJobs(rows,ci.retainedGatewayApproval);
+    return ci.retainedGatewayApproval===shellFixApproval ? validateShellFixUnfinished(rows,ci.retainedGatewayApproval) : validateRetainedUnknownJobs(rows,ci.retainedGatewayApproval);
   } finally {db.close();}
 }
 // Public verification is read-only. Retry temporary transport failures, never service actions.
@@ -113,7 +137,14 @@ export async function inspectRetainedAdRelease(ids) {
   const baseline=captureCurrentAdCIBaseline(ids.candidate);
   const stem=ids.ciRun+'-'+ids.candidate.slice(0,12);
   const ci=readReceipt('ar-ci-'+stem+'.json');
-  const prior=readReceipt('ar-ad-activation-'+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
+  const shellFix=ci.retainedGatewayApproval===shellFixApproval;
+  const prior=readReceipt((shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
+  const shellMaintenance=shellFix?readReceipt('ar-linux-access-service-'+ids.priorRun+'.json'):null;
+  if(shellFix){
+    const allowed=new Set(['src/abit-mesh-client.mjs','src/abit-remote-service.mjs','tests/abit-mesh-client.test.mjs','tests/abit-remote-service.test.mjs','scripts/abit-remote-retained-ad-inspect.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
+    const changes=git(['diff','--name-only',ids.priorCommit,ids.candidate]).toString('utf8').trim().split('\n');
+    requireValue(changes.length===allowed.size && changes.every(p=>allowed.has(p)),'LINUX_SHELL_RELEASE_SCOPE_MISMATCH');
+  }
   const tap=path.join(g.runtime,'ar-ci-'+stem+'.tap');
   g.noLinks(tap);
   const tapHash=g.hashFile(tap,{privateFile:true});
@@ -126,7 +157,7 @@ export async function inspectRetainedAdRelease(ids) {
   const result=validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor:true,
     publicInstallerHash:sha256(published.bytes),
     priorInstallerHash:sha256(git(['show',ids.priorCommit+':scripts/abit-connect-windows.ps1'])),
-    candidateInstallerHash:candidateHash});
+    candidateInstallerHash:candidateHash,shellMaintenance});
   requireValue(same(captureCurrentAdCIBaseline(ids.candidate),baseline),'BASELINE_CHANGED_DURING_READ');
   requireValue(same(inspectUnfinishedJobs(ci),retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
   return {...result,health:health.status,retainedUnknown};

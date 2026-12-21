@@ -69,3 +69,15 @@ test('public TLS readback validates exact bytes, status trailer and size bound',
  assert.throws(()=>decodePublicCurl(Buffer.concat([bytes,Buffer.from('\n200')]),3),{code:'PUBLIC_RESPONSE_TOO_LARGE'});
  assert.throws(()=>decodePublicCurl(Buffer.from('body\n000'),4),{code:'PUBLIC_RESPONSE_INVALID'});
 });
+
+test('shell-only release requires exact successful Linux maintenance and matching unchanged installer',()=>{
+ const f=fixture(),approval='chat-20261221-linux-bash-fix-verified-job-close';
+ f.ids.priorRun='11317';f.ids.priorCommit='657cd8e582fd811b40f15764bb1e6e33fa47e691';f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval=approval;
+ // Prior maintenance proves current process identities and the exact scoped grant.
+ const scope={hostname:'abit-dev-linux'};
+ f.prior={phase:'verified',runId:f.ids.priorRun,commit:f.ids.priorCommit,testExitCode:0,testSummary:{fail:0},verifyCurrentAdRequested:true,linuxAccessGrant:{phase:'verified',servicesRestored:true,unrelatedServicesUnchanged:true,retainedJobPreserved:true,scope}};
+ f.shellMaintenance={stage:'verified',grant:{phase:'device_access_verified',scope},after:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.shellMaintenance.after.gateway.MainPID='changed';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_LINUX_MAINTENANCE_RECEIPT_MISMATCH'});
+});

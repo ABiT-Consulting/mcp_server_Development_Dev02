@@ -5,9 +5,11 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import { WebSocketServer } from 'ws';
 import { MeshClient, MeshClientError, loginMesh } from '../src/abit-mesh-client.mjs';
-import { renderDeviceNodeCommand } from '../src/abit-command-envelope.mjs';
+import { renderDeviceNodeCommand, buildCommandEnvelope } from '../src/abit-command-envelope.mjs';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const nodeId = user => 'node//' + user + '-device';
@@ -332,13 +334,13 @@ test('invited account creation accepts twelve characters and rejects eleven befo
   assert.equal(created.length, 2);
 });
 
-test('PowerShell frames terminate stdin blocks and preserve commands for every other shell', async t => {
+test('PowerShell framing and explicit Bash wrapping preserve shell semantics', async t => {
   const mesh = await fakeMesh(t), client = mesh.client();
   const command = "& {\nWrite-Output 'synthetic framing probe'\n}";
   for (const shell of ['powershell', 'auto', 'cmd', 'sh', 'bash']) {
     await client.runCommand({ deviceId: nodeId('alice'), command, shell });
     const sent = mesh.counts.received.at(-1);
-    assert.equal(sent.cmds, shell === 'powershell' ? command + '\r\n\r\n' : command);
+    assert.equal(sent.cmds, shell === 'powershell' ? command + '\r\n\r\n' : shell === 'bash' ? '/bin/bash -c ' + "'" + command.replaceAll("'", "'\\''") + "'" : command);
     assert.deepEqual(sent.nodeids, [nodeId('alice')]);
     assert.equal(sent.reply, true);
     assert.equal(sent.runAsUser, 0);
@@ -406,4 +408,39 @@ test('native PowerShell executes the device envelope with MeshAgent suffix and o
   assert.equal(stderr, '');
   assert.equal(result.output.trim(), marker);
   assert.equal(mesh.counts.commands, 1);
+});
+
+test('Linux Bash request survives the actual MeshAgent POSIX sh stdin framing', {skip:process.platform!=='linux'}, async t=>{
+  const mesh=await fakeMesh(t),client=mesh.client();
+  const cmd=`value="hello 'quoted'"; [[ "$value" == "hello 'quoted'" ]] && printf '%s\n' "$value"; printf '%s\n' '$HOME \`literal\`'`;
+  await client.runCommand({deviceId:nodeId('alice'),command:cmd,shell:'bash'});
+  const wire=mesh.counts.received.at(-1).cmds;
+  const proc=spawn('/bin/sh',[],{stdio:['pipe','pipe','pipe']});
+  let out='',err='';proc.stdout.on('data',d=>out+=d);proc.stderr.on('data',d=>err+=d);
+  proc.stdin.end(wire+'\nexit\n');const [code]=await once(proc,'close');
+  assert.equal(code,0);assert.equal(err,'');assert.equal(out,"hello 'quoted'\n$HOME \`literal\`\n");
+});
+test('Bash quote expansion is bounded before dispatch',async t=>{
+ const mesh=await fakeMesh(t),client=mesh.client();
+ await assert.rejects(client.runCommand({deviceId:nodeId('alice'),command:"'".repeat(20000),shell:'bash'}),{code:'INVALID_ARGUMENT'});
+ assert.equal(mesh.counts.controls,0);
+});
+
+test('real MeshAgent shell framing executes staged Linux envelope and durable receipt', {skip:process.platform!=='linux',timeout:25000}, async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'abit-mesh-bash-'));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ const mesh=await fakeMesh(t),client=mesh.client(),job=buildCommandEnvelope({jobId:'linux-shell-transport-fixture',command:"printf '%s\n' 'linux-command-verified'",platform:'linux',shell:'bash',journalDirectory:root,staged:true,detached:true,timeoutMs:5000});
+ const execute=async script=>{
+  await client.runCommand({deviceId:nodeId('alice'),command:script,shell:'bash'});
+  const proc=spawn('/bin/sh',[],{stdio:['pipe','pipe','pipe']});let output='';
+  proc.stdout.on('data',d=>output+=d);proc.stderr.on('data',d=>output+=d);
+  proc.stdin.end(mesh.counts.received.at(-1).cmds+'\nexit\n');await once(proc,'close');return output;
+ };
+ const prep=job.parsePrepare(await execute(job.prepareCommand));assert.equal(prep.status,'prepared');
+ for(const f of job.stagedFiles)await fs.writeFile(prep.files.find(x=>x.kind===f.kind).path,f.content,{mode:0o600});
+ assert.equal(job.parsePrepare(await execute(job.prepareCommand)).status,'prepared');
+ const launch=job.parse(await execute(job.command));assert.ok(['running','completed'].includes(launch.status));
+ let receipt=launch;
+ for(let i=0;i<30&&receipt.status==='running';i++){await pause(100);receipt=job.parse(await execute(job.statusCommand));}
+ assert.equal(receipt.status,'completed');assert.equal(receipt.exitCode,0);assert.match(receipt.output,/linux-command-verified/);
 });

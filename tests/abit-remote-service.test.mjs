@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {RemoteJobStore} from '../src/abit-remote-jobs.mjs';
-import {RemoteService} from '../src/abit-remote-service.mjs';
+import {RemoteService,approvedLinuxPrelaunchMissing} from '../src/abit-remote-service.mjs';
 
 async function until(fn,timeout=3000){const until=Date.now()+timeout;while(Date.now()<until){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,10));}throw new Error('Timed out waiting for fixture');}
 function fixture({staged=false}={}){
@@ -285,4 +285,14 @@ test('legacy rejection normalization permits only receipt inspection and never r
     assert.equal((await f.service.reconcileJob(f.ctx,job.jobId)).state,'completed');
     assert.equal(f.launches.length,0);
   }finally{await f.close();}
+});
+
+test('only exact approved Linux acceptance job can close on fresh missing receipt with no dispatch',()=>{
+ const ctx={userId:'user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117'};
+ const job={jobId:'7da1f93b-35ef-4344-8b6c-ffcdacea501a',deviceId:'node/console/CQ96Xslzn8wJfOpwMwGJaYvl5Y5gEb464yh1Yfu4i3tnYo59PqSnFCjj9Yb$6OlP',requestId:'linux-ad-grant-11317-hostname-verify',kind:'shell',state:'outcome_unknown',result:{originalCommandDispatchAttempted:false}};
+ const parameters={platform:'linux'},result={schema:1,jobId:job.jobId,originalCommandDispatchAttempted:false,status:'outcome_unknown',code:'NOT_FOUND',exitCode:null,startedAt:null,finishedAt:null};
+ assert.equal(approvedLinuxPrelaunchMissing(ctx,job,parameters,result),true);
+ for(const patch of [{originalCommandDispatchAttempted:true},{code:'NO_RESULT'},{startedAt:'time'},{jobId:'other'},{status:'running'}]) assert.equal(approvedLinuxPrelaunchMissing(ctx,job,parameters,{...result,...patch}),false);
+ for(const patch of [{jobId:'other'},{kind:'file_write'},{result:{}},{result:{originalCommandDispatchAttempted:true}}])assert.equal(approvedLinuxPrelaunchMissing(ctx,{...job,...patch},parameters,result),false);
+ assert.equal(approvedLinuxPrelaunchMissing({userId:'other'},job,parameters,result),false);
 });

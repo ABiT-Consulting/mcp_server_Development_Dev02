@@ -301,7 +301,11 @@ export class MeshClient {
     if (!Object.hasOwn(types, shell) || ![0, 1, 2].includes(runAsUser)) throw fail('INVALID_ARGUMENT', 'Invalid shell or execution account mode.');
     // MeshAgent keeps PowerShell -Command - stdin open and appends its own exit.
     // End the script block with a blank line before that appended command.
-    const cmds = shell === 'powershell' ? command + '\r\n\r\n' : command;
+    // MeshAgent type 3 always starts /bin/sh (dash on Ubuntu), even for
+    // explicit Bash requests. Quote the complete script as one Bash argument.
+    // The outer POSIX shell cannot interpolate or execute its contents.
+    const cmds = shell === 'powershell' ? command + '\r\n\r\n' :
+      shell === 'bash' ? '/bin/bash -c ' + "'" + command.replaceAll("'", "'\\''") + "'" : command;
     if (Buffer.byteLength(cmds) > 65535) throw fail('INVALID_ARGUMENT', 'Command including its stdin terminator must not exceed 65535 bytes.');
     const timeout = integer(timeoutMs, this.#timeout, 3600000, 'timeout');
     return locked(commandLocks, this.#base.href + deviceId, () => this.#request({

@@ -18,6 +18,18 @@ function inspectionResult(result, phase, attempted) {
   // A rejected status/cancel helper has not proved the original command's outcome.
   return { ...result, ...(result.status === 'rejected' ? { status: 'outcome_unknown', inspectionStatus: 'rejected' } : {}), ...dispatchEvidence(phase, attempted) };
 }
+// Exact approved read-only Linux acceptance attempt. A fresh target NOT_FOUND
+// plus persisted pre-launch evidence permits closing only this job, never replay.
+export function approvedLinuxPrelaunchMissing(ctx,job,parameters,result) {
+  return ctx.userId==='user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117' &&
+    job.jobId==='7da1f93b-35ef-4344-8b6c-ffcdacea501a' &&
+    job.deviceId==='node/console/CQ96Xslzn8wJfOpwMwGJaYvl5Y5gEb464yh1Yfu4i3tnYo59PqSnFCjj9Yb$6OlP' &&
+    job.requestId==='linux-ad-grant-11317-hostname-verify' && job.kind==='shell' && job.state==='outcome_unknown' &&
+    job.result?.originalCommandDispatchAttempted===false && parameters.platform==='linux' &&
+    result.schema===1 && result.jobId===job.jobId && result.originalCommandDispatchAttempted===false &&
+    result.status==='outcome_unknown' && result.code==='NOT_FOUND' && result.exitCode===null &&
+    result.startedAt===null && result.finishedAt===null;
+}
 export function inferPlatform(device) {
   const description = String(device.osdesc || device.os || '').toLowerCase();
   if (description.includes('windows') || [3, 4, 43, 44].includes(device.agent?.id)) return 'win32';
@@ -199,6 +211,9 @@ export class RemoteService {
         const current=this.jobs.get(ctx.userId,jobId);
         if(current.terminal)return current;
         const result = inspectionResult(envelope.parse(response.output),'status',current.result?.originalCommandDispatchAttempted);
+        if (approvedLinuxPrelaunchMissing(ctx,current,parameters,result)) {
+          return this.jobs.transition(ctx.userId,jobId,'rejected',{...result,status:'rejected',code:'VERIFIED_NEVER_DISPATCHED',receiptInspectionCode:'NOT_FOUND',message:'Original command was never dispatched and the target confirmed no receipt. No replay.'});
+        }
         let state = ['completed','failed','timed_out','cancelled','running','cancel_requested'].includes(result.status)?result.status:'outcome_unknown';
         if(current.state==='cancel_requested'&&state==='running')state='cancel_requested';
         return this.jobs.transition(ctx.userId,jobId,state,result);

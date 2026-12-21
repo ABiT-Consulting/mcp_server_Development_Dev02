@@ -46,11 +46,16 @@ def main():
     saved={}
     for u in UNITS:
         p=UNIT_ROOT/u; b=UNIT_ROOT/(u+'.linux-grant-'+runid+'.bak')
-        need(before[u]['FragmentPath']==str(p) and p.is_file() and not p.is_symlink() and not os.path.lexists(b),'UNIT_PATH_MISMATCH')
-        st=p.lstat();need(st.st_uid==os.getuid() and stat.S_ISREG(st.st_mode),'UNIT_OWNERSHIP_MISMATCH')
-        saved[u]=(p,b,digest(p),st.st_mode&0o777)
+        print(json.dumps({'unit':u,'fragment':before[u]['FragmentPath'],'expected':str(p),'entryExists':os.path.lexists(p),'isFile':p.is_file(),'isSymlink':p.is_symlink(),'linkTarget':os.readlink(p) if p.is_symlink() else None,'backupExists':os.path.lexists(b)}),flush=True)
+        need(before[u]['FragmentPath']==str(p) and p.is_file() and not os.path.lexists(b),'UNIT_PATH_MISMATCH')
+        st=p.lstat();need(st.st_uid==os.getuid() and (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)),'UNIT_OWNERSHIP_MISMATCH')
+        link=os.readlink(p) if p.is_symlink() else None
+        if link is not None:
+            target=p.resolve()
+            need(target.name==u and (RUNTIME in target.parents or UNIT_ROOT in target.parents or REPO in target.parents) and target.is_file() and target.stat().st_uid==os.getuid(),'UNIT_LINK_TARGET_MISMATCH')
+        saved[u]=(p,b,digest(p),st.st_mode&0o777,link)
     marker=RUNTIME/('ar-linux-access-service-'+runid+'.json')
-    record={'stage':'prepared','planSHA256':plan['planSHA256'],'before':before,'units':{u:{'path':str(p),'backup':str(b),'sha256':h,'mode':m} for u,(p,b,h,m) in saved.items()}}
+    record={'stage':'prepared','planSHA256':plan['planSHA256'],'before':before,'units':{u:{'path':str(p),'backup':str(b),'sha256':h,'mode':m,'link':link} for u,(p,b,h,m,link) in saved.items()}}
     def persist():
         tmp=marker.with_suffix('.next')
         with tmp.open('x') as f:
@@ -63,8 +68,8 @@ def main():
         job_check()
         stopped=True
         sc('stop',*UNITS)
-        for u,(p,b,h,m) in saved.items():
-            need(digest(p)==h and not os.path.lexists(b),'UNIT_CHANGED')
+        for u,(p,b,h,m,link) in saved.items():
+            need(digest(p)==h and (os.readlink(p) if p.is_symlink() else None)==link and not os.path.lexists(b),'UNIT_CHANGED')
             os.rename(p,b);os.symlink('/dev/null',p)
         sc('daemon-reload')
         record['stage']='isolated';persist()
@@ -79,14 +84,14 @@ def main():
         if stopped:
             # Restore both exact original service files even on failure.
             restored=[]; restore_errors=[]
-            for u,(p,b,h,m) in saved.items():
+            for u,(p,b,h,m,link) in saved.items():
                 try:
-                    if b.exists():
-                        need(digest(b)==h and (b.stat().st_mode&0o777)==m,'UNIT_BACKUP_CHANGED')
+                    if os.path.lexists(b):
+                        need(digest(b)==h and (b.lstat().st_mode&0o777)==m and (os.readlink(b) if b.is_symlink() else None)==link,'UNIT_BACKUP_CHANGED')
                         if p.is_symlink() and os.readlink(p)=='/dev/null': p.unlink()
                         need(not os.path.lexists(p),'UNIT_RESTORE_CONFLICT')
                         os.rename(b,p)
-                    need(p.is_file() and not p.is_symlink() and digest(p)==h,'UNIT_RESTORE_FAILED')
+                    need(p.is_file() and (os.readlink(p) if p.is_symlink() else None)==link and digest(p)==h,'UNIT_RESTORE_FAILED')
                     restored.append(u)
                 except BaseException: restore_errors.append(u)
             sc('daemon-reload')

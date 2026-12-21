@@ -74,6 +74,17 @@ jobs:
   cancelTimeoutInMinutes: 2
   steps:
   - checkout: none
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261221-attended-audited-hold') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested private candidate (11323)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11323'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
   - bash: |
       set -euo pipefail
       python3 - <<'PY'
@@ -267,6 +278,13 @@ jobs:
               'retainedGatewayActivationRequested': release_retained == 'true', 'retainedGatewayApproval': gateway_approval,
               'unrelatedUntrackedFilesPreserved': True
           }
+          if gateway_approval == 'chat-20261221-attended-audited-hold':
+              artifact = Path(os.environ['ATTENDED_ARTIFACT_PATH'])
+              exe = artifact / 'ABiT.Remote.Client.exe'
+              sha = (artifact / 'SHA256SUMS').read_text().strip()
+              match = re.fullmatch(r'([a-f0-9]{64})  ABiT.Remote.Client.exe', sha)
+              require(match and exe.stat().st_size <= 134217728 and file_hash(exe) == match[1], 'ATTENDED_ARTIFACT_HASH_MISMATCH')
+              record['attendedArtifact'] = {'run':'11323','sha256':match[1],'bytes':exe.stat().st_size}
           descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
           os.close(descriptor)
           atomic_record()
@@ -458,6 +476,7 @@ jobs:
       AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}
       LINUX_ACCESS_APPROVAL: ${{ parameters.linuxAccessApproval }}
+      ATTENDED_ARTIFACT_PATH: $(Pipeline.Workspace)/attended-$(Build.BuildId)
       CI_RUN_ID: $(Build.BuildId)
       GIT_TERMINAL_PROMPT: '0'
       PLAYWRIGHT_BROWSERS_PATH: /srv/abit-dev-linux/.cache/ms-playwright

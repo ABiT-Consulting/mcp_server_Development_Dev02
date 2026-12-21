@@ -266,6 +266,15 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     publicUrl,runtimeDirectory:process.env.ABIT_RUNTIME_DIR,meshConfigPath:process.env.ABIT_MESH_CONFIG,
     googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,entra,ad,adGoogleMigration,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
   }):undefined;
+  // Only release automation may create this private manifest; absent means no attended release.
+  const manifestPath=path.join(process.env.ABIT_RUNTIME_DIR||path.join(process.cwd(),'.runtime','abit-remote'),'attended-release.json');
+  let attendedRelease;
+  if(existsSync(manifestPath)){
+    const st=lstatSync(manifestPath);
+    if(!st.isFile()||st.isSymbolicLink()||realpathSync(manifestPath)!==manifestPath||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size>4096)throw new Error('Invalid private attended release manifest');
+    attendedRelease=JSON.parse(readFileSync(manifestPath,'utf8'));
+    if(attendedRelease?.schema!==1||!Array.isArray(attendedRelease.operators)||!attendedRelease.operators.length||!attendedRelease.operators.every(id=>/^user\/console\/~ad:S-[0-9-]+$/.test(id))||! /^[a-f0-9]{64}$/.test(attendedRelease.sha256))throw new Error('Invalid attended release profile');
+  }
   const platform=createRemotePlatform({
     publicUrl,devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
@@ -273,9 +282,9 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
     googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,ad,adGoogleMigration,
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
-    enableAttendedSupport:process.env.ABIT_ENABLE_ATTENDED_SUPPORT==='1',
-    attendedOperators:process.env.ABIT_ATTENDED_OPERATORS?JSON.parse(process.env.ABIT_ATTENDED_OPERATORS):[],
-    attendedClientSha256:process.env.ABIT_ATTENDED_CLIENT_SHA256||undefined,
+    enableAttendedSupport:!!attendedRelease||process.env.ABIT_ENABLE_ATTENDED_SUPPORT==='1',
+    attendedOperators:attendedRelease?attendedRelease.operators:(process.env.ABIT_ATTENDED_OPERATORS?JSON.parse(process.env.ABIT_ATTENDED_OPERATORS):[]),
+    attendedClientSha256:attendedRelease?.sha256||process.env.ABIT_ATTENDED_CLIENT_SHA256||undefined,
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],
     trustLoopbackProxy:process.env.ABIT_TRUST_LOOPBACK_PROXY==='true',

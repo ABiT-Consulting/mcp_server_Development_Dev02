@@ -108,6 +108,7 @@ function assertSource(expectedCommit) {
 }
 function protectedHashes() {
   const names = ['gateway.env', 'config.json', 'gateway/auth.key', 'gateway/jobs.key'];
+  for(const name of ['gateway/attended-release.json','gateway/ABiT.Remote.Client.exe'])if(fs.existsSync(path.join(RUNTIME,name)))names.push(name);
   for (const name of fs.readdirSync(RUNTIME).sort()) if (/\.(?:key|crt)$/.test(name)) names.push(name);
   return Object.fromEntries([...new Set(names)].sort().map(name => {
     const filename = path.join(RUNTIME, name);

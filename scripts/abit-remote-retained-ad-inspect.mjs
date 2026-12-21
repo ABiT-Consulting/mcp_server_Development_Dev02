@@ -40,11 +40,19 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
       shellMaintenance.stage==='verified' && priorIsAncestor===true &&
       Object.keys(baseline.services).every(u=>['Id','MainPID','ActiveState','SubState'].every(k=>baseline.services[u][k]===shellMaintenance.after?.[u]?.[k])),
       'RUNNING_LINUX_MAINTENANCE_RECEIPT_MISMATCH');
+  } else if(ci.retainedGatewayApproval===attendedApproval) {
+    requireValue(ci.retainedGatewayActivationRequested===true && ids.priorRun==='11319' &&
+      ids.priorCommit==='30e845592f6cf01432579119cc13b3159a564bd3' &&
+      prior?.schema===1 && prior.phase==='verified' && prior.candidate===ids.priorCommit &&
+      prior.ciRun===ids.priorRun && prior.protectedStateUnchanged===true &&
+      priorIsAncestor===true && same(prior.servicesAfter,baseline.services) &&
+      ci.attendedArtifact?.run==='11323' && /^[a-f0-9]{64}$/.test(ci.attendedArtifact?.sha256||''),
+      'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH');
   } else requireValue(prior?.schema === 1 && prior.phase === 'activated' && prior.sourceCommit === ids.priorCommit &&
     prior.runId === ids.priorRun && prior.provider === CURRENT_AD_CI_PROVIDER && prior.configurationChangeVerified === true &&
     priorIsAncestor === true && same(prior.servicesAfter,baseline.services),'RUNNING_RELEASE_RECEIPT_MISMATCH');
   requireValue(/^[a-f0-9]{64}$/.test(priorInstallerHash) && /^[a-f0-9]{64}$/.test(candidateInstallerHash) &&
-    (shellMaintenance ? candidateInstallerHash === priorInstallerHash : candidateInstallerHash !== priorInstallerHash) && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
+    (shellMaintenance || ci.retainedGatewayApproval===attendedApproval ? candidateInstallerHash === priorInstallerHash : candidateInstallerHash !== priorInstallerHash) && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
   return {
     status:'read_only_release_preflight_passed', candidate:ids.candidate, ciRun:ids.ciRun,
     rollbackSource:ids.priorCommit, priorActivationRun:ids.priorRun,
@@ -67,12 +75,13 @@ function git(args) {
 }
 // One explicitly approved historical uncertainty; all other unfinished jobs still block.
 const shellFixApproval='chat-20261221-linux-bash-fix-verified-job-close';
+const attendedApproval='chat-20261221-attended-audited-hold';
 const retainedUnknownApproval='chat-20261221-retain-10b3dcbc-linux-release';
 const terminalJobStates=new Set(['completed','failed','timed_out','cancelled','rejected','expired']);
 export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
   const unfinished=rows.filter(row=>!terminalJobStates.has(row.state));
   if (!unfinished.length) return null;
-  requireValue(approval===retainedUnknownApproval && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
+  requireValue([retainedUnknownApproval,attendedApproval].includes(approval) && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
   const row=unfinished[0];
   requireValue(row.id==='10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656' &&
     row.kind==='file_write' && row.state==='outcome_unknown' &&
@@ -95,7 +104,7 @@ export function validateShellFixUnfinished(rows,approval,now=Date.now()){
   return [older,{jobId:linux.id,state:linux.state,rowSHA256:sha256(JSON.stringify(linux))}];
 }
 function inspectUnfinishedJobs(ci) {
-  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval].includes(ci.retainedGatewayApproval)) {
+  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval,attendedApproval].includes(ci.retainedGatewayApproval)) {
     g.assertNoUnfinishedJobs(); return null;
   }
   const filename=path.join(g.runtime,'gateway/jobs.sqlite');
@@ -115,7 +124,7 @@ export function decodePublicCurl(output,maximumBytes) {
   return {status:Number(trailer.slice(1)),bytes:output.subarray(0,-4)};
 }
 async function fetchRetainedPublic(relative,maximumBytes=1048576) {
-  requireValue(['/health','/install/windows.ps1','/install/linux.sh','/connect'].includes(relative),'PUBLIC_PATH_NOT_APPROVED');
+  requireValue(['/health','/install/windows.ps1','/install/linux.sh','/connect','/attended/download'].includes(relative),'PUBLIC_PATH_NOT_APPROVED');
   for(let attempt=0;attempt<3;attempt++){
     const result=spawnSync('/usr/bin/curl',['--disable','--proto','=https','--connect-timeout','4','--max-time','7',
       '--max-filesize',String(maximumBytes),'--silent','--show-error','--output','-','--write-out','\n%{http_code}',g.publicOrigin+relative],
@@ -138,8 +147,14 @@ export async function inspectRetainedAdRelease(ids) {
   const stem=ids.ciRun+'-'+ids.candidate.slice(0,12);
   const ci=readReceipt('ar-ci-'+stem+'.json');
   const shellFix=ci.retainedGatewayApproval===shellFixApproval;
-  const prior=readReceipt((shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
+  const prior=readReceipt((ci.retainedGatewayApproval===attendedApproval?'ar-retained-gateway-activation-':shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
   const shellMaintenance=shellFix?readReceipt('ar-linux-access-service-'+ids.priorRun+'.json'):null;
+  if(ci.retainedGatewayApproval===attendedApproval){
+    const allowed=new Set(['ABIT_REMOTE_ATTENDED_CLIENT.md','azure-pipelines-abit-attended-client.yml','azure-pipelines-abit-remote.yml','scripts/abit-remote-activate.mjs','scripts/abit-remote-retained-ad-inspect.mjs','src/AbitRemoteClient.cs','src/AbitRemoteClient.csproj','src/AbitRemoteClient.manifest','src/abit-attended-operator.html','src/abit-attended-operator.js','src/abit-attended-support.mjs','src/abit-remote-platform.mjs','src/abit-remote-ui.html','src/abit-remote-ui.js','tests/abit-attended-support.test.mjs','tests/abit-remote-platform.test.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
+    const changes=git(['diff','--name-only',ids.priorCommit,ids.candidate]).toString('utf8').trim().split('\n');
+    requireValue(changes.length>0&&changes.every(p=>allowed.has(p)),'ATTENDED_RELEASE_SCOPE_MISMATCH');
+    requireValue(git(['diff','--name-only','7067b2b3a77de99af42828edc6f691bb74b62c6d',ids.candidate,'--','src/AbitRemoteClient.cs','src/AbitRemoteClient.csproj','src/AbitRemoteClient.manifest']).length===0,'ARTIFACT_SOURCE_MISMATCH');
+  }
   if(shellFix){
     const allowed=new Set(['src/abit-mesh-client.mjs','src/abit-remote-service.mjs','tests/abit-mesh-client.test.mjs','tests/abit-remote-service.test.mjs','scripts/abit-remote-retained-ad-inspect.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
     const changes=git(['diff','--name-only',ids.priorCommit,ids.candidate]).toString('utf8').trim().split('\n');
@@ -175,6 +190,22 @@ function stableBaseline(baseline) {
   const {services,...other}=baseline;
   return { ...other, services:Object.fromEntries(Object.entries(services).filter(([name])=>name!=='abit-remote-gateway.service')) };
 }
+function stageAttendedArtifact(ci){
+  const dir=process.env.ATTENDED_ARTIFACT_PATH;
+  requireValue(typeof dir==='string'&&path.isAbsolute(dir),'ATTENDED_ARTIFACT_PATH_REQUIRED');
+  const source=path.join(dir,'ABiT.Remote.Client.exe'), root=path.join(g.runtime,'gateway');
+  g.noLinks(source);const st=g.regularFile(source);
+  requireValue(st.size>=2&&st.size<=134217728&&g.hashFile(source)===ci.attendedArtifact.sha256,'ATTENDED_ARTIFACT_HASH_MISMATCH');
+  const exe=path.join(root,'ABiT.Remote.Client.exe'), manifest=path.join(root,'attended-release.json');
+  requireValue(!fs.existsSync(exe)&&!fs.existsSync(manifest),'ATTENDED_RELEASE_ALREADY_PRESENT');
+  const bytes=fs.readFileSync(source);
+  requireValue(bytes.subarray(0,2).toString()==='MZ','ATTENDED_ARTIFACT_INVALID');
+  const fd=fs.openSync(exe,fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW,0o600);
+  try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  // Exact current verified ABiT AD operator only. No anonymous or Google-account download.
+  g.writeRecord(manifest,{schema:1,operators:['user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117'],sha256:ci.attendedArtifact.sha256,artifactRun:'11323'},true);
+  return {'gateway/ABiT.Remote.Client.exe':g.hashFile(exe,{privateFile:true}),'gateway/attended-release.json':g.hashFile(manifest,{privateFile:true})};
+}
 async function backupDatabase(name,stem) {
   const source=path.join(g.runtime,'gateway',name+'.sqlite'), target=path.join(g.runtime,'ar-retained-'+stem+'-'+name+'.sqlite');
   g.noLinks(source); g.regularFile(source,{privateFile:true});
@@ -209,6 +240,14 @@ export async function activateRetainedGateway(ids,approval) {
     g.writeRecord(receipt,record);
     requireValue(same(captureCurrentAdCIBaseline(ids.candidate),before),'STATE_CHANGED_BEFORE_RESTART');
     requireValue(same(inspectUnfinishedJobs(ci),preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
+    let expectedAfter=before;
+    if(approval===attendedApproval){
+      const staged=stageAttendedArtifact(ci);
+      expectedAfter={...before,protectedHashes:Object.fromEntries(Object.entries({...before.protectedHashes,...staged}).sort(([a],[b])=>a<b?-1:a>b?1:0))};
+      requireValue(same(captureCurrentAdCIBaseline(ids.candidate),expectedAfter),'ATTENDED_STAGING_CHANGED_PROTECTED_STATE');
+      record.attendedArtifact={...ci.attendedArtifact,staged,operatorOnly:true};
+      g.writeRecord(receipt,record);
+    }
     record.activationAttempted=true; record.phase='gateway_restart_requested'; g.writeRecord(receipt,record);
     const result=g.systemctl(['restart','abit-remote-gateway.service'],{timeout:25000,allowFailure:true});
     requireValue(!result.error && result.status===0,'GATEWAY_RESTART_OUTCOME_UNVERIFIED');
@@ -220,12 +259,17 @@ export async function activateRetainedGateway(ids,approval) {
         health=await retainedHealth(); break;
       } catch(error) { if(attempt===9)throw error; await delay(1000); }
     }
-    requireValue(same(stableBaseline(after),stableBaseline(before)),'UNRELATED_RELEASE_STATE_CHANGED');
+    requireValue(same(stableBaseline(after),stableBaseline(expectedAfter)),'UNRELATED_RELEASE_STATE_CHANGED');
     const win=await fetchRetainedPublic('/install/windows.ps1',262144),linux=await fetchRetainedPublic('/install/linux.sh',262144),connect=await fetchRetainedPublic('/connect');
     requireValue(win.status===200 && sha256(win.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-windows.ps1'])),'WINDOWS_INSTALLER_MISMATCH');
     requireValue(linux.status===200 && sha256(linux.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-linux.sh'])),'LINUX_INSTALLER_MISMATCH');
     requireValue(connect.status===200 && connect.bytes.toString('utf8').includes('linuxInstallCommand'),'LINUX_CONNECT_PAGE_MISSING');
     requireValue(same(inspectUnfinishedJobs(ci),preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
+    if(approval===attendedApproval){
+      const denied=await fetchRetainedPublic('/attended/download',65536);
+      requireValue(denied.status===401,'ANONYMOUS_ATTENDED_DOWNLOAD_NOT_DENIED');
+      record.anonymousDownloadDenied=true;
+    }
     record={...record,phase:'verified',verifiedAt:new Date().toISOString(),servicesBefore:before.services,servicesAfter:after.services,health,linuxInstallerSHA256:sha256(linux.bytes),windowsInstallerSHA256:sha256(win.bytes),protectedStateUnchanged:true};
     g.writeRecord(receipt,record);
     return {phase:'verified',candidate:ids.candidate,ciRun:ids.ciRun,rollbackSource:ids.priorCommit,linuxInstaller:'HTTP 200; source hash matches',windowsInstaller:'HTTP 200; source hash matches',health:health.status,backupsVerified:true,protectedStateUnchanged:true,retainedUnknown:preflight.retainedUnknown};

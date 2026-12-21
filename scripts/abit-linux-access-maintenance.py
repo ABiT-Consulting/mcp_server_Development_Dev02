@@ -16,7 +16,13 @@ def need(v,code):
     if not v: raise RuntimeError(code)
 def run(args,timeout=40):
     r=subprocess.run(args,cwd=REPO,timeout=timeout,capture_output=True,text=True)
-    need(r.returncode==0,'COMMAND_FAILED_'+pathlib.Path(args[0]).name.upper().replace('-','_'))
+    if r.returncode!=0:
+        if args[0]==NODE:
+            try:
+                code=json.loads(r.stderr.strip().splitlines()[-1]).get('code','')
+                if re.fullmatch('[A-Z0-9_]{3,100}',code): raise RuntimeError(code)
+            except (ValueError,IndexError,AttributeError): pass
+        raise RuntimeError('COMMAND_FAILED_'+pathlib.Path(args[0]).name.upper().replace('-','_'))
     return r.stdout.strip()
 def sc(*args): return run(['systemctl','--user',*args])
 def props(unit):
@@ -72,7 +78,7 @@ def main():
             need(digest(p)==h and (os.readlink(p) if p.is_symlink() else None)==link and not os.path.lexists(b),'UNIT_CHANGED')
             os.rename(p,b);os.symlink('/dev/null',p)
         sc('daemon-reload')
-        record['stage']='isolated';persist()
+        record['stage']='isolated';record['isolated']={u:props(u) for u in UNITS};persist()
         applied=json.loads(run(cmd+['--apply']+args+reviewed+['--approval-reference',approval],timeout=120))
         need(applied.get('phase')=='committed_verified','GRANT_NOT_COMMITTED_VERIFIED')
         verified=json.loads(run(cmd+['--verify']+args+reviewed,timeout=90))

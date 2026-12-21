@@ -27,6 +27,15 @@ parameters:
   type: string
   default: ''
 
+- name: activateRetainedAdGateway
+  displayName: Activate verified gateway source while retaining current AD/Mesh configuration
+  type: boolean
+  default: false
+- name: retainedAdGatewayApproval
+  displayName: Explicit approval reference for gateway-only rollout
+  type: string
+  default: ''
+
 - name: activateAd
   displayName: Activate the explicitly approved direct AD transition
   type: boolean
@@ -79,6 +88,8 @@ jobs:
       verify_current_ad = os.environ.get('VERIFY_CURRENT_AD', '').lower()
       retained_prior_commit = os.environ.get('RETAINED_AD_PRIOR_COMMIT', '')
       retained_prior_run = os.environ.get('RETAINED_AD_PRIOR_RUN', '')
+      release_retained = os.environ.get('ACTIVATE_RETAINED_AD_GATEWAY', '').lower()
+      gateway_approval = os.environ.get('RETAINED_AD_GATEWAY_APPROVAL', '')
       ad_approval = os.environ.get('AD_APPROVAL_REFERENCE', '')
       ad_plan_hash = os.environ.get('AD_REVIEWED_PLAN_SHA256', '')
       ad_activation_run = os.environ.get('AD_ACTIVATION_RUN_ID', '')
@@ -152,6 +163,14 @@ jobs:
           return value
       os.umask(0o077)
       try:
+          require(release_retained in ('true','false'), 'GATEWAY_RELEASE_PARAMETER_INVALID')
+          if release_retained == 'true':
+              require(verify_current_ad == 'true' and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false'
+                      and retained_prior_commit and retained_prior_run
+                      and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{5,127}', gateway_approval) is not None,
+                      'RETAINED_GATEWAY_APPROVAL_REQUIRED')
+          else:
+              require(gateway_approval == '', 'UNUSED_GATEWAY_APPROVAL')
           require(re.fullmatch('[a-f0-9]{40}', expected) is not None, 'EXACT_REVIEWED_COMMIT_REQUIRED')
           require(re.fullmatch('[0-9]{1,16}', run_id) is not None, 'BUILD_ID_REQUIRED')
           require(deploy in ('true', 'false'), 'DEPLOY_PARAMETER_INVALID')
@@ -237,6 +256,7 @@ jobs:
               'testFiles': tests, 'baseline': baseline, 'deployBrandingRequested': deploy == 'true',
               'activateAdRequested': activate_ad == 'true',
               'verifyCurrentAdRequested': verify_current_ad == 'true',
+              'retainedGatewayActivationRequested': release_retained == 'true', 'retainedGatewayApproval': gateway_approval,
               'unrelatedUntrackedFilesPreserved': True
           }
           descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -368,6 +388,18 @@ jobs:
           print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated,
                             'adActivated': ad_activated, 'verifyCurrentAd': verify_current_ad == 'true',
                             'provider': 'ad-with-existing-google-transition' if ad_activated else baseline['provider']}), flush=True)
+          if release_retained == 'true':
+              rollout = run([node, 'scripts/abit-remote-retained-ad-inspect.mjs', expected, run_id,
+                             retained_prior_commit, retained_prior_run, '--activate-gateway', gateway_approval],
+                            check=False, timeout=180)
+              if rollout.stdout.strip():
+                  print(rollout.stdout.strip(), flush=True)
+              require(rollout.returncode == 0, 'RETAINED_GATEWAY_ACTIVATION_NOT_VERIFIED')
+              outcome = json.loads(rollout.stdout)
+              require(outcome.get('phase') == 'verified' and outcome.get('candidate') == expected,
+                      'RETAINED_GATEWAY_ACTIVATION_RESULT_INVALID')
+              record['retainedGatewayActivation'] = outcome
+              atomic_record()
       except Exception as error:
           code = str(error) if isinstance(error, GateError) else type(error).__name__
           if record is not None:
@@ -390,6 +422,8 @@ jobs:
       VERIFY_CURRENT_AD: ${{ parameters.verifyCurrentAd }}
       RETAINED_AD_PRIOR_COMMIT: ${{ parameters.retainedAdPriorCommit }}
       RETAINED_AD_PRIOR_RUN: ${{ parameters.retainedAdPriorRun }}
+      ACTIVATE_RETAINED_AD_GATEWAY: ${{ parameters.activateRetainedAdGateway }}
+      RETAINED_AD_GATEWAY_APPROVAL: ${{ parameters.retainedAdGatewayApproval }}
       AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
       AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}

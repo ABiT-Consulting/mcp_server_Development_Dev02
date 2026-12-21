@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { captureCurrentAdCIBaseline, CURRENT_AD_CI_PROVIDER, releaseGuards as g } from './abit-remote-activate.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -76,13 +78,89 @@ export async function inspectRetainedAdRelease(ids) {
   return {...result,health:health.status};
 }
 
+// Separate activation contract: read-only inspection remains the default.
+export function validateGatewayApproval(ci,approval,ids) {
+  requireValue(typeof approval==='string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$/.test(approval) &&
+    ci?.retainedGatewayActivationRequested === true && ci.retainedGatewayApproval === approval &&
+    ci.commit===ids.candidate && ci.runId===ids.ciRun && ci.retainedAdInspection?.status==='read_only_release_preflight_passed' &&
+    ci.retainedAdInspection?.rollbackSource===ids.priorCommit && ci.retainedAdInspection?.priorActivationRun===ids.priorRun,
+    'EXACT_RETAINED_GATEWAY_APPROVAL_REQUIRED');
+}
+function stableBaseline(baseline) {
+  const {services,...other}=baseline;
+  return { ...other, services:Object.fromEntries(Object.entries(services).filter(([name])=>name!=='abit-remote-gateway.service')) };
+}
+async function backupDatabase(name,stem) {
+  const source=path.join(g.runtime,'gateway',name+'.sqlite'), target=path.join(g.runtime,'ar-retained-'+stem+'-'+name+'.sqlite');
+  g.noLinks(source); g.regularFile(source,{privateFile:true});
+  const fd=fs.openSync(target,fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW|fs.constants.O_WRONLY,0o600);
+  fs.closeSync(fd);
+  const db=new DatabaseSync(source,{readOnly:true});
+  try { await backup(db,target); } finally { db.close(); }
+  g.noLinks(target); g.regularFile(target,{privateFile:true});
+  const copy=new DatabaseSync(target,{readOnly:true});
+  try { requireValue(copy.prepare('PRAGMA quick_check').all().every(row=>Object.values(row)[0]==='ok'),'DATABASE_BACKUP_INTEGRITY_FAILED'); }
+  finally { copy.close(); }
+  return {file:path.basename(target),sha256:g.hashFile(target,{privateFile:true}),bytes:fs.statSync(target).size};
+}
+export async function activateRetainedGateway(ids,approval) {
+  assertIdentifiers(ids);
+  const stem=ids.ciRun+'-'+ids.candidate.slice(0,12);
+  const ci=readReceipt('ar-ci-'+stem+'.json');
+  validateGatewayApproval(ci,approval,ids);
+  const preflight=await inspectRetainedAdRelease(ids);
+  const before=captureCurrentAdCIBaseline(ids.candidate);
+  requireValue(same(before,ci.baseline),'STATE_CHANGED_AFTER_CI');
+  const lockPath=path.join(g.runtime,'ar-retained-gateway-activation.lock');
+  const lock=fs.openSync(lockPath,fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW,0o600);
+  const receipt=path.join(g.runtime,'ar-retained-gateway-activation-'+stem+'.json');
+  let record={schema:1,phase:'preflight',candidate:ids.candidate,ciRun:ids.ciRun,rollbackSource:ids.priorCommit,priorActivationRun:ids.priorRun,approval,activationAttempted:false,preflight};
+  let created=false;
+  try {
+    g.writeRecord(receipt,record,true); created=true;
+    // Online consistent backups, for recovery evidence only. No production database restore.
+    record.backups=[await backupDatabase('auth',stem),await backupDatabase('jobs',stem)];
+    record.rollbackInstructions=['Exact prior runtime source is retained in Git history. If activation fails, reconcile service state and prepare a reviewed forward rollback commit restoring prior gateway source; preserve additive database tables and all grants, device IDs, keys and configuration. Never restore these snapshots automatically or replay a remote job.'];
+    g.writeRecord(receipt,record);
+    requireValue(same(captureCurrentAdCIBaseline(ids.candidate),before),'STATE_CHANGED_BEFORE_RESTART');
+    g.assertNoUnfinishedJobs();
+    record.activationAttempted=true; record.phase='gateway_restart_requested'; g.writeRecord(receipt,record);
+    const result=g.systemctl(['restart','abit-remote-gateway.service'],{timeout:25000,allowFailure:true});
+    requireValue(!result.error && result.status===0,'GATEWAY_RESTART_OUTCOME_UNVERIFIED');
+    let after, health;
+    for (let attempt=0;attempt<10;attempt++) {
+      try {
+        after=captureCurrentAdCIBaseline(ids.candidate);
+        requireValue(after.services['abit-remote-gateway.service'].MainPID!==before.services['abit-remote-gateway.service'].MainPID,'GATEWAY_PID_UNCHANGED');
+        health=await g.health(); break;
+      } catch(error) { if(attempt===9)throw error; await delay(1000); }
+    }
+    requireValue(same(stableBaseline(after),stableBaseline(before)),'UNRELATED_RELEASE_STATE_CHANGED');
+    const win=await g.fetchPublic('/install/windows.ps1',262144),linux=await g.fetchPublic('/install/linux.sh',262144),connect=await g.fetchPublic('/connect');
+    requireValue(win.status===200 && sha256(win.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-windows.ps1'])),'WINDOWS_INSTALLER_MISMATCH');
+    requireValue(linux.status===200 && sha256(linux.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-linux.sh'])),'LINUX_INSTALLER_MISMATCH');
+    requireValue(connect.status===200 && connect.bytes.toString('utf8').includes('linuxInstallCommand'),'LINUX_CONNECT_PAGE_MISSING');
+    record={...record,phase:'verified',verifiedAt:new Date().toISOString(),servicesBefore:before.services,servicesAfter:after.services,health,linuxInstallerSHA256:sha256(linux.bytes),windowsInstallerSHA256:sha256(win.bytes),protectedStateUnchanged:true};
+    g.writeRecord(receipt,record);
+    return {phase:'verified',candidate:ids.candidate,ciRun:ids.ciRun,rollbackSource:ids.priorCommit,linuxInstaller:'HTTP 200; source hash matches',windowsInstaller:'HTTP 200; source hash matches',health:health.status,backupsVerified:true,protectedStateUnchanged:true};
+  } catch(error) {
+    if (created) {
+      record.phase=record.activationAttempted?'activation_outcome_unverified':'preflight_failed';
+      record.failureCode=/^[A-Z0-9_]{3,100}$/.test(error.code||'')?error.code:'RETAINED_GATEWAY_ACTIVATION_ERROR';
+      g.writeRecord(receipt,record);
+    }
+    throw error;
+  } finally { fs.closeSync(lock); fs.unlinkSync(lockPath); }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    requireValue(process.argv.length === 6,'FOUR_EXACT_RELEASE_IDS_REQUIRED');
+    requireValue(process.argv.length === 6 || (process.argv.length===8 && process.argv[6]==='--activate-gateway'),'FOUR_EXACT_RELEASE_IDS_REQUIRED');
     const [candidate,ciRun,priorCommit,priorRun]=process.argv.slice(2);
-    console.log(JSON.stringify(await inspectRetainedAdRelease({candidate,ciRun,priorCommit,priorRun})));
+    const ids={candidate,ciRun,priorCommit,priorRun};
+    console.log(JSON.stringify(process.argv.length===8 ? await activateRetainedGateway(ids,process.argv[7]) : await inspectRetainedAdRelease(ids)));
   } catch(error) {
-    console.error(JSON.stringify({status:'preflight_blocked',code:/^[A-Z0-9_]{3,100}$/.test(error.code||'')?error.code:'RELEASE_PREFLIGHT_ERROR',activationAttempted:false}));
+    console.error(JSON.stringify({status:'preflight_blocked',code:/^[A-Z0-9_]{3,100}$/.test(error.code||'')?error.code:'RELEASE_PREFLIGHT_ERROR',activationAttempted:process.argv.length===8?null:false}));
     process.exitCode=1;
   }
 }

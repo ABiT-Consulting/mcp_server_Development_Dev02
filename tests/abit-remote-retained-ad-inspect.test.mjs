@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateRetainedAdPlan} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+import {validateRetainedAdPlan,validateGatewayApproval} from '../scripts/abit-remote-retained-ad-inspect.mjs';
 const fixture=()=>{
  const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
  const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
@@ -33,4 +33,12 @@ test('AD plan refuses stale activation receipts, unknown installer bytes and non
  }
  const f=fixture();f.publicInstallerHash=f.candidateInstallerHash;
  assert.throws(()=>validateRetainedAdPlan(f),{code:'PUBLIC_INSTALLER_BASELINE_MISMATCH'});
+});
+
+test('retained gateway activation requires the exact explicit approval and inspected rollback source',()=>{
+ const {ids,ci}=fixture(), approval='chat-approved-fixture';
+ Object.assign(ci,{retainedGatewayActivationRequested:true,retainedGatewayApproval:approval,retainedAdInspection:{status:'read_only_release_preflight_passed',rollbackSource:ids.priorCommit,priorActivationRun:ids.priorRun}});
+ assert.doesNotThrow(()=>validateGatewayApproval(ci,approval,ids));
+ for(const altered of [{...ci,retainedGatewayActivationRequested:false},{...ci,retainedGatewayApproval:'different'},{...ci,retainedAdInspection:{...ci.retainedAdInspection,rollbackSource:'c'.repeat(40)}}])
+  assert.throws(()=>validateGatewayApproval(altered,approval,ids),{code:'EXACT_RETAINED_GATEWAY_APPROVAL_REQUIRED'});
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateRetainedAdPlan,validateGatewayApproval,validateRetainedUnknownJobs,decodePublicCurl} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+import {validateRetainedAdPlan,validateAttendedReconciliation,validateGatewayApproval,validateRetainedUnknownJobs,decodePublicCurl} from '../scripts/abit-remote-retained-ad-inspect.mjs';
 const fixture=()=>{
  const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
  const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
@@ -116,4 +116,20 @@ test('network retry update binds exact previous release and new CI artifact',()=
  f.candidateInstallerHash=f.priorInstallerHash;
  assert.doesNotThrow(()=>validateRetainedAdPlan(f));
  f.ci.attendedArtifact.run='11325';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+});
+
+test('reconciliation accepts only the original failed transport outcome and exact independent verified state',()=>{
+ const commit='cbbddb2770543cbf988c3cb796b01af28d9ed247',hash='922447990d4193c005ab7f96c1214a59dc4c81b0689ea7ea3fdb61322be0f4fa';
+ const gateway='abit-remote-gateway.service';
+ const staged={'gateway/ABiT.Remote.Client.exe':hash,'gateway/attended-release.json':'new'};
+ const baseline={commit,protectedHashes:{'gateway/ABiT.Remote.Client.exe':'old','gateway/attended-release.json':'old','other':'same'},services:{[gateway]:{MainPID:'10',ActiveState:'active'},mesh:{MainPID:'20'}}};
+ const after={...structuredClone(baseline),protectedHashes:{...baseline.protectedHashes,...staged},services:{...baseline.services,[gateway]:{MainPID:'11',ActiveState:'active'}}};
+ const prior={schema:1,phase:'activation_outcome_unverified',failureCode:'PUBLIC_HTTPS_TRANSPORT_FAILED',activationAttempted:true,candidate:commit,ciRun:'11328',attendedArtifact:{run:'11327',sha256:hash,staged}};
+ const original={phase:'verified',runId:'11328',commit,pipelineFailureCode:'PUBLIC_HTTPS_TRANSPORT_FAILED',testExitCode:0,testSummary:{fail:0},retainedGatewayActivationRequested:true,baseline};
+ const verified={phase:'verified',runId:'11331',commit,sourceBefore:commit,remoteHeadVerified:commit,verifyCurrentAdRequested:true,retainedGatewayActivationRequested:false,deployBrandingRequested:false,activateAdRequested:false,testExitCode:0,testSummary:{pass:549,fail:0},baseline:after};
+ const current={...structuredClone(after),commit:'a'.repeat(40)};
+ assert.doesNotThrow(()=>validateAttendedReconciliation(prior,{original,verified},current));
+ for(const changed of [{...current,protectedHashes:{...current.protectedHashes,other:'changed'}},{...current,services:{...current.services,mesh:{MainPID:'21'}}}])assert.throws(()=>validateAttendedReconciliation(prior,{original,verified},changed),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
+ assert.throws(()=>validateAttendedReconciliation({...prior,phase:'verified'},{original,verified},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
+ assert.throws(()=>validateAttendedReconciliation(prior,{original,verified:{...verified,retainedGatewayActivationRequested:true}},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
 });

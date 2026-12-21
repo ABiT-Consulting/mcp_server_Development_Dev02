@@ -19,7 +19,7 @@ function assertIdentifiers(ids) {
     ids.candidate !== ids.priorCommit && ids.ciRun !== ids.priorRun,'EXACT_DISTINCT_RELEASE_IDS_REQUIRED');
 }
 
-export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor,publicInstallerHash,priorInstallerHash,candidateInstallerHash,shellMaintenance=null}) {
+export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor,publicInstallerHash,priorInstallerHash,candidateInstallerHash,shellMaintenance=null,priorReconciliation=null}) {
   assertIdentifiers(ids);
   requireValue(ci?.schema === 1 && ci.phase === 'verified' && ci.commit === ids.candidate &&
     ci.runId === ids.ciRun && ci.remoteHeadVerified === ids.candidate && ci.testExitCode === 0 &&
@@ -40,6 +40,11 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
       shellMaintenance.stage==='verified' && priorIsAncestor===true &&
       Object.keys(baseline.services).every(u=>['Id','MainPID','ActiveState','SubState'].every(k=>baseline.services[u][k]===shellMaintenance.after?.[u]?.[k])),
       'RUNNING_LINUX_MAINTENANCE_RECEIPT_MISMATCH');
+  } else if(ci.retainedGatewayApproval===attendedMonitorApproval) {
+    requireValue(ci.retainedGatewayActivationRequested===true && ids.priorRun==='11328' && ids.priorCommit==='cbbddb2770543cbf988c3cb796b01af28d9ed247' && priorIsAncestor===true &&
+      ci.attendedArtifact?.run==='11330' && ci.attendedArtifact.sha256==='f7e69faaa67cb9683bcaea9cb3fd082b8fa8ba4e91fe229c49568fc5ebde02c4' && ci.attendedArtifact.bytes===71650197,
+      'RUNNING_ATTENDED_MONITOR_SCOPE_MISMATCH');
+    validateAttendedReconciliation(prior,priorReconciliation,baseline);
   } else if(isAttendedApproval(ci.retainedGatewayApproval)) {
     requireValue(ci.retainedGatewayActivationRequested===true && ids.priorRun===attendedReleaseProfile(ci.retainedGatewayApproval).priorRun &&
       ids.priorCommit===attendedReleaseProfile(ci.retainedGatewayApproval).priorCommit &&
@@ -62,6 +67,35 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
   };
 }
 
+// A failed transport postcheck is never rewritten into success. Reconcile the exact
+// original attempt against a separately successful no-activation CI snapshot.
+export function validateAttendedReconciliation(prior,evidence,current) {
+  const code='ATTENDED_PRIOR_RECONCILIATION_MISMATCH';
+  const {original,verified}=evidence||{};
+  const commit='cbbddb2770543cbf988c3cb796b01af28d9ed247';
+  requireValue(prior?.schema===1 && prior.phase==='activation_outcome_unverified' && prior.failureCode==='PUBLIC_HTTPS_TRANSPORT_FAILED' &&
+    prior.activationAttempted===true && prior.candidate===commit && prior.ciRun==='11328' &&
+    original?.phase==='verified' && original.runId==='11328' && original.commit===commit && original.pipelineFailureCode==='PUBLIC_HTTPS_TRANSPORT_FAILED' &&
+    original.testExitCode===0 && original.testSummary?.fail===0 && original.retainedGatewayActivationRequested===true &&
+    verified?.phase==='verified' && verified.runId==='11331' && verified.commit===commit && verified.sourceBefore===commit &&
+    verified.remoteHeadVerified===commit && verified.verifyCurrentAdRequested===true && verified.retainedGatewayActivationRequested===false &&
+    verified.deployBrandingRequested===false && verified.activateAdRequested===false && verified.testExitCode===0 && verified.testSummary?.pass>0 && verified.testSummary?.fail===0 &&
+    prior.attendedArtifact?.run==='11327' && prior.attendedArtifact.sha256==='922447990d4193c005ab7f96c1214a59dc4c81b0689ea7ea3fdb61322be0f4fa',code);
+  const staged=prior.attendedArtifact.staged,old=original.baseline,after=verified.baseline;
+  requireValue(old && after && staged && Object.keys(staged).sort().join(',')==='gateway/ABiT.Remote.Client.exe,gateway/attended-release.json' &&
+    staged['gateway/ABiT.Remote.Client.exe']===prior.attendedArtifact.sha256 &&
+    same(after.protectedHashes,Object.fromEntries(Object.entries({...old.protectedHashes,...staged}).sort(([a],[b])=>a<b?-1:a>b?1:0))) &&
+    same(stableBaseline(after),stableBaseline({...old,protectedHashes:after.protectedHashes})) &&
+    after.services['abit-remote-gateway.service'].MainPID!==old.services['abit-remote-gateway.service'].MainPID &&
+    same({...after.services['abit-remote-gateway.service'],MainPID:old.services['abit-remote-gateway.service'].MainPID},old.services['abit-remote-gateway.service']) &&
+    same({...current,commit},after),code);
+}
+function readPinnedReceipt(name,expected) {
+  const filename=path.join(g.runtime,name);
+  requireValue(g.hashFile(filename,{privateFile:true})===expected,'ATTENDED_PRIOR_RECEIPT_HASH_MISMATCH');
+  return readReceipt(name);
+}
+
 function readReceipt(name) {
   const filename=path.join(g.runtime,name);
   g.noLinks(filename);
@@ -78,10 +112,12 @@ const shellFixApproval='chat-20261221-linux-bash-fix-verified-job-close';
 const attendedApproval='chat-20261221-attended-audited-hold';
 const attendedUpdateApproval='chat-20261221-attended-retry-update';
 const attendedNetworkApproval='chat-20261221-attended-network-retry';
-const isAttendedApproval=approval=>[attendedApproval,attendedUpdateApproval,attendedNetworkApproval].includes(approval);
+const attendedMonitorApproval='chat-20261221-attended-monitor-update';
+const isAttendedApproval=approval=>[attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval].includes(approval);
 const attendedReleaseProfile=approval=>({
  [attendedApproval]:{priorRun:'11319',priorCommit:'30e845592f6cf01432579119cc13b3159a564bd3',artifactRun:'11323',artifactCommit:'7067b2b3a77de99af42828edc6f691bb74b62c6d'},
  [attendedUpdateApproval]:{priorRun:'11324',priorCommit:'a32b1e244e83c3083056333597f8ea2ccba4a064',artifactRun:'11325',artifactCommit:'9e2446023b4f474e33d2e2c0f517305c54b2fc16',oldRun:'11323',oldHash:'0816c8bebef41d0bdf755fdfb69bf58512bfb2059bad1f5a3aeaef72b9991fd3'},
+ [attendedMonitorApproval]:{priorRun:'11328',priorCommit:'cbbddb2770543cbf988c3cb796b01af28d9ed247',artifactRun:'11330',artifactCommit:'b3b6c340552f0ea9251733922a586dd7d127d16b',oldRun:'11327',oldHash:'922447990d4193c005ab7f96c1214a59dc4c81b0689ea7ea3fdb61322be0f4fa'},
  [attendedNetworkApproval]:{priorRun:'11326',priorCommit:'94f96f6427b0fd94a74b0aaf71b9fb0b7f66ba12',artifactRun:'11327',artifactCommit:'a1a9a2f7d7599550ea30e8c4024f0f12754d486c',oldRun:'11325',oldHash:'a5903b4ee9ff0a4deea3585466edf604f3fc8470210af74f5b808ecd93851782'}
 })[approval];
 const retainedUnknownApproval='chat-20261221-retain-10b3dcbc-linux-release';
@@ -89,7 +125,7 @@ const terminalJobStates=new Set(['completed','failed','timed_out','cancelled','r
 export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
   const unfinished=rows.filter(row=>!terminalJobStates.has(row.state));
   if (!unfinished.length) return null;
-  requireValue([retainedUnknownApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval].includes(approval) && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
+  requireValue([retainedUnknownApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval].includes(approval) && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
   const row=unfinished[0];
   requireValue(row.id==='10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656' &&
     row.kind==='file_write' && row.state==='outcome_unknown' &&
@@ -112,7 +148,7 @@ export function validateShellFixUnfinished(rows,approval,now=Date.now()){
   return [older,{jobId:linux.id,state:linux.state,rowSHA256:sha256(JSON.stringify(linux))}];
 }
 function inspectUnfinishedJobs(ci) {
-  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval].includes(ci.retainedGatewayApproval)) {
+  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval].includes(ci.retainedGatewayApproval)) {
     g.assertNoUnfinishedJobs(); return null;
   }
   const filename=path.join(g.runtime,'gateway/jobs.sqlite');
@@ -156,6 +192,14 @@ export async function inspectRetainedAdRelease(ids) {
   const ci=readReceipt('ar-ci-'+stem+'.json');
   const shellFix=ci.retainedGatewayApproval===shellFixApproval;
   const prior=readReceipt((isAttendedApproval(ci.retainedGatewayApproval)?'ar-retained-gateway-activation-':shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
+  const priorReconciliation=ci.retainedGatewayApproval===attendedMonitorApproval?{
+    original:readPinnedReceipt('ar-ci-11328-cbbddb277054.json','a91bc970f07eb53a8a90501ec4b93dce1158125f66108e515ea0c98a5be84511'),
+    verified:readPinnedReceipt('ar-ci-11331-cbbddb277054.json','b71740b20cc8d50314406c8261458ece9753864e919c0b6a3421fe8dad540d01')
+  }:null;
+  if(priorReconciliation){
+    readPinnedReceipt('ar-retained-gateway-activation-11328-cbbddb277054.json','a59f29b864513106e99ab3eea4a839596cbf3876a4712fd82cf492e0b3995310');
+    for(const r of Object.values(priorReconciliation))requireValue(g.hashFile(path.join(g.runtime,'ar-ci-'+r.runId+'-'+r.commit.slice(0,12)+'.tap'),{privateFile:true})===r.tapSHA256,'ATTENDED_PRIOR_TAP_MISMATCH');
+  }
   const shellMaintenance=shellFix?readReceipt('ar-linux-access-service-'+ids.priorRun+'.json'):null;
   if(isAttendedApproval(ci.retainedGatewayApproval)){
     const allowed=new Set(['ABIT_REMOTE_ATTENDED_CLIENT.md','azure-pipelines-abit-attended-client.yml','azure-pipelines-abit-remote.yml','scripts/abit-remote-activate.mjs','scripts/abit-remote-retained-ad-inspect.mjs','src/AbitRemoteClient.cs','src/AbitRemoteClient.csproj','src/AbitRemoteClient.manifest','src/AbitRemoteRetry.cs','tests/AbitRemoteRetryTests.cs','tests/AbitRemoteRetryTests.csproj','src/abit-attended-operator.html','src/abit-attended-operator.js','src/abit-attended-support.mjs','src/abit-remote-platform.mjs','src/abit-remote-ui.html','src/abit-remote-ui.js','tests/abit-attended-support.test.mjs','tests/abit-remote-platform.test.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
@@ -173,6 +217,13 @@ export async function inspectRetainedAdRelease(ids) {
   const tapHash=g.hashFile(tap,{privateFile:true});
   git(['merge-base','--is-ancestor',ids.priorCommit,ids.candidate]);
   const retainedUnknown=inspectUnfinishedJobs(ci);
+  if(priorReconciliation){
+    requireValue(same(retainedUnknown,prior.preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
+    const denied=await fetchRetainedPublic('/attended/download',65536);
+    requireValue(denied.status===401,'ANONYMOUS_ATTENDED_DOWNLOAD_NOT_DENIED');
+    const linux=await fetchRetainedPublic('/install/linux.sh',262144),connect=await fetchRetainedPublic('/connect');
+    requireValue(linux.status===200&&sha256(linux.bytes)===sha256(git(['show',ids.priorCommit+':scripts/abit-connect-linux.sh']))&&connect.status===200&&connect.bytes.toString('utf8').includes('linuxInstallCommand'),'ATTENDED_PRIOR_PUBLIC_RECONCILIATION_FAILED');
+  }
   const health=await retainedHealth();
   const published=await fetchRetainedPublic('/install/windows.ps1',262144);
   requireValue(published.status === 200 && published.bytes.length > 0,'PUBLIC_INSTALLER_UNAVAILABLE');
@@ -180,10 +231,10 @@ export async function inspectRetainedAdRelease(ids) {
   const result=validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAncestor:true,
     publicInstallerHash:sha256(published.bytes),
     priorInstallerHash:sha256(git(['show',ids.priorCommit+':scripts/abit-connect-windows.ps1'])),
-    candidateInstallerHash:candidateHash,shellMaintenance});
+    candidateInstallerHash:candidateHash,shellMaintenance,priorReconciliation});
   requireValue(same(captureCurrentAdCIBaseline(ids.candidate),baseline),'BASELINE_CHANGED_DURING_READ');
   requireValue(same(inspectUnfinishedJobs(ci),retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
-  return {...result,health:health.status,retainedUnknown};
+  return {...result,health:health.status,retainedUnknown,...(priorReconciliation?{priorActivationReconciledByRun:"11331",originalActivationPhase:"activation_outcome_unverified"}:{})};
 }
 
 // Separate activation contract: read-only inspection remains the default.

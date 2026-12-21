@@ -394,7 +394,12 @@ jobs:
                             check=False, timeout=180)
               if rollout.stdout.strip():
                   print(rollout.stdout.strip(), flush=True)
-              require(rollout.returncode == 0, 'RETAINED_GATEWAY_ACTIVATION_NOT_VERIFIED')
+              if rollout.returncode != 0:
+                  try:
+                      failure = json.loads(rollout.stderr.strip().splitlines()[-1]).get('code', '')
+                  except (ValueError, AttributeError, IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'RETAINED_GATEWAY_ACTIVATION_NOT_VERIFIED')
               outcome = json.loads(rollout.stdout)
               require(outcome.get('phase') == 'verified' and outcome.get('candidate') == expected,
                       'RETAINED_GATEWAY_ACTIVATION_RESULT_INVALID')

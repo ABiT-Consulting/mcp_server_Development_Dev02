@@ -28,7 +28,7 @@ before(async () => {
   server = createServer((req, res) => {
     if (req.url === '/connect') {
       res.setHeader('Content-Type','text/html; charset=utf-8');
-      res.end(renderDeviceConnect({publicUrl:'https://mcp.example.test',principal:me,enabled:true,googleEnabled:true}));
+      res.end(renderDeviceConnect({publicUrl:'https://mcp.example.test',principal:me,enabled:true,linuxEnabled:true,googleEnabled:true}));
     } else if (req.url === '/assets/ar-logo.png') {
       res.setHeader('Content-Type','image/png');res.end(logo);
     } else if (req.url === '/assets/connect.js') {
@@ -325,6 +325,10 @@ test('server onboarding command copies correctly and remains usable on a narrow 
   await assertFits(page);
   await page.locator('#copyCommand').click();
   assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),command);
+  const linuxCommand=await page.locator('#linuxInstallCommand').inputValue();
+  assert.match(linuxCommand,/https:\/\/mcp.example.test\/install\/linux.sh/);
+  await page.locator('#linuxCopyCommand').click();
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),linuxCommand);
   await page.setViewportSize({width:1440,height:960});
   await assertFits(page);
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);

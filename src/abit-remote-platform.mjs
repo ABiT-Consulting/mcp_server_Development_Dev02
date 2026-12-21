@@ -158,7 +158,7 @@ export function createRemotePlatform(options={}){
     app.get('/connect',async(req,res)=>{
       const principal=await authenticateDashboard(req);
       res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
-      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing)}));
+      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),linuxEnabled:Boolean(pairingRelease?.linuxInstaller&&auth.devicePairing)}));
     });
     for(const [route,filename,key] of [
       ['/install/windows.ps1','abit-connect-windows.ps1','installer'],
@@ -166,6 +166,10 @@ export function createRemotePlatform(options={}){
     ])app.get(route,(_req,res)=>{
       if(!pairingRelease||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
       res.set('Content-Disposition','attachment; filename="'+filename+'"').type('text/plain').send(pairingRelease[key]);
+    });
+    app.get('/install/linux.sh',(_req,res)=>{
+      if(!pairingRelease?.linuxInstaller||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
+      res.set('Content-Disposition','attachment; filename="abit-connect-linux.sh"').type('text/plain').send(pairingRelease.linuxInstaller);
     });
     app.get(WINDOWS_NODE_ARCHIVE.route,(req,res)=>{
       if(req.originalUrl!==WINDOWS_NODE_ARCHIVE.route||!pairingRelease||!auth.devicePairing||!nodeArchiveBytes)return res.status(404).json({error:{code:'NODE_ARCHIVE_UNAVAILABLE'}});

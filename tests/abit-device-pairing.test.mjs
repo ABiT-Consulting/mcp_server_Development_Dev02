@@ -18,6 +18,8 @@ function fixture(t, options = {}) {
   let now = 1700000000, groupCount = 0, onlineCount = 0;
   const key = randomBytes(32), agent = Buffer.alloc(1024, 4); agent.writeUInt16LE(0x5a4d, 0);
   const agentPath = path.join(root, 'agent.exe'); fs.writeFileSync(agentPath, agent);
+  const linuxAgent = Buffer.alloc(1024, 4); linuxAgent.set([0x7f,0x45,0x4c,0x46,2,1]); linuxAgent.writeUInt16LE(62,18);
+  const linuxPath = path.join(root,'agent-linux'); fs.writeFileSync(linuxPath,linuxAgent);
   const publicUrl = options.publicUrl || 'https://mcp.example.test';
   const context = { userId: owner, sessionId: 'session-one', meshCookie: 'xid=synthetic', expiresAt: now + 3600, displayName: 'Owner', email: 'verified@example.test' };
   const other = { ...context, userId: stranger, sessionId: 'session-two', email: 'other@example.test' };
@@ -41,13 +43,13 @@ function fixture(t, options = {}) {
     authenticateDashboard: () => current, dashboardCsrf: () => 'synthetic-csrf',
     requireDashboardCsrf(req) { if (req.get('origin') !== publicUrl || (req.get('x-csrf-token') || req.body?.csrf) !== 'synthetic-csrf') throw Object.assign(new Error('invalid CSRF'), { status: 403 }); },
     resolveDashboardSession: (sid, userId) => current?.sessionId === sid && current?.userId === userId ? current : null,
-    artifacts: { nativeAgent: { path: agentPath, sha384: createHash('sha384').update(agent).digest('hex'), size: agent.length }, bootstrap: { url: publicUrl + '/install/windows-bootstrap.ps1', sha256: 'a'.repeat(64) }, nodeRuntime: pin },
+    artifacts: { nativeAgent: { path: agentPath, sha384: createHash('sha384').update(agent).digest('hex'), size: agent.length }, bootstrap: { url: publicUrl + '/install/windows-bootstrap.ps1', sha256: 'a'.repeat(64) }, nodeRuntime: pin, ...(options.linux ? {linuxAgent:{path:linuxPath,sha384:createHash('sha384').update(linuxAgent).digest('hex'),size:linuxAgent.length}} : {}) },
     backend, maxPending: options.maxPending || 100
   });
   const guards = [];
   t.after(() => { for (const guard of guards) guard.close(); instance.close(); db.close(); key.fill(0); fs.rmSync(root, { recursive: true, force: true }); });
   return {
-    ...instance, db, dbPath, context, other, agentPath, setCurrent: value => { current = value; },
+    ...instance, db, dbPath, context, other, agentPath, linuxPath, setCurrent: value => { current = value; },
     advance: amount => { now += amount; }, now: () => now,
     groupCount: () => groupCount, onlineCount: () => onlineCount,
     guard() { const value = admission.createDeviceAdmissionGuard({ databasePath: dbPath, now: () => now }); guards.push(value); return value; }
@@ -192,4 +194,36 @@ test('browser approval retains same-origin native form policy, CSRF and account 
   f.setCurrent(f.context);
   assert.equal((await submit(base)).status, 200);
   assert.equal(f.groupCount(), 1);
+});
+
+test('Linux pairing is disabled without a verified Linux artifact and unsupported architectures fail closed', t=>{
+  const f=fixture(t);
+  assert.throws(()=>f.start({hostname:'LINUX-QA',platform:'linux',architecture:'x64'}),{code:'PAIRING_DEVICE_INVALID'});
+  const g=fixture(t,{linux:true});
+  assert.throws(()=>g.start({hostname:'LINUX-QA',platform:'linux',architecture:'arm64'}),{code:'PAIRING_DEVICE_INVALID'});
+});
+test('Linux pairing delivers only its ELF binary, preserves authorization and binds exact native identity',async t=>{
+  const f=fixture(t,{linux:true});
+  const challenge=f.start({hostname:'LINUX-QA',platform:'linux',architecture:'x64'});
+  await assert.rejects(f.agentBytes(challenge),{code:'PAIRING_ARTIFACT_UNAVAILABLE'});
+  await f.approve(f.context,{userCode:challenge.userCode});
+  const packet=f.redeem(challenge);
+  assert.equal(packet.platform,'linux');
+  assert.equal(packet.nodeRuntime,undefined);
+  assert.equal(packet.bootstrap,undefined);
+  assert.equal(packet.nativeAgent.sha384,createHash('sha384').update(fs.readFileSync(f.linuxPath)).digest('hex'));
+  assert.deepEqual(await f.agentBytes(challenge),fs.readFileSync(f.linuxPath));
+  const hex='ce'.repeat(48), binding=f.bind({...challenge,nodeIdHex:hex}), guard=f.guard();
+  assert.equal(guard.check({groupId:packet.groupId,nodeId:binding.nodeId,managedHint:true}).allowed,true);
+  assert.equal((await f.poll(challenge)).state,'connected');
+  const win=await approved(f), winPackage=f.redeem(win);
+  assert.equal(winPackage.platform,'win32'); assert.ok(winPackage.nodeRuntime);
+  assert.deepEqual(await f.agentBytes(win),fs.readFileSync(f.agentPath));
+});
+test('Linux pairing denies modified native artifact',async t=>{
+  const f=fixture(t,{linux:true}), challenge=f.start({hostname:'LINUX-QA',platform:'linux',architecture:'x64'});
+  await f.approve(f.context,{userCode:challenge.userCode});
+  f.redeem(challenge);
+  const altered=fs.readFileSync(f.linuxPath); altered[100]^=1; fs.writeFileSync(f.linuxPath,altered);
+  await assert.rejects(f.agentBytes(challenge),{code:'PAIRING_ARTIFACT_INVALID'});
 });

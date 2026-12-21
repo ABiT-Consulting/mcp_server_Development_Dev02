@@ -223,7 +223,7 @@ test('server setup stays unavailable until a verified pairing release is enabled
     const html=await page.text();
     assert.match(html,/Device setup has not been enabled/);
     assert.doesNotMatch(html,/id="installCommand"/);
-    for(const route of ['/install/windows.ps1','/install/windows-bootstrap.ps1']){
+    for(const route of ['/install/windows.ps1','/install/windows-bootstrap.ps1','/install/linux.sh']){
       const result=await fetch(f.publicUrl+route);
       assert.equal(result.status,404);
       assert.equal((await result.json()).error.code,'DEVICE_PAIRING_UNAVAILABLE');

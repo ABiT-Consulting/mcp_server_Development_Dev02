@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,existsSync,readFileSync,writeFileSync,rmSync,statSync,symlinkSync,readdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {buildReleasePlan,writeReleasePlan} from '../scripts/abit-remote-configure.mjs';
 import {preparePairingState} from '../scripts/abit-device-pairing-prepare.mjs';
-import {renderWindowsInstaller,WINDOWS_NODE_ARCHIVE,WINDOWS_NODE_PIN,readWindowsNodeArchive} from '../src/abit-device-pairing-release.mjs';
+import {renderWindowsInstaller,renderLinuxInstaller,LINUX_AGENT_PIN,WINDOWS_NODE_ARCHIVE,WINDOWS_NODE_PIN,readWindowsNodeArchive} from '../src/abit-device-pairing-release.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 test('registry preparation previews without writes and preserves original key and durable revocations',t=>{
   const folder=mkdtempSync(path.join(root,'.runtime','abit-pairing-prepare-test-'));
@@ -103,4 +104,20 @@ test('official pinned Node cache preparation previews and preserves an establish
   assert.equal(statSync(destination).mtimeMs,before.mtimeMs);
   assert.equal(readdirSync(folder).some(name=>name.startsWith('.node-archive-')),false);
   if(process.platform!=='win32')assert.equal(statSync(destination).mode&0o777,0o600);
+});
+
+test('Linux installer uses pinned native ELF and only the reviewed HTTPS origin',()=>{
+  const script=readFileSync(path.join(root,'scripts','abit-connect-linux.sh'),'utf8');
+  assert.match(script,new RegExp(LINUX_AGENT_PIN.sha384));
+  assert.match(renderLinuxInstaller(script,'https://mcp.example.test'),/PUBLIC_ORIGIN = 'https:\/\/mcp.example.test'/);
+  assert.throws(()=>renderLinuxInstaller(script,'http://mcp.example.test'));
+  assert.throws(()=>renderLinuxInstaller(script,'https://mcp.example.test/path'));
+  assert.throws(()=>renderLinuxInstaller(script+script,'https://mcp.example.test'));
+});
+
+test('Linux installer help runs without enrollment or mutation', {skip:process.platform!== 'linux'},()=>{
+  const result=spawnSync('bash',[path.join(root,'scripts','abit-connect-linux.sh'),'--help'],{encoding:'utf8',timeout:10000});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/non-root user/);
+  assert.match(result.stdout,/Browser approval required/);
 });

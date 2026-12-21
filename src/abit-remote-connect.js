@@ -1,8 +1,9 @@
 (() => {
   'use strict';
-  const command=document.getElementById('installCommand');
-  const button=document.getElementById('copyCommand');
-  const status=document.getElementById('copyStatus');
+  for (const [inputId,buttonId,statusId] of [['installCommand','copyCommand','copyStatus'],['linuxInstallCommand','linuxCopyCommand','linuxCopyStatus']]) {
+  const command=document.getElementById(inputId);
+  const button=document.getElementById(buttonId);
+  const status=document.getElementById(statusId);
   button?.addEventListener('click',async()=>{
     try{
       await navigator.clipboard.writeText(command.value);
@@ -13,4 +14,5 @@
       status.textContent='Select and copy the command.';
     }
   });
+  }
 })();

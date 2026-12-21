@@ -11,6 +11,10 @@ export const WINDOWS_AGENT_PIN = Object.freeze({
   tag: 'legacy-1.2.6', filename: 'MeshService64.exe', size: 3444736,
   sha384: '319d3ad514173be85838bf7ba5995e11671d8f8e6df8e51b74c8304c3caf70e754e69db74b1baec1a6430ece213ab293'
 });
+export const LINUX_AGENT_PIN = Object.freeze({
+  tag: 'legacy-1.2.6', filename: 'meshagent_x86-64', size: 3757520,
+  sha384: '1bf04d9ced5c4be006d1ed714da04048d26e8f3ffdd02f39b69a73b6d73da98682dda7401ef33f04c621549aff6c3a28'
+});
 export const WINDOWS_NODE_PIN = Object.freeze({
   version: '24.24.0', url: 'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip',
   sha256: '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
@@ -46,6 +50,13 @@ export function renderWindowsInstaller(source, publicUrl) {
   const marker = "$script:AbitPublicOrigin='https://mcp.abit.ai'";
   if (source.indexOf(marker) < 0 || source.indexOf(marker) !== source.lastIndexOf(marker)) fail();
   return source.replace(marker, "$script:AbitPublicOrigin='" + origin.origin + "'");
+}
+export function renderLinuxInstaller(source, publicUrl) {
+  const origin = new URL(publicUrl);
+  if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) fail();
+  const marker = "PUBLIC_ORIGIN = 'https://mcp.abit.ai'";
+  if (!source.includes(marker) || source.indexOf(marker) !== source.lastIndexOf(marker)) fail();
+  return source.replace(marker, "PUBLIC_ORIGIN = '" + origin.origin + "'");
 }
 export function verifyPairingIdentityProvider({ plan, config, googleClientId, entra, ad, adGoogleMigration = false }) {
   if (typeof adGoogleMigration !== 'boolean') fail();
@@ -101,13 +112,25 @@ export async function loadDevicePairingRelease({
   const nodeArchiveBytes = lstatSync(nodeArchivePath, {throwIfNoEntry: false}) ? readWindowsNodeArchive(nodeArchivePath) : undefined;
   const bootstrapBytes = regular(path.join(root, 'scripts', 'abit-device-bootstrap.ps1'), 256 * 1024);
   const installer = renderWindowsInstaller(regular(path.join(root, 'scripts', 'abit-connect-windows.ps1'), 256 * 1024).toString('utf8'), publicUrl);
+  const linuxPath = path.join(plan.dataPath, 'agentbuilds', LINUX_AGENT_PIN.tag, LINUX_AGENT_PIN.filename);
+  let linuxAgent, linuxInstaller;
+  // Linux remains unavailable rather than weakening the artifact gate; Windows is independent.
+  if (existsSync(linuxPath)) {
+    try {
+      const bytes = regular(linuxPath, LINUX_AGENT_PIN.size);
+      if (bytes.length !== LINUX_AGENT_PIN.size || hash('sha384', bytes) !== LINUX_AGENT_PIN.sha384 ||
+          bytes.subarray(0, 4).toString('hex') !== '7f454c46' || bytes[4] !== 2 || bytes[5] !== 1 || bytes.readUInt16LE(18) !== 62) fail();
+      linuxInstaller = renderLinuxInstaller(regular(path.join(root, 'scripts', 'abit-connect-linux.sh'), 256 * 1024).toString('utf8'), publicUrl);
+      linuxAgent = Object.freeze({path: linuxPath, sha384: LINUX_AGENT_PIN.sha384, size: LINUX_AGENT_PIN.size});
+    } catch { linuxAgent = undefined; linuxInstaller = undefined; }
+  }
   return Object.freeze({
     verified: true, publicUrl: plan.publicUrl, databasePath,
     artifacts: Object.freeze({
       nativeAgent: Object.freeze({path: nativePath, sha384: WINDOWS_AGENT_PIN.sha384, size: WINDOWS_AGENT_PIN.size}),
       bootstrap: Object.freeze({url: plan.publicUrl + '/install/windows-bootstrap.ps1', sha256: hash('sha256', bootstrapBytes)}),
-      nodeRuntime: WINDOWS_NODE_PIN
+      nodeRuntime: WINDOWS_NODE_PIN, ...(linuxAgent ? {linuxAgent} : {})
     }),
-    installer, bootstrapBytes, nodeArchiveBytes
+    installer, bootstrapBytes, nodeArchiveBytes, linuxInstaller
   });
 }

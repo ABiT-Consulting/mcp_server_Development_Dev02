@@ -60,6 +60,10 @@ export function createDevicePairing({
   if (!native || !path.isAbsolute(native.path || '') || !/^[0-9a-f]{96}$/.test(native.sha384 || '') || !Number.isSafeInteger(native.size) || native.size < 1024 || native.size > 16 * 1024 * 1024 ||
       !bootstrap || bootstrap.url !== origin.origin + '/install/windows-bootstrap.ps1' || !/^[0-9a-f]{64}$/.test(bootstrap.sha256 || '') ||
       !artifacts.nodeRuntime || Object.keys(nodePin).some(key => artifacts.nodeRuntime[key] !== nodePin[key])) throw new Error('Device pairing requires exact verified artifact pins.');
+  const linux = artifacts.linuxAgent;
+  if (linux && (!path.isAbsolute(linux.path || '') || !/^[0-9a-f]{96}$/.test(linux.sha384 || '') ||
+      !Number.isSafeInteger(linux.size) || linux.size < 1024 || linux.size > 16 * 1024 * 1024)) throw new Error('Invalid Linux artifact pin.');
+  const nativeFor = platform => platform === 'win32' ? native : platform === 'linux' ? linux : undefined;
   prepareDevicePairingRegistry(db);
   const nativeBackend = backend || createMeshDeviceProvisioningBackend({ baseUrl: meshBaseUrl, publicUrl, tlsCa });
   const router = express.Router();
@@ -113,7 +117,7 @@ export function createDevicePairing({
       ...(record?.node_id ? { nodeId: record.node_id } : {}) };
   }
   function start(input, rateKey = 'internal') {
-    if (closed || input?.platform !== 'win32' || input?.architecture !== 'x64' || typeof input.hostname !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.hostname)) throw fault('PAIRING_DEVICE_INVALID');
+    if (closed || !nativeFor(input?.platform) || input?.architecture !== 'x64' || typeof input.hostname !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.hostname)) throw fault('PAIRING_DEVICE_INVALID');
     cleanup();
     if (!rate('start:' + rateKey, 5, 300)) throw fault('PAIRING_RATE_LIMITED', 429);
     const pairingId = randomUUID(), deviceToken = randomBytes(32).toString('base64url'), userCode = newCode(), expiresAt = time() + ttlSeconds;
@@ -197,10 +201,12 @@ export function createDevicePairing({
       ownerSession(row);
       const settings = JSON.parse(decrypt(row.package_enc, 'device-pairing:' + row.id + ':' + row.owner_user_id));
       if (db.prepare("UPDATE abit_device_pairings SET state='delivered',package_enc=NULL,delivered_at=? WHERE id=? AND state='approved'").run(time(), row.id).changes !== 1) throw fault('PAIRING_PACKAGE_UNAVAILABLE', 409);
+      const selected = nativeFor(row.platform);
+      if (!selected) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 503);
       return { protocolVersion: 1, pairingId: row.id, publicOrigin: origin.origin, expiresAt: row.expires_at, platform: row.platform, architecture: row.architecture,
         ownerUserId: row.owner_user_id, groupId: row.group_id,
-        nativeAgent: { url: origin.origin + '/pair/device/agent?pairingId=' + row.id, sha384: native.sha384, size: native.size }, ...settings,
-        bootstrap: { ...bootstrap }, nodeRuntime: { ...nodePin } };
+        nativeAgent: { url: origin.origin + '/pair/device/agent?pairingId=' + row.id, sha384: selected.sha384, size: selected.size }, ...settings,
+        ...(row.platform === 'win32' ? {bootstrap: { ...bootstrap }, nodeRuntime: { ...nodePin }} : {}) };
     });
   }
   function bind({ pairingId, deviceToken, nodeIdHex }) {
@@ -224,10 +230,12 @@ export function createDevicePairing({
     const row = byDevice(pairingId, deviceToken, { allowConnected: false });
     if (!['approved', 'delivered', 'bound'].includes(row.state) || row.expires_at <= time()) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 409);
     if (!rate('artifact:' + row.id, 5, 300)) throw fault('PAIRING_RATE_LIMITED', 429);
+    const native = nativeFor(row.platform);
+    if (!native) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 503);
     const stat = await lstat(native.path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== native.size) throw fault('PAIRING_ARTIFACT_INVALID', 503);
     const bytes = await readFile(native.path);
-    if (bytes.length !== native.size || createHash('sha384').update(bytes).digest('hex') !== native.sha384 || bytes.readUInt16LE(0) !== 0x5a4d) throw fault('PAIRING_ARTIFACT_INVALID', 503);
+    if (bytes.length !== native.size || createHash('sha384').update(bytes).digest('hex') !== native.sha384 || (row.platform === 'win32' ? bytes.readUInt16LE(0) !== 0x5a4d : bytes.subarray(0,4).toString('hex') !== '7f454c46' || bytes[4] !== 2 || bytes[5] !== 1 || bytes.readUInt16LE(18) !== 62)) throw fault('PAIRING_ARTIFACT_INVALID', 503);
     const fresh = byDevice(pairingId, deviceToken, { allowConnected: false });
     if (terminal.has(fresh.state) || fresh.expires_at <= time()) throw fault('PAIRING_ARTIFACT_UNAVAILABLE', 409);
     return bytes;
@@ -283,8 +291,9 @@ export function createDevicePairing({
   router.post('/pair/device/package', json, wrapped(async (req, res) => res.json(redeem(deviceArgs(req)))));
   router.post('/pair/device/bind', json, wrapped(async (req, res) => res.json(bind({ ...deviceArgs(req), nodeIdHex: req.body?.nodeIdHex }))));
   router.get('/pair/device/agent', wrapped(async (req, res) => {
-    const bytes = await agentBytes(deviceArgs(req));
-    res.type('application/octet-stream').set('Content-Disposition', 'attachment; filename="meshagent64.exe"').send(bytes);
+    const args = deviceArgs(req), bytes = await agentBytes(args);
+    const filename = byDevice(args.pairingId,args.deviceToken).platform === 'linux' ? 'meshagent' : 'meshagent64.exe';
+    res.type('application/octet-stream').set('Content-Disposition', 'attachment; filename="'+filename+'"').send(bytes);
   }));
   router.get('/pair/approve', wrapped(async (req, res) => {
     const context = authenticateDashboard(req);
@@ -296,7 +305,7 @@ export function createDevicePairing({
     const row = findCode(code);
     if (row.state !== 'pending') return res.type('html').send(page('Server pairing', '<p>This code has already been ' + escape(describe(row).state) + '.</p><p><a href="/connect">Back to your servers</a></p>'));
     res.type('html').send(page('Connect this server?', '<p>Only approve a code you just started on your own server. The server name is supplied by that installer.</p><p>Server: <strong>' + escape(row.hostname) +
-      '</strong></p><p>Code: <code>' + displayCode(code) + '</code></p><p class="detail">Account: ' + escape(context.displayName || context.userId) + (context.email ? ' (' + escape(context.email) + ')' : '') + '</p><form method="post" action="/pair/approve"><input type="hidden" name="csrf" value="' + escape(dashboardCsrf(req)) +
+      '</strong></p><p>Operating system: ' + escape(row.platform === 'linux' ? 'Linux (user service)' : 'Windows (system service)') + ' · ' + escape(row.architecture) + '</p><p>Code: <code>' + displayCode(code) + '</code></p><p class="detail">Account: ' + escape(context.displayName || context.userId) + (context.email ? ' (' + escape(context.email) + ')' : '') + '</p><form method="post" action="/pair/approve"><input type="hidden" name="csrf" value="' + escape(dashboardCsrf(req)) +
       '"><input type="hidden" name="sessionId" value="' + escape(context.sessionId) + '"><input type="hidden" name="userCode" value="' + displayCode(code) + '"><button name="decision" value="approve">Connect server to this account</button><button name="decision" value="deny">Deny</button></form><p><a href="/login?returnTo=' + encodeURIComponent('/pair/approve?code=' + displayCode(code)) + '">Use another account</a></p>'));
   }));
   router.post('/pair/approve', form, wrapped(async (req, res) => {

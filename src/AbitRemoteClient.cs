@@ -1,0 +1,162 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using System.Text.Json;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ABiT.AttendedSupport {
+ static class Program {
+  [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [STAThread] static void Main(string[] args) {
+   SetProcessDPIAware();
+   Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+   string origin="https://mcp.abit.ai";
+   if(args.Length==2 && args[0]=="--test-loopback") {
+    Uri uri; if(!Uri.TryCreate(args[1],UriKind.Absolute,out uri)||uri.Scheme!="http"||uri.Host!="127.0.0.1"||uri.AbsolutePath!="/"||uri.UserInfo!=""||uri.Query!=""||uri.Fragment!="") return;
+    origin=uri.GetLeftPart(UriPartial.Authority);
+   } else if(args.Length!=0) return;
+   ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+   Application.Run(new Client(origin));
+  }
+ }
+ sealed class Client : Form {
+  readonly HttpClient http;
+
+  readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer { Interval=350 };
+  readonly Label status=new Label(), code=new Label(), operatorLabel=new Label();
+  readonly Button start=new Button(), stop=new Button(), copy=new Button();
+  string id,token,requestId; bool active,control,busy,stopping; int generation;
+  public Client(string origin) {
+   http=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false,UseCookies=false }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(4),MaxResponseContentBufferSize=2000000 };
+   Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
+   var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
+   var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
+   code.Text="—";code.Font=new Font("Segoe UI",27,FontStyle.Bold);code.Location=new Point(24,91);code.Size=new Size(330,48);
+   copy.Text="Copy ID";copy.Location=new Point(350,100);copy.Size=new Size(85,34);copy.Enabled=false;
+   copy.Click+=(s,e)=>{if(id!=null)Clipboard.SetText(id);};
+   status.Text="Start a support session to get an ID.";status.Location=new Point(25,153);status.Size=new Size(410,42);
+   operatorLabel.Location=new Point(25,195);operatorLabel.Size=new Size(410,43);
+   start.Text="Get support ID";start.Location=new Point(25,243);start.Size=new Size(170,35);start.Click+=async(s,e)=>await StartSession();
+   stop.Text="STOP SHARING";stop.Location=new Point(255,243);stop.Size=new Size(180,35);stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
+   Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop});
+   timer.Tick+=async(s,e)=>await Tick();
+   SystemEvents.SessionSwitch+=OnSessionSwitch;
+   FormClosing+=(s,e)=>{generation++;active=false;control=false;timer.Stop();SystemEvents.SessionSwitch-=OnSessionSwitch;};
+  }
+  void OnSessionSwitch(object sender,SessionSwitchEventArgs e) {
+   if(e.Reason==SessionSwitchReason.SessionLock||e.Reason==SessionSwitchReason.SessionLogoff||e.Reason==SessionSwitchReason.RemoteDisconnect||e.Reason==SessionSwitchReason.ConsoleDisconnect) {
+    if(IsHandleCreated&&!IsDisposed) BeginInvoke(new Action(async()=>await EndSession("Windows session changed. Sharing stopped.")));
+   }
+  }
+  Dictionary<string,object> Map(params object[] pairs){var m=new Dictionary<string,object>();for(int i=0;i<pairs.Length;i+=2)m[(string)pairs[i]]=pairs[i+1];return m;}
+  string Str(Dictionary<string,object> m,string k){object v;return m!=null&&m.TryGetValue(k,out v)?v as string:null;}
+  bool Bool(Dictionary<string,object> m,string k){object v;return m!=null&&m.TryGetValue(k,out v)&&v is bool&&(bool)v;}
+  async Task<Dictionary<string,object>> Post(string path,Dictionary<string,object> body,string secret) {
+   using(var req=new HttpRequestMessage(HttpMethod.Post,path)) {
+    if(secret!=null)req.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",secret);
+    req.Content=new StringContent(JsonSerializer.Serialize(body),Encoding.UTF8,"application/json");
+    using(var result=await http.SendAsync(req)) {
+     if(!result.IsSuccessStatusCode)throw new InvalidOperationException("Gateway response: "+(int)result.StatusCode);
+     var raw=await result.Content.ReadAsStringAsync();if(raw.Length>2000000)throw new InvalidOperationException("Oversized response");
+     using(var doc=JsonDocument.Parse(raw))return ConvertElement(doc.RootElement) as Dictionary<string,object>;
+    }
+   }
+  }
+  static object ConvertElement(JsonElement e){
+   switch(e.ValueKind){
+    case JsonValueKind.Object: return e.EnumerateObject().ToDictionary(p=>p.Name,p=>ConvertElement(p.Value));
+    case JsonValueKind.Array: return e.EnumerateArray().Select(ConvertElement).ToArray();
+    case JsonValueKind.String: return e.GetString();
+    case JsonValueKind.True: return true;
+    case JsonValueKind.False: return false;
+    case JsonValueKind.Number: return e.GetDouble();
+    default:return null;
+   }
+  }
+  string PathFor(string host,string action){if(host==null||host.Length!=9||!host.All(Char.IsDigit))throw new InvalidOperationException("Invalid support ID");return "/attended-host/"+host+"/"+action;}
+  async Task StartSession() {
+   if(busy||id!=null)return;busy=true;start.Enabled=false;status.Text="Connecting to ABiT Remote…";
+   try{var r=await Post("/attended-host/register",Map(),null);id=Str(r,"id");token=Str(r,"token");if(id==null||id.Length!=9||!id.All(Char.IsDigit)||token==null||token.Length!=43)throw new InvalidOperationException("Invalid registration");code.Text=id.Substring(0,3)+" "+id.Substring(3,3)+" "+id.Substring(6);copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";generation++;timer.Start();}
+   catch{Reset("Connection failed. Try again.");}finally{busy=false;}
+  }
+  void Reset(string message){active=false;control=false;generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
+  async Task EndSession(string message){
+   if(stopping)return;stopping=true;
+   string h=id,t=token,r=requestId;Reset(message);
+   if(h!=null&&r!=null)try{await Post(PathFor(h,"stop"),Map("requestId",r),t);}catch{}
+   stopping=false;
+  }
+  async Task Tick() {
+   if(busy||stopping||id==null)return;busy=true;int g=generation;
+   string h=id,t=token;
+   try {
+    var reply=await Post(PathFor(h,"poll"),Map(),t);
+    if(g!=generation)return;
+    var r=reply.ContainsKey("request")?reply["request"] as Dictionary<string,object>:null;
+    string state=Str(r,"state"),rid=Str(r,"requestId");
+    if(state=="pending"&&rid!=requestId) {
+     requestId=rid;string who=Str(r,"operator")??"Unknown operator";
+     var permission=Bool(r,"control")?"view your screen and control your mouse and keyboard":"view your screen only";
+     operatorLabel.Text="Request from "+who;
+     var confirm=MessageBox.Show(this,who+" requests permission to "+permission+".\n\nAccept only if you know and trust this person. Close the window or use STOP SHARING to end access.","ABiT Remote connection request",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2);
+     if(g!=generation)return;
+     bool accept=confirm==DialogResult.Yes;
+     var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept),t);
+     if(g!=generation)return;
+     active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");
+     TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
+    } else if(state=="active"&&active&&rid==requestId) {
+     if(control&&reply.ContainsKey("events")) {var events=reply["events"] as IEnumerable;if(events!=null)foreach(object entry in events){if(!active||g!=generation)break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input);}}
+     if(active&&g==generation)await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",Capture()),t);
+    } else if(active){await EndSession("Connection ended. Sharing stopped.");}
+   }catch{if(g==generation)await EndSession("Connection lost. Sharing stopped; reconnect manually.");}finally{busy=false;}
+  }
+  string Capture(){
+   var bounds=Screen.PrimaryScreen.Bounds;
+   using(var bmp=new Bitmap(bounds.Width,bounds.Height,PixelFormat.Format24bppRgb)){
+    using(var gr=Graphics.FromImage(bmp))gr.CopyFromScreen(bounds.Location,Point.Empty,bounds.Size);
+    int w=Math.Min(1280,bmp.Width),h=(int)((long)bmp.Height*w/bmp.Width);if(h>1200){w=(int)((long)w*1200/h);h=1200;}
+    using(var resized=new Bitmap(bmp,new Size(Math.Max(1,w),Math.Max(1,h))))using(var mem=new MemoryStream()){
+     var encoder=ImageCodecInfo.GetImageEncoders().First(e=>e.MimeType=="image/jpeg");
+     using(var options=new EncoderParameters(1)){options.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,55L);resized.Save(mem,encoder,options);}
+     return Convert.ToBase64String(mem.ToArray());
+    }
+   }
+  }
+  // Explicitly attended input only. No elevation, hooks, hidden agent, command execution or persistence.
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
+  [StructLayout(LayoutKind.Sequential)] struct INPUT {public uint type;public UNION u;}
+  [StructLayout(LayoutKind.Explicit)] struct UNION {[FieldOffset(0)]public MOUSEINPUT mouse;[FieldOffset(0)]public KEYBDINPUT key;}
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT {public int dx,dy;public uint data,flags,time;public UIntPtr extra;}
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT {public ushort vk,scan;public uint flags,time;public UIntPtr extra;}
+  [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,INPUT[] inputs,int size);
+  static void Key(ushort vk,ushort scan,uint flags){var down=new INPUT{type=1,u=new UNION{key=new KEYBDINPUT{vk=vk,scan=scan,flags=flags}}};var up=down;up.u.key.flags|=2;SendInput(2,new[]{down,up},Marshal.SizeOf(typeof(INPUT)));}
+  static readonly Dictionary<string,ushort> Keys=new Dictionary<string,ushort>{{"Enter",13},{"Tab",9},{"Escape",27},{"Backspace",8},{"Delete",46},{"ArrowUp",38},{"ArrowDown",40},{"ArrowLeft",37},{"ArrowRight",39},{"Home",36},{"End",35},{"PageUp",33},{"PageDown",34}};
+  void Apply(Dictionary<string,object> input){
+   if(!active||!control)return;
+   string kind=Str(input,"kind");
+   if(kind=="click"){
+    double x=Convert.ToDouble(input["x"]),y=Convert.ToDouble(input["y"]);if(double.IsNaN(x)||double.IsNaN(y)||x<0||x>=1||y<0||y>=1)return;
+    string button=Str(input,"button");if(button!="left"&&button!="right")return;var b=Screen.PrimaryScreen.Bounds;
+    var target=new Point(b.Left+(int)(x*b.Width),b.Top+(int)(y*b.Height));
+    // The operator cannot click the local control window, which remains available to the client.
+    if(Bounds.Contains(target)&&Visible)return;
+    Cursor.Position=target;mouse_event(button=="left"?2u:8u,0,0,0,UIntPtr.Zero);mouse_event(button=="left"?4u:16u,0,0,0,UIntPtr.Zero);
+   }else if(kind=="key"){
+    ushort key;if(Keys.TryGetValue(Str(input,"key")??"",out key)&&!ContainsFocus)Key(key,0,(key>=33&&key<=40)||key==46?1u:0u);
+   }else if(kind=="text"&&!ContainsFocus){
+    string value=Str(input,"text");if(value==null||value.Length>32||value.Any(Char.IsControl))return;foreach(char ch in value)Key(0,ch,4);
+   }
+  }
+ }
+}

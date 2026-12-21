@@ -13,6 +13,7 @@ import {createConsoleProxy} from './abit-console-proxy.mjs';
 import {createAgentProxy} from './abit-agent-proxy.mjs';
 import {BrowserBridge} from './abit-browser-bridge.mjs';
 import {NativeDesktopBridge} from './abit-native-desktop.mjs';
+import {AttendedRegistry,installAttended} from './abit-attended-support.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
 import {REMOTE_BRAND} from './abit-remote-brand.mjs';
@@ -60,7 +61,7 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,proxy,agentProxy,nativeBridge;
+  let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup;
   try{
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
@@ -134,6 +135,23 @@ export function createRemotePlatform(options={}){
     api.post('/jobs/:id/cancel',async(req,res)=>res.json(await service.cancelJob(req.abitPrincipal,req.params.id)));
     api.post('/jobs/:id/reconcile',async(req,res)=>res.json(await service.reconcileJob(req.abitPrincipal,req.params.id)));
     api.get('/audit',(req,res)=>res.json(jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
+    if(options.enableAttendedSupport===true){
+      const allowedOperators=new Set(options.attendedOperators||[]);
+      if(!allowedOperators.size||[...allowedOperators].some(id=>typeof id!=='string'||!/^user\/[^/]*\/[^/]+$/.test(id)))throw new Error('Explicit attended-support operator allowlist required');
+      const registry=new AttendedRegistry({audit:event=>console.log(JSON.stringify(event))});
+      attendedCleanup=setInterval(()=>registry.reap(),1000);attendedCleanup.unref();
+      const operatorPage=async(req,res)=>{
+        const ctx=await authenticateDashboard(req);
+        if(!ctx)return res.redirect(303,'/login?returnTo=%2Fattended');
+        if(!allowedOperators.has(ctx.userId))return res.sendStatus(403);
+        res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+        res.sendFile(path.join(sourceDirectory,'abit-attended-operator.html'));
+      };
+      app.get('/attended',operatorPage);
+      app.get('/assets/attended-operator.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-attended-operator.js')));
+      installAttended({app,api,registry,parseJson:express.json({limit:'1500kb',inflate:false}),allowedOperators});
+    }
     app.use('/api',api);
     app.post('/mcp',async(req,res,next)=>{
       try{
@@ -201,14 +219,14 @@ export function createRemotePlatform(options={}){
     let closed=false;
     async function close(){
       if(closed)return;closed=true;
-      proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
+      clearInterval(attendedCleanup);proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
       await new Promise(resolve=>server.listening?server.close(resolve):resolve());
       await nativeBridge?.close();
       await service.waitForIdle();
       auth.close();jobs.close();releaseLock();
     }
     return {app,server,service,jobs,auth,publicUrl,close};
-  }catch(error){proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+  }catch(error){clearInterval(attendedCleanup);proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
@@ -233,6 +251,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
     googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,ad,adGoogleMigration,
     runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
+    enableAttendedSupport:process.env.ABIT_ENABLE_ATTENDED_SUPPORT==='1',
+    attendedOperators:process.env.ABIT_ATTENDED_OPERATORS?JSON.parse(process.env.ABIT_ATTENDED_OPERATORS):[],
     allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
     internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],
     trustLoopbackProxy:process.env.ABIT_TRUST_LOOPBACK_PROXY==='true',

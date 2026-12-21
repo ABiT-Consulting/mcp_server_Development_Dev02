@@ -1,0 +1,15 @@
+'use strict';
+const el=id=>document.getElementById(id);
+let me,active=null,frame=null,busy=false,revision=0;
+const status=s=>el('status').textContent=s;
+async function call(action,body){const res=await fetch('/api/attended/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':me.csrf,'X-ABiT-Session':me.sessionId},body:JSON.stringify(body),cache:'no-store'});const data=await res.json();if(!res.ok)throw Error(data.error?.code||'REQUEST_FAILED');return data;}
+function clear(message){revision++;active=null;frame=null;el('screen').hidden=true;el('screen').removeAttribute('src');el('stop').disabled=true;el('send').disabled=false;status(message);}
+async function tick(){if(!active||busy)return;busy=true;const own=active,v=revision;try{const data=await call('status',own);if(v!==revision)return;if(!['pending','active'].includes(data.state)){clear('Session '+data.state);return;}status(data.state==='pending'?'Waiting for local approval…':'Connected — '+(data.control?'mouse and keyboard':'view only'));if(data.frame&&frame?.seq!==data.frame.seq){const previous=frame;frame={seq:data.frame.seq,control:data.control};el('screen').src='data:image/jpeg;base64,'+data.frame.jpeg;el('screen').hidden=false;}}catch(e){if(v===revision)clear('Disconnected: '+e.message);}finally{busy=false;}}
+el('request').addEventListener('submit',async e=>{e.preventDefault();if(!me||active)return;el('send').disabled=true;try{const id=el('id').value;const result=await call('request',{id,control:el('control').checked});active={id,requestId:result.requestId};revision++;el('stop').disabled=false;status('Waiting for local approval…');await tick();}catch(e){clear(e.message);}});
+el('stop').addEventListener('click',async()=>{const owned=active;clear('Session ended locally');if(owned)try{await call('stop',owned);}catch{status('Disconnected; server lease will expire automatically.');}});
+async function send(event){const own=active,f=frame;if(!own||!f?.control)return;try{await call('input',{...own,seq:f.seq,event});}catch(e){status('Input not accepted: '+e.message);}}
+function pointer(e,button){e.preventDefault();const box=el('screen').getBoundingClientRect();if(!box.width||!box.height)return;el('screen').focus();send({kind:'click',button,x:Math.min(.999999,Math.max(0,(e.clientX-box.left)/box.width)),y:Math.min(.999999,Math.max(0,(e.clientY-box.top)/box.height))});}
+el('screen').addEventListener('click',e=>pointer(e,'left'));el('screen').addEventListener('contextmenu',e=>pointer(e,'right'));
+const keys=new Set(['Enter','Tab','Escape','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown']);
+el('screen').addEventListener('keydown',e=>{if(!frame?.control||e.ctrlKey||e.altKey||e.metaKey||e.repeat)return;if(keys.has(e.key)){e.preventDefault();send({kind:'key',key:e.key});}else if(e.key.length===1){e.preventDefault();send({kind:'text',text:e.key});}});
+fetch('/api/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sign in required');return r.json();}).then(value=>{me=value;setInterval(tick,250);}).catch(e=>clear(e.message));

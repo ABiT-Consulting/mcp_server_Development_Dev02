@@ -1,0 +1,27 @@
+# Builds a candidate only. No deployment or production connection.
+trigger: none
+pr: none
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+steps:
+- checkout: self
+  clean: false
+  persistCredentials: false
+- bash: |
+    set -euo pipefail
+    /usr/local/bin/node --check src/abit-remote-platform.mjs
+    /usr/local/bin/node --check src/abit-attended-operator.js
+    /usr/local/bin/node --test tests/abit-attended-support.test.mjs
+  displayName: Test attended session protocol
+- bash: |
+    set -euo pipefail
+    dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
+    "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
+    test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+    file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+    (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
+  displayName: Cross-build standalone Win64 client
+- publish: $(Build.ArtifactStagingDirectory)/client
+  artifact: abit-remote-attended-client-candidate

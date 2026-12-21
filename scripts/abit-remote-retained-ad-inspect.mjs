@@ -54,6 +54,35 @@ function git(args) {
   requireValue(!result.error && result.status === 0,'GIT_RELEASE_READ_FAILED');
   return result.stdout;
 }
+// One explicitly approved historical uncertainty; all other unfinished jobs still block.
+const retainedUnknownApproval='chat-20261221-retain-10b3dcbc-linux-release';
+const terminalJobStates=new Set(['completed','failed','timed_out','cancelled','rejected','expired']);
+export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
+  const unfinished=rows.filter(row=>!terminalJobStates.has(row.state));
+  if (!unfinished.length) return null;
+  requireValue(approval===retainedUnknownApproval && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
+  const row=unfinished[0];
+  requireValue(row.id==='10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656' &&
+    row.kind==='file_write' && row.state==='outcome_unknown' &&
+    row.request_id==='intermarket-gl-sid-20261218-bundle-001-v1' &&
+    row.request_hash==='898e351b52a0a4652f4b7e883a96f3a2cae5422f4cbb157ffd4eb8d276d87adf' &&
+    row.expires_at===1797541671546 && row.expires_at<now && row.finished_at===null,
+    'UNFINISHED_REMOTE_JOBS');
+  return {jobId:row.id,state:row.state,rowSHA256:sha256(JSON.stringify(row))};
+}
+function inspectUnfinishedJobs(ci) {
+  if (ci.retainedGatewayActivationRequested!==true || ci.retainedGatewayApproval!==retainedUnknownApproval) {
+    g.assertNoUnfinishedJobs(); return null;
+  }
+  const filename=path.join(g.runtime,'gateway/jobs.sqlite');
+  g.noLinks(filename);g.regularFile(filename,{privateFile:true});
+  const db=new DatabaseSync(filename,{readOnly:true});
+  try {
+    db.exec('PRAGMA query_only=ON');
+    const rows=db.prepare("SELECT * FROM remote_jobs WHERE state NOT IN ('completed','failed','timed_out','cancelled','rejected','expired') ORDER BY id").all();
+    return validateRetainedUnknownJobs(rows,ci.retainedGatewayApproval);
+  } finally {db.close();}
+}
 export async function inspectRetainedAdRelease(ids) {
   assertIdentifiers(ids);
   const baseline=captureCurrentAdCIBaseline(ids.candidate);
@@ -64,7 +93,7 @@ export async function inspectRetainedAdRelease(ids) {
   g.noLinks(tap);
   const tapHash=g.hashFile(tap,{privateFile:true});
   git(['merge-base','--is-ancestor',ids.priorCommit,ids.candidate]);
-  g.assertNoUnfinishedJobs();
+  const retainedUnknown=inspectUnfinishedJobs(ci);
   const health=await g.health();
   const published=await g.fetchPublic('/install/windows.ps1',262144);
   requireValue(published.status === 200 && published.bytes.length > 0,'PUBLIC_INSTALLER_UNAVAILABLE');
@@ -74,8 +103,8 @@ export async function inspectRetainedAdRelease(ids) {
     priorInstallerHash:sha256(git(['show',ids.priorCommit+':scripts/abit-connect-windows.ps1'])),
     candidateInstallerHash:candidateHash});
   requireValue(same(captureCurrentAdCIBaseline(ids.candidate),baseline),'BASELINE_CHANGED_DURING_READ');
-  g.assertNoUnfinishedJobs();
-  return {...result,health:health.status};
+  requireValue(same(inspectUnfinishedJobs(ci),retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
+  return {...result,health:health.status,retainedUnknown};
 }
 
 // Separate activation contract: read-only inspection remains the default.
@@ -123,7 +152,7 @@ export async function activateRetainedGateway(ids,approval) {
     record.rollbackInstructions=['Exact prior runtime source is retained in Git history. If activation fails, reconcile service state and prepare a reviewed forward rollback commit restoring prior gateway source; preserve additive database tables and all grants, device IDs, keys and configuration. Never restore these snapshots automatically or replay a remote job.'];
     g.writeRecord(receipt,record);
     requireValue(same(captureCurrentAdCIBaseline(ids.candidate),before),'STATE_CHANGED_BEFORE_RESTART');
-    g.assertNoUnfinishedJobs();
+    requireValue(same(inspectUnfinishedJobs(ci),preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
     record.activationAttempted=true; record.phase='gateway_restart_requested'; g.writeRecord(receipt,record);
     const result=g.systemctl(['restart','abit-remote-gateway.service'],{timeout:25000,allowFailure:true});
     requireValue(!result.error && result.status===0,'GATEWAY_RESTART_OUTCOME_UNVERIFIED');
@@ -140,9 +169,10 @@ export async function activateRetainedGateway(ids,approval) {
     requireValue(win.status===200 && sha256(win.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-windows.ps1'])),'WINDOWS_INSTALLER_MISMATCH');
     requireValue(linux.status===200 && sha256(linux.bytes)===sha256(git(['show',ids.candidate+':scripts/abit-connect-linux.sh'])),'LINUX_INSTALLER_MISMATCH');
     requireValue(connect.status===200 && connect.bytes.toString('utf8').includes('linuxInstallCommand'),'LINUX_CONNECT_PAGE_MISSING');
+    requireValue(same(inspectUnfinishedJobs(ci),preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
     record={...record,phase:'verified',verifiedAt:new Date().toISOString(),servicesBefore:before.services,servicesAfter:after.services,health,linuxInstallerSHA256:sha256(linux.bytes),windowsInstallerSHA256:sha256(win.bytes),protectedStateUnchanged:true};
     g.writeRecord(receipt,record);
-    return {phase:'verified',candidate:ids.candidate,ciRun:ids.ciRun,rollbackSource:ids.priorCommit,linuxInstaller:'HTTP 200; source hash matches',windowsInstaller:'HTTP 200; source hash matches',health:health.status,backupsVerified:true,protectedStateUnchanged:true};
+    return {phase:'verified',candidate:ids.candidate,ciRun:ids.ciRun,rollbackSource:ids.priorCommit,linuxInstaller:'HTTP 200; source hash matches',windowsInstaller:'HTTP 200; source hash matches',health:health.status,backupsVerified:true,protectedStateUnchanged:true,retainedUnknown:preflight.retainedUnknown};
   } catch(error) {
     if (created) {
       record.phase=record.activationAttempted?'activation_outcome_unverified':'preflight_failed';

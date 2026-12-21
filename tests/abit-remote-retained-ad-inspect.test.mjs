@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateRetainedAdPlan,validateGatewayApproval} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+import {validateRetainedAdPlan,validateGatewayApproval,validateRetainedUnknownJobs} from '../scripts/abit-remote-retained-ad-inspect.mjs';
 const fixture=()=>{
  const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
  const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
@@ -41,4 +41,23 @@ test('retained gateway activation requires the exact explicit approval and inspe
  assert.doesNotThrow(()=>validateGatewayApproval(ci,approval,ids));
  for(const altered of [{...ci,retainedGatewayActivationRequested:false},{...ci,retainedGatewayApproval:'different'},{...ci,retainedAdInspection:{...ci.retainedAdInspection,rollbackSource:'c'.repeat(40)}}])
   assert.throws(()=>validateGatewayApproval(altered,approval,ids),{code:'EXACT_RETAINED_GATEWAY_APPROVAL_REQUIRED'});
+});
+
+test('exact approved expired unknown job stays intact; no other unfinished jobs permitted',()=>{
+ const approval='chat-20261221-retain-10b3dcbc-linux-release';
+ const row={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',
+ request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'898e351b52a0a4652f4b7e883a96f3a2cae5422f4cbb157ffd4eb8d276d87adf',
+ expires_at:1797541671546,finished_at:null,result:'opaque fixture'};
+ const now=row.expires_at+1;
+ const retained=validateRetainedUnknownJobs([row],approval,now);
+ assert.equal(retained.jobId,row.id);
+ assert.equal(retained.state,'outcome_unknown');
+ assert.equal(retained.rowSHA256.length,64);
+ assert.notEqual(validateRetainedUnknownJobs([{...row,result:'changed'}],approval,now).rowSHA256,retained.rowSHA256);
+ for(const rows of [[{...row,id:'other'}],[{...row,state:'running'}],[row,{...row,id:'other'}],[{...row,kind:'shell'}],[{...row,request_hash:'different'}],[{...row,finished_at:now}]]){
+  assert.throws(()=>validateRetainedUnknownJobs(rows,approval,now),{code:'UNFINISHED_REMOTE_JOBS'});
+ }
+ assert.throws(()=>validateRetainedUnknownJobs([row],'unapproved',now),{code:'UNFINISHED_REMOTE_JOBS'});
+ assert.throws(()=>validateRetainedUnknownJobs([row],approval,row.expires_at),{code:'UNFINISHED_REMOTE_JOBS'});
+ assert.equal(validateRetainedUnknownJobs([{...row,state:'completed'}],'unapproved',now),null);
 });

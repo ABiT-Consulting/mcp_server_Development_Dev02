@@ -43,7 +43,7 @@ namespace ABiT.AttendedSupport {
   static string FailureCode(Exception ex){if(ex is GatewayFailure failure)return "HTTP "+failure.Status+" "+failure.Code;if(ex is TaskCanceledException)return "NETWORK_TIMEOUT";if(ex is HttpRequestException)return "NETWORK_ERROR";return ex.GetType().Name;}
   static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
-   http=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false,UseCookies=false }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
+   http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseCookies=false,ConnectTimeout=TimeSpan.FromSeconds(3),PooledConnectionIdleTimeout=TimeSpan.FromMinutes(2) }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
    Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
    var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
    var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
@@ -95,9 +95,22 @@ namespace ABiT.AttendedSupport {
   }
   string PathFor(string host,string action){if(host==null||host.Length!=9||!host.All(Char.IsDigit))throw new InvalidOperationException("Invalid support ID");return "/attended-host/"+host+"/"+action;}
   async Task StartSession() {
-   if(busy||id!=null)return;busy=true;start.Enabled=false;status.Text="Connecting to ABiT Remote…";
-   try{var r=await Post("/attended-host/register",Map(),null);id=Str(r,"id");token=Str(r,"token");if(id==null||id.Length!=9||!id.All(Char.IsDigit)||token==null||token.Length!=43)throw new InvalidOperationException("Invalid registration");code.Text=id.Substring(0,3)+" "+id.Substring(3,3)+" "+id.Substring(6);copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";generation++;timer.Start();}
-   catch(Exception ex){Reset("Connection failed: "+FailureCode(ex));}finally{busy=false;}
+   if(busy||stopping||id!=null)return;
+   busy=true;int g=++generation;start.Enabled=false;stop.Enabled=true;
+   status.Text="Connecting to ABiT Remote…";
+   try{
+    var r=await RegistrationRetry.Run(
+      ()=>Post("/attended-host/register",Map(),null),
+      ex=>IsTransient(ex)&&!(ex is GatewayFailure f&&f.Status==429),
+      (attempt,ex)=>{if(g==generation)status.Text="Network interrupted ("+FailureCode(ex)+"). Retrying "+attempt+"/5…";},
+      ()=>g==generation&&!IsDisposed&&!Disposing,
+      delay=>Task.Delay(delay));
+    if(g!=generation||IsDisposed||Disposing)return;
+    id=Str(r,"id");token=Str(r,"token");
+    if(id==null||id.Length!=9||!id.All(Char.IsDigit)||token==null||token.Length!=43)throw new InvalidOperationException("Invalid registration");
+    code.Text=id.Substring(0,3)+" "+id.Substring(3,3)+" "+id.Substring(6);
+    copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";timer.Start();
+   }catch(Exception ex){if(g==generation&&!IsDisposed&&!Disposing)Reset("Connection failed: "+FailureCode(ex));}finally{busy=false;}
   }
   void Reset(string message){active=false;control=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
   async Task EndSession(string message){

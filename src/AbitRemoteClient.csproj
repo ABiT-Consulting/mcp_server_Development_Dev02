@@ -16,5 +16,5 @@
     <DebugType>none</DebugType>
     <ApplicationManifest>AbitRemoteClient.manifest</ApplicationManifest>
   </PropertyGroup>
-  <ItemGroup><Compile Include="AbitRemoteClient.cs"/></ItemGroup>
+  <ItemGroup><Compile Include="AbitRemoteClient.cs"/><Compile Include="AbitRemoteRetry.cs"/></ItemGroup>
 </Project>

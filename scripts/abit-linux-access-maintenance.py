@@ -78,6 +78,13 @@ def main():
             need(digest(p)==h and (os.readlink(p) if p.is_symlink() else None)==link and not os.path.lexists(b),'UNIT_CHANGED')
             os.rename(p,b);os.symlink('/dev/null',p)
         sc('daemon-reload')
+        # Mesh can exit nonzero on an intentional stop. Reset only that stopped,
+        # effectively masked unit's manager failure flag; do not clear its logs.
+        for u in UNITS:
+            state=props(u)
+            if state['ActiveState']=='failed':
+                need(state['MainPID']=='0' and state['LoadState']=='masked' and state['UnitFileState']=='masked','FAILED_UNIT_NOT_ISOLATED')
+                sc('reset-failed',u)
         record['stage']='isolated';record['isolated']={u:props(u) for u in UNITS};persist()
         applied=json.loads(run(cmd+['--apply']+args+reviewed+['--approval-reference',approval],timeout=120))
         need(applied.get('phase')=='committed_verified','GRANT_NOT_COMMITTED_VERIFIED')

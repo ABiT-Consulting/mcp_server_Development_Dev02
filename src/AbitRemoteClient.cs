@@ -108,20 +108,29 @@ namespace ABiT.AttendedSupport {
      requestId=rid;string who=Str(r,"operator")??"Unknown operator";
      var permission=Bool(r,"control")?"view your screen and control your mouse and keyboard":"view your screen only";
      operatorLabel.Text="Request from "+who;
-     var confirm=MessageBox.Show(this,who+" requests permission to "+permission+".\n\nAccept only if you know and trust this person. Close the window or use STOP SHARING to end access.","ABiT Remote connection request",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2);
+     var confirm=AskLocalConsent(who,permission);
      if(g!=generation)return;
-     bool accept=confirm==DialogResult.Yes;
+     bool accept=confirm;
      var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept),t);
      if(g!=generation)return;
      active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");
      TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
     } else if(state=="active"&&active&&rid==requestId) {
      if(control&&reply.ContainsKey("events")) {var events=reply["events"] as IEnumerable;if(events!=null)foreach(object entry in events){if(!active||g!=generation)break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input);}}
-     if(active&&g==generation)await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",Capture()),t);
+     if(active&&g==generation)await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",CapturePrimaryFrame()),t);
     } else if(active){await EndSession("Connection ended. Sharing stopped.");}
    }catch{if(g==generation)await EndSession("Connection lost. Sharing stopped; reconnect manually.");}finally{busy=false;}
   }
-  string Capture(){
+  bool AskLocalConsent(string who,string permission){
+   using(var dialog=new Form{Text="ABiT Remote connection request",ClientSize=new Size(430,220),FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,MaximizeBox=false,MinimizeBox=false,TopMost=true,Font=new Font("Segoe UI",10)}){
+    var text=new Label{Text=who+" requests permission to "+permission+".\\n\\nAccept only if you know and trust this person. You can stop sharing at any time.",Location=new Point(18,18),Size=new Size(394,128)};
+    var accept=new Button{Text="Accept",DialogResult=DialogResult.Yes,Location=new Point(205,164),Size=new Size(98,36)};
+    var reject=new Button{Text="Reject",DialogResult=DialogResult.No,Location=new Point(314,164),Size=new Size(98,36)};
+    dialog.Controls.AddRange(new Control[]{text,accept,reject});dialog.AcceptButton=reject;dialog.CancelButton=reject;dialog.Shown+=(s,e)=>reject.Focus();
+    return dialog.ShowDialog(this)==DialogResult.Yes;
+   }
+  }
+  string CapturePrimaryFrame(){
    var bounds=Screen.PrimaryScreen.Bounds;
    using(var bmp=new Bitmap(bounds.Width,bounds.Height,PixelFormat.Format24bppRgb)){
     using(var gr=Graphics.FromImage(bmp))gr.CopyFromScreen(bounds.Location,Point.Empty,bounds.Size);

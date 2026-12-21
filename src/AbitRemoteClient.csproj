@@ -8,6 +8,7 @@
     <AssemblyName>ABiT.Remote.Client</AssemblyName>
     <RootNamespace>ABiT.AttendedSupport</RootNamespace>
     <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

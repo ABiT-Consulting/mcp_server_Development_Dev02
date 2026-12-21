@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Diagnostics;
 using System.Drawing.Imaging;
@@ -39,8 +40,23 @@ namespace ABiT.AttendedSupport {
   string id,token,requestId; bool active,control,busy,stopping; int generation,transientFailures;
   readonly Stopwatch recovery=new Stopwatch();
   string phase="idle";
+  Screen[] approvedScreens;
+  int lastMonitor=-1,lastDisplayRevision=-1;
+  bool capturePaused;
+  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool CloseDesktop(IntPtr desktop);
+  [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr obj,int index,StringBuilder name,int length,out int needed);
+  static bool NormalInputDesktop(){
+   var desktop=OpenInputDesktop(0,false,1); // DESKTOP_READOBJECTS only; never switch or access secure desktop.
+   if(desktop==IntPtr.Zero)return false;
+   try{var name=new StringBuilder(128);return GetUserObjectInformation(desktop,2,name,name.Capacity*2,out _)&&String.Equals(name.ToString(),"Default",StringComparison.OrdinalIgnoreCase);}
+   finally{CloseDesktop(desktop);}
+  }
+  static Screen[] CurrentScreens()=>Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.DeviceName,StringComparer.Ordinal).ToArray();
+  static bool SameScreens(Screen[] a,Screen[] b)=>a!=null&&a.Length==b.Length&&a.Zip(b,(x,y)=>x.DeviceName==y.DeviceName&&x.Bounds==y.Bounds&&x.Primary==y.Primary).All(x=>x);
+  static int Number(Dictionary<string,object> m,string k,int fallback)=>m!=null&&m.TryGetValue(k,out var value)&&value is double d&&d>=0&&d<=Int32.MaxValue&&d==Math.Truncate(d)?(int)d:fallback;
   sealed class GatewayFailure:Exception { public readonly int Status; public readonly string Code; public GatewayFailure(int status,string code):base("HTTP "+status+" "+code){Status=status;Code=code;} }
-  static string FailureCode(Exception ex){if(ex is GatewayFailure failure)return "HTTP "+failure.Status+" "+failure.Code;if(ex is TaskCanceledException)return "NETWORK_TIMEOUT";if(ex is HttpRequestException)return "NETWORK_ERROR";return ex.GetType().Name;}
+  static string FailureCode(Exception ex){if(ex is GatewayFailure failure)return "HTTP "+failure.Status+" "+failure.Code;if(ex is Win32Exception win32)return "WIN32_"+win32.NativeErrorCode;if(ex is TaskCanceledException)return "NETWORK_TIMEOUT";if(ex is HttpRequestException)return "NETWORK_ERROR";return ex.GetType().Name;}
   static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
    http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseCookies=false,ConnectTimeout=TimeSpan.FromSeconds(3),PooledConnectionIdleTimeout=TimeSpan.FromMinutes(2) }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
@@ -112,7 +128,7 @@ namespace ABiT.AttendedSupport {
     copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";timer.Start();
    }catch(Exception ex){if(g==generation&&!IsDisposed&&!Disposing)Reset("Connection failed: "+FailureCode(ex));}finally{busy=false;}
   }
-  void Reset(string message){active=false;control=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
+  void Reset(string message){active=false;control=false;approvedScreens=null;lastMonitor=-1;lastDisplayRevision=-1;capturePaused=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
   async Task EndSession(string message){
    if(stopping)return;stopping=true;
    string h=id,t=token,r=requestId;Reset(message);
@@ -132,31 +148,56 @@ namespace ABiT.AttendedSupport {
      requestId=rid;string who=Str(r,"operator")??"Unknown operator";
      var permission=Bool(r,"control")?"view your screen and control your mouse and keyboard":"view your screen only";
      operatorLabel.Text="Request from "+who;
-     var confirm=AskLocalConsent(who,permission);
+     var screens=CurrentScreens();
+     if(screens.Length<1||screens.Length>16||!NormalInputDesktop()){await EndSession("Normal Windows desktop unavailable. Reconnect manually.");return;}
+     var confirm=AskLocalConsent(who,permission+" ("+screens.Length+" connected screen(s); operator may select any of these screens)");
+     if(confirm&&(!NormalInputDesktop()||!SameScreens(screens,CurrentScreens())))confirm=false;
      if(g!=generation)return;
      bool accept=confirm;
      phase="decision";
-     var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept),t);
+     var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept,"monitors",screens.Length),t);
      if(g!=generation)return;
-     active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");
+     active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");approvedScreens=active?screens:null;
      TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
     } else if(state=="active"&&active&&rid==requestId) {
-     // Discard queued input during network recovery, never replay an uncertain delivery.
-     if(control&&transientFailures==0&&reply.ContainsKey("events")) {var events=reply["events"] as IEnumerable;if(events!=null)foreach(object entry in events){if(!active||g!=generation)break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input);}}
-     if(active&&g==generation){
-      phase="capture";
-      string jpeg=CapturePrimaryFrame();
-      phase="frame upload";
-      await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg),t);
+     int monitor=Number(r,"monitor",0),displayRevision=Number(r,"displayRevision",0);
+     if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
+     var screens=CurrentScreens();
+     if(!SameScreens(approvedScreens,screens)||monitor<0||monitor>=screens.Length){await EndSession("Display configuration changed. Request new consent.");return;}
+     var bounds=screens[monitor].Bounds;
+     phase="capture";
+     string jpeg;
+     try{jpeg=CaptureFrame(bounds);}
+     catch(Win32Exception ex){
+      // Windows can withhold pixels while RDP is minimized. No input, no stale frames, no security workaround.
+      capturePaused=true;lastMonitor=-1;lastDisplayRevision=-1;
+      if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
+      status.Text="Screen paused ("+FailureCode(ex)+"). Restore the RDP window to resume.";
+      phase="capture pause";
+      await Post(PathFor(h,"pause"),Map("requestId",rid,"monitor",monitor,"displayRevision",displayRevision),t);
+      if(g==generation){transientFailures=0;recovery.Reset();}
+      return;
      }
-     if(g==generation){transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — use STOP SHARING at any time.";}
+     if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
+     // Discard queued input after interruption, selection change or any failed capture.
+     if(control&&!capturePaused&&transientFailures==0&&lastMonitor==monitor&&lastDisplayRevision==displayRevision&&reply.ContainsKey("events")) {
+      var events=reply["events"] as IEnumerable;
+      if(events!=null)foreach(object entry in events){if(!active||g!=generation||!NormalInputDesktop())break;var input=entry as Dictionary<string,object>;if(input!=null)Apply(input,bounds);}
+     }
+     if(active&&g==generation){
+      if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
+      phase="frame upload";
+      await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg,"monitor",monitor,"displayRevision",displayRevision),t);
+     }
+     if(g==generation){capturePaused=false;lastMonitor=monitor;lastDisplayRevision=displayRevision;transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — Screen "+(monitor+1)+" of "+screens.Length+". STOP SHARING at any time.";}
     } else if(active){await EndSession("Connection ended. Sharing stopped.");}
    }catch(Exception ex){
     if(g==generation){
      string reason=phase+": "+FailureCode(ex);
+     if(active&&ex is GatewayFailure changed&&changed.Code=="DISPLAY_CHANGED"&&(phase=="capture pause"||phase=="frame upload")){lastMonitor=-1;lastDisplayRevision=-1;return;}
      // A brief transport interruption may recover within the original consent lease.
-     // Do not retry decisions, capture failures, auth errors, or any local stop.
-     if(active&&(phase=="poll"||phase=="frame upload")&&IsTransient(ex)&&++transientFailures<=2){
+     // Do not retry decisions, unclassified capture failures, auth errors, or any local stop.
+     if(active&&(phase=="poll"||phase=="frame upload"||phase=="capture pause")&&IsTransient(ex)&&++transientFailures<=2){
       if(!recovery.IsRunning)recovery.Start();
       if(recovery.Elapsed.TotalSeconds<8){status.Text="Connection interrupted ("+reason+"). Retrying…";return;}
      }
@@ -173,8 +214,7 @@ namespace ABiT.AttendedSupport {
     return dialog.ShowDialog(this)==DialogResult.Yes;
    }
   }
-  string CapturePrimaryFrame(){
-   var bounds=Screen.PrimaryScreen.Bounds;
+  string CaptureFrame(Rectangle bounds){
    using(var bmp=new Bitmap(bounds.Width,bounds.Height,PixelFormat.Format24bppRgb)){
     using(var gr=Graphics.FromImage(bmp))gr.CopyFromScreen(bounds.Location,Point.Empty,bounds.Size);
     int w=Math.Min(1280,bmp.Width),h=(int)((long)bmp.Height*w/bmp.Width);if(h>1200){w=(int)((long)w*1200/h);h=1200;}
@@ -186,6 +226,8 @@ namespace ABiT.AttendedSupport {
    }
   }
   // Explicitly attended input only. No elevation, hooks, hidden agent, command execution or persistence.
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  bool FocusOnMonitor(Rectangle bounds){var window=GetForegroundWindow();return window!=IntPtr.Zero&&!ContainsFocus&&Screen.FromHandle(window).Bounds==bounds;}
   [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [StructLayout(LayoutKind.Sequential)] struct INPUT {public uint type;public UNION u;}
   [StructLayout(LayoutKind.Explicit)] struct UNION {[FieldOffset(0)]public MOUSEINPUT mouse;[FieldOffset(0)]public KEYBDINPUT key;}
@@ -194,19 +236,19 @@ namespace ABiT.AttendedSupport {
   [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,INPUT[] inputs,int size);
   static void Key(ushort vk,ushort scan,uint flags){var down=new INPUT{type=1,u=new UNION{key=new KEYBDINPUT{vk=vk,scan=scan,flags=flags}}};var up=down;up.u.key.flags|=2;SendInput(2,new[]{down,up},Marshal.SizeOf(typeof(INPUT)));}
   static readonly Dictionary<string,ushort> Keys=new Dictionary<string,ushort>{{"Enter",13},{"Tab",9},{"Escape",27},{"Backspace",8},{"Delete",46},{"ArrowUp",38},{"ArrowDown",40},{"ArrowLeft",37},{"ArrowRight",39},{"Home",36},{"End",35},{"PageUp",33},{"PageDown",34}};
-  void Apply(Dictionary<string,object> input){
+  void Apply(Dictionary<string,object> input,Rectangle b){
    if(!active||!control)return;
    string kind=Str(input,"kind");
    if(kind=="click"){
     double x=Convert.ToDouble(input["x"]),y=Convert.ToDouble(input["y"]);if(double.IsNaN(x)||double.IsNaN(y)||x<0||x>=1||y<0||y>=1)return;
-    string button=Str(input,"button");if(button!="left"&&button!="right")return;var b=Screen.PrimaryScreen.Bounds;
+    string button=Str(input,"button");if(button!="left"&&button!="right")return;
     var target=new Point(b.Left+(int)(x*b.Width),b.Top+(int)(y*b.Height));
     // The operator cannot click the local control window, which remains available to the client.
     if(Bounds.Contains(target)&&Visible)return;
     Cursor.Position=target;mouse_event(button=="left"?2u:8u,0,0,0,UIntPtr.Zero);mouse_event(button=="left"?4u:16u,0,0,0,UIntPtr.Zero);
    }else if(kind=="key"){
-    ushort key;if(Keys.TryGetValue(Str(input,"key")??"",out key)&&!ContainsFocus)Key(key,0,(key>=33&&key<=40)||key==46?1u:0u);
-   }else if(kind=="text"&&!ContainsFocus){
+    ushort key;if(Keys.TryGetValue(Str(input,"key")??"",out key)&&FocusOnMonitor(b))Key(key,0,(key>=33&&key<=40)||key==46?1u:0u);
+   }else if(kind=="text"&&FocusOnMonitor(b)){
     string value=Str(input,"text");if(value==null||value.Length>32||value.Any(Char.IsControl))return;foreach(char ch in value)Key(0,ch,4);
    }
   }

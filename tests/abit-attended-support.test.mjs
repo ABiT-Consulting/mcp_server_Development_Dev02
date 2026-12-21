@@ -11,3 +11,43 @@ test('view-only consent never grants input',()=>{const {reg,host,request}=fixtur
 test('stop, stale frame, expired lease, invalid events, no new requests while busy',()=>{const {reg,host,request,advance}=fixture();assert.throws(()=>reg.request(ctx,host.id,true),/HOST_BUSY/);reg.decide(host.id,host.token,request.requestId,true);const f=reg.frame(host.id,host.token,request.requestId,image);assert.throws(()=>reg.input(ctx,host.id,request.requestId,f.seq,{kind:'shell',command:'test'}),/INVALID_INPUT/);advance(4000);assert.throws(()=>reg.input(ctx,host.id,request.requestId,f.seq,{kind:'key',key:'Enter'}),/STALE_FRAME/);reg.stopHost(host.id,host.token,request.requestId);assert.equal(reg.status(ctx,host.id,request.requestId).frame,null);assert.throws(()=>reg.frame(host.id,host.token,request.requestId,image),/NOT_ACCEPTED/);const newer=reg.request(ctx,host.id,true);assert.throws(()=>reg.decide(host.id,host.token,request.requestId,true),/REQUEST_UNAVAILABLE/);advance(13000);assert.equal(reg.pollHost(host.id,host.token).request.state,'expired');assert.equal(reg.status(ctx,host.id,newer.requestId).frame,null);});
 
 test('modal local consent may remain open beyond host heartbeat while operator remains present',()=>{const {reg,host,request,advance}=fixture();advance(10000);assert.equal(reg.status(ctx,host.id,request.requestId).state,'pending');advance(10000);assert.equal(reg.status(ctx,host.id,request.requestId).state,'pending');advance(10000);assert.equal(reg.status(ctx,host.id,request.requestId).state,'pending');assert.throws(()=>reg.input(ctx,host.id,request.requestId,1,{kind:'key',key:'Enter'}),/CONTROL_NOT_ACCEPTED/);assert.equal(reg.decide(host.id,host.token,request.requestId,true).state,'active');});
+
+test('multi-monitor selection is consent-bound and invalidates stale frames and input',()=>{
+ const {reg,host,request}=fixture(); const id=host.id,rid=request.requestId,t=host.token;
+ assert.throws(()=>reg.select(ctx,id,rid,1),/NOT_ACCEPTED/);
+ assert.throws(()=>reg.decide(id,t,rid,true,17),/INVALID_MONITORS/);
+ assert.equal(reg.decide(id,t,rid,true,2).monitors,2);
+ const f=reg.frame(id,t,rid,image,0,0);
+ reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'});
+ assert.throws(()=>reg.select({...ctx,sessionId:'other'},id,rid,1),/REQUEST_UNAVAILABLE/);
+ assert.throws(()=>reg.select(ctx,id,rid,2),/INVALID_MONITOR/);
+ const selected=reg.select(ctx,id,rid,1);
+ assert.equal(selected.monitor,1);assert.equal(selected.displayRevision,1);
+ assert.equal(reg.status(ctx,id,rid).frame,null);
+ assert.deepEqual(reg.pollHost(id,t).events,[]);
+ assert.throws(()=>reg.frame(id,t,rid,image,0,0),/DISPLAY_CHANGED/);
+ assert.throws(()=>reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'}),/STALE_FRAME/);
+ const g=reg.frame(id,t,rid,image,1,1);
+ assert.throws(()=>reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'}),/STALE_FRAME/);
+ reg.input(ctx,id,rid,g.seq,{kind:'click',x:0.5,y:0.5,button:'left'});
+ assert.equal(reg.pollHost(id,t).events.length,1);
+});
+test('capture pause clears pixels and input; only fresh consent-bound frame restores control',()=>{
+ const {reg,host,request}=fixture();const id=host.id,rid=request.requestId,t=host.token;
+ assert.throws(()=>reg.pause(id,t,rid,0,0),/NOT_ACCEPTED/);
+ reg.decide(id,t,rid,true,2);
+ const f=reg.frame(id,t,rid,image);
+ reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'});
+ reg.pause(id,t,rid,0,0);
+ assert.equal(reg.status(ctx,id,rid).capturePaused,true);
+ assert.equal(reg.status(ctx,id,rid).frame,null);
+ assert.deepEqual(reg.pollHost(id,t).events,[]);
+ assert.throws(()=>reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'}),/STALE_FRAME/);
+ const g=reg.frame(id,t,rid,image);
+ assert.equal(reg.status(ctx,id,rid).capturePaused,false);
+ assert.throws(()=>reg.input(ctx,id,rid,f.seq,{kind:'key',key:'Enter'}),/STALE_FRAME/);
+ reg.input(ctx,id,rid,g.seq,{kind:'key',key:'Enter'});
+ reg.stopHost(id,t,rid);
+ assert.throws(()=>reg.frame(id,t,rid,image),/NOT_ACCEPTED/);
+ assert.throws(()=>reg.select(ctx,id,rid,1),/NOT_ACCEPTED/);
+});

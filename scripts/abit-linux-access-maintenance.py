@@ -9,11 +9,14 @@ APPROVAL='chat-20261221-linux-ad-grant-restart-approved'
 UNIT_ROOT=pathlib.Path('/home/jimran@abitcons.com/.config/systemd/user')
 NODE='/usr/local/bin/node'
 os.umask(0o077)
+os.environ['XDG_RUNTIME_DIR']='/run/user/'+str(os.getuid())
+os.environ['DBUS_SESSION_BUS_ADDRESS']='unix:path='+os.environ['XDG_RUNTIME_DIR']+'/bus'
+os.environ['XDG_CONFIG_HOME']=str(UNIT_ROOT.parent.parent)
 def need(v,code):
     if not v: raise RuntimeError(code)
 def run(args,timeout=40):
     r=subprocess.run(args,cwd=REPO,timeout=timeout,capture_output=True,text=True)
-    need(r.returncode==0,'COMMAND_FAILED_'+pathlib.Path(args[0]).name)
+    need(r.returncode==0,'COMMAND_FAILED_'+pathlib.Path(args[0]).name.upper().replace('-','_'))
     return r.stdout.strip()
 def sc(*args): return run(['systemctl','--user',*args])
 def props(unit):
@@ -103,4 +106,4 @@ def main():
 if __name__=='__main__':
     try: main()
     except BaseException as exc:
-        print(json.dumps({'phase':'not_verified','code':str(exc) if re.fullmatch('[A-Z0-9_]+',str(exc)) else 'LINUX_MAINTENANCE_ERROR'}),file=sys.stderr);sys.exit(1)
+        print(json.dumps({'phase':'not_verified','code':str(exc) if re.fullmatch('[A-Z0-9_]+',str(exc)) else 'LINUX_MAINTENANCE_'+type(exc).__name__.upper()}),file=sys.stderr);sys.exit(1)

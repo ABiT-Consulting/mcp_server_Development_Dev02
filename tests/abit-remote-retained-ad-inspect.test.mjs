@@ -107,3 +107,13 @@ test('attended retry update requires exact prior rollout and tested new artifact
  assert.doesNotThrow(()=>validateRetainedAdPlan(f));
  f.ci.attendedArtifact.run='11323';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
 });
+
+test('network retry update binds exact previous release and new CI artifact',()=>{
+ const f=fixture();f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval='chat-20261221-attended-network-retry';
+ f.ids.priorRun='11326';f.ids.priorCommit='94f96f6427b0fd94a74b0aaf71b9fb0b7f66ba12';
+ f.ci.attendedArtifact={run:'11327',sha256:'4'.repeat(64)};
+ f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:'11326',protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.ci.attendedArtifact.run='11325';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+});

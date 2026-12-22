@@ -88,38 +88,45 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   return readRetry(()=>request(ERP+endpoint,{headers:{Authorization:'Bearer '+token,Accept:'application/json'}}));
  }
  const operators=new Set(approvedUsers);
+ function rejectPassword(stage){diagnostic(stage,'denied');throw deny();}
  async function portalRead(sid,endpoint){
   const read=()=>request(ERP+'/api/method/'+endpoint,{headers:{Cookie:'sid='+sid,Accept:'application/json'}});
   if(endpoint==='logout')return read();
   try{return await readRetry(read);}catch(e){report(endpoint==='frappe.auth.get_logged_user'?'password-principal':'password-profile',e);throw e;}
  }
  async function passwordLogin(username,password){
-  if(!operators.has(username.toLowerCase()))throw deny();
+  if(!operators.has(username.toLowerCase()))rejectPassword('password-allowlist');
   let response;
   try{
    response=await fetcher(ERP+'/api/method/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams({usr:username,pwd:password}),redirect:'error',signal:AbortSignal.timeout(15000)});
   }catch(e){diagnostic('password-transport',['ETIMEDOUT','ABORT_ERR'].includes(e.code)?'timeout':'unavailable');throw deny(503);}
   let data;try{data=await jsonResponse(response);}catch(e){report('password-response',e);throw e;}
-  const cookies=response.headers.getSetCookie().filter(c=>/^sid=/.test(c));
-  const sid=cookies.length===1?cookies[0].split(';')[0].slice(4):'';
-  if(data.verification||data.tmp_id||!data.message||!/^[-A-Za-z0-9._~]{16,256}$/.test(sid))throw deny();
+  if(data.verification||data.tmp_id)rejectPassword('password-challenge');
+  if(!data.message)rejectPassword('password-message');
+  // Accept repeated identical cookies only. A conflicting session must fail closed.
+  const cookies=[...new Set(response.headers.getSetCookie().filter(c=>/^sid=/.test(c)).map(c=>c.split(';')[0].slice(4)))];
+  if(cookies.length!==1)rejectPassword('password-cookie-count');
+  const sid=cookies[0];
+  if(!/^[-A-Za-z0-9._~]{16,256}$/.test(sid))rejectPassword('password-cookie-format');
   const tokens={sid,expiresAt:now()+SESSION_TTL};
   try{
    const proof=await verify(tokens);
-   if(username.includes('@')&&username.toLowerCase()!==proof.user)throw deny();
+   if(username.includes('@')&&username.toLowerCase()!==proof.user)rejectPassword('password-user-mismatch');
    return {tokens,proof};
   }catch(e){await revoke(tokens);throw e;}
  }
  async function verify(tokens){
   if(tokens.sid){
    const user=(await portalRead(tokens.sid,'frappe.auth.get_logged_user')).message;
-   if(typeof user!=='string'||!user.trim()||/^(guest|administrator)$/i.test(user)||user.length>254||/[\s\x00-\x1f]/.test(user))throw deny();
+   if(typeof user!=='string'||!user.trim()||/^(guest|administrator)$/i.test(user)||user.length>254||/[\s\x00-\x1f]/.test(user))rejectPassword('password-principal-shape');
    const canonical=user.toLowerCase(),attended=operators.has(canonical);
-   if(!attended)throw deny();
+   if(!attended)rejectPassword('password-principal-access');
    {
     const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(['name','enabled','user_type'])});
     const record=(await portalRead(tokens.sid,'frappe.client.get_value?'+query)).message;
-    if(record?.name!==user||record.enabled!==1||record.user_type!=='System User')throw deny();
+    if(record?.name!==user)rejectPassword('password-profile-identity');
+    if(record.enabled!==1&&record.enabled!==true)rejectPassword('password-profile-disabled');
+    if(record.user_type!=='System User')rejectPassword('password-profile-type');
    }
    return {user:canonical,expiresAt:tokens.expiresAt,attended};
   }

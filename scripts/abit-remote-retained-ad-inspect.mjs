@@ -40,6 +40,14 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
       shellMaintenance.stage==='verified' && priorIsAncestor===true &&
       Object.keys(baseline.services).every(u=>['Id','MainPID','ActiveState','SubState'].every(k=>baseline.services[u][k]===shellMaintenance.after?.[u]?.[k])),
       'RUNNING_LINUX_MAINTENANCE_RECEIPT_MISMATCH');
+  } else if(ci.retainedGatewayApproval===staffRedirectApproval) {
+    requireValue(ci.retainedGatewayActivationRequested===true && ids.priorRun==='11344' &&
+      ids.priorCommit==='1a4e50f1a0c30629732d3314dbde2ce076c85f47' && prior?.schema===1 &&
+      prior.phase==='verified' && prior.candidate===ids.priorCommit && prior.ciRun===ids.priorRun &&
+      prior.protectedStateUnchanged===true && prior.staffLoginPageVerified===true && prior.staffAnonymousDownloadDenied===true &&
+      priorIsAncestor===true && same(prior.servicesAfter,baseline.services) &&
+      /^[a-f0-9]{64}$/.test(baseline.protectedHashes?.['staff-oauth.pending.json']||'') &&
+      baseline.protectedHashes['gateway/staff-oauth.json']===baseline.protectedHashes['staff-oauth.pending.json'],'STAFF_REDIRECT_RECEIPT_MISMATCH');
   } else if(ci.retainedGatewayApproval===staffTransportApproval) {
     requireValue(ci.retainedGatewayActivationRequested===true && ids.priorRun==='11343' &&
       ids.priorCommit==='1046087cddc9f535342d9783027ea96cd0db99f8' && prior?.schema===1 &&
@@ -97,7 +105,7 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
     prior.runId === ids.priorRun && prior.provider === CURRENT_AD_CI_PROVIDER && prior.configurationChangeVerified === true &&
     priorIsAncestor === true && same(prior.servicesAfter,baseline.services),'RUNNING_RELEASE_RECEIPT_MISMATCH');
   requireValue(/^[a-f0-9]{64}$/.test(priorInstallerHash) && /^[a-f0-9]{64}$/.test(candidateInstallerHash) &&
-    (shellMaintenance || isAttendedApproval(ci.retainedGatewayApproval) || ci.retainedGatewayApproval===staffApproval || ci.retainedGatewayApproval===staffRecoveryApproval || ci.retainedGatewayApproval===staffUnifiedApproval || ci.retainedGatewayApproval===staffPasswordApproval || ci.retainedGatewayApproval===staffTransportApproval ? candidateInstallerHash === priorInstallerHash : candidateInstallerHash !== priorInstallerHash) && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
+    (shellMaintenance || isAttendedApproval(ci.retainedGatewayApproval) || ci.retainedGatewayApproval===staffApproval || ci.retainedGatewayApproval===staffRecoveryApproval || ci.retainedGatewayApproval===staffUnifiedApproval || ci.retainedGatewayApproval===staffPasswordApproval || ci.retainedGatewayApproval===staffTransportApproval || ci.retainedGatewayApproval===staffRedirectApproval ? candidateInstallerHash === priorInstallerHash : candidateInstallerHash !== priorInstallerHash) && priorInstallerHash === publicInstallerHash,'PUBLIC_INSTALLER_BASELINE_MISMATCH');
   return {
     status:'read_only_release_preflight_passed', candidate:ids.candidate, ciRun:ids.ciRun,
     rollbackSource:ids.priorCommit, priorActivationRun:ids.priorRun,
@@ -155,6 +163,7 @@ const attendedNetworkApproval='chat-20261221-attended-network-retry';
 const attendedMonitorApproval='chat-20261221-attended-monitor-update';
 const staffApproval='chat-20261222-erp-staff-attended-live';
 const staffRecoveryApproval='chat-20261222-mcp-staff-login-recovery';
+const staffRedirectApproval='chat-20261222-mcp-13-staff-redirect';
 const staffTransportApproval='chat-20261222-mcp-13-staff-transport';
 const staffPasswordApproval='chat-20261222-mcp-13-staff-password';
 const staffUnifiedApproval='chat-20261222-mcp-unified-staff-login';
@@ -170,7 +179,7 @@ const terminalJobStates=new Set(['completed','failed','timed_out','cancelled','r
 export function validateRetainedUnknownJobs(rows,approval,now=Date.now()) {
   const unfinished=rows.filter(row=>!terminalJobStates.has(row.state));
   if (!unfinished.length) return null;
-  requireValue([retainedUnknownApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval,staffApproval,staffRecoveryApproval,staffUnifiedApproval,staffPasswordApproval,staffTransportApproval].includes(approval) && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
+  requireValue([retainedUnknownApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval,staffApproval,staffRecoveryApproval,staffUnifiedApproval,staffPasswordApproval,staffTransportApproval,staffRedirectApproval].includes(approval) && unfinished.length===1,'UNFINISHED_REMOTE_JOBS');
   const row=unfinished[0];
   requireValue(row.id==='10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656' &&
     row.kind==='file_write' && row.state==='outcome_unknown' &&
@@ -193,7 +202,7 @@ export function validateShellFixUnfinished(rows,approval,now=Date.now()){
   return [older,{jobId:linux.id,state:linux.state,rowSHA256:sha256(JSON.stringify(linux))}];
 }
 function inspectUnfinishedJobs(ci) {
-  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval,staffApproval,staffRecoveryApproval,staffUnifiedApproval,staffPasswordApproval,staffTransportApproval].includes(ci.retainedGatewayApproval)) {
+  if (ci.retainedGatewayActivationRequested!==true || ![retainedUnknownApproval,shellFixApproval,attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval,staffApproval,staffRecoveryApproval,staffUnifiedApproval,staffPasswordApproval,staffTransportApproval,staffRedirectApproval].includes(ci.retainedGatewayApproval)) {
     g.assertNoUnfinishedJobs(); return null;
   }
   const filename=path.join(g.runtime,'gateway/jobs.sqlite');
@@ -236,7 +245,7 @@ export async function inspectRetainedAdRelease(ids) {
   const stem=ids.ciRun+'-'+ids.candidate.slice(0,12);
   const ci=readReceipt('ar-ci-'+stem+'.json');
   const shellFix=ci.retainedGatewayApproval===shellFixApproval;
-  const prior=readReceipt(((isAttendedApproval(ci.retainedGatewayApproval)||ci.retainedGatewayApproval===staffApproval||ci.retainedGatewayApproval===staffRecoveryApproval||ci.retainedGatewayApproval===staffUnifiedApproval||ci.retainedGatewayApproval===staffPasswordApproval||ci.retainedGatewayApproval===staffTransportApproval)?'ar-retained-gateway-activation-':shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
+  const prior=readReceipt(((isAttendedApproval(ci.retainedGatewayApproval)||ci.retainedGatewayApproval===staffApproval||ci.retainedGatewayApproval===staffRecoveryApproval||ci.retainedGatewayApproval===staffUnifiedApproval||ci.retainedGatewayApproval===staffPasswordApproval||ci.retainedGatewayApproval===staffTransportApproval||ci.retainedGatewayApproval===staffRedirectApproval)?'ar-retained-gateway-activation-':shellFix?'ar-ci-':'ar-ad-activation-')+ids.priorRun+'-'+ids.priorCommit.slice(0,12)+'.json');
   const priorReconciliation=ci.retainedGatewayApproval===attendedMonitorApproval?{
     original:readPinnedReceipt('ar-ci-11328-cbbddb277054.json','a91bc970f07eb53a8a90501ec4b93dce1158125f66108e515ea0c98a5be84511'),
     verified:readPinnedReceipt('ar-ci-11331-cbbddb277054.json','b71740b20cc8d50314406c8261458ece9753864e919c0b6a3421fe8dad540d01')
@@ -251,6 +260,14 @@ export async function inspectRetainedAdRelease(ids) {
     const changes=git(['diff','--name-only',ids.priorCommit,ids.candidate]).toString('utf8').trim().split('\n');
     requireValue(changes.length>0&&changes.every(p=>allowed.has(p)),'ATTENDED_RELEASE_SCOPE_MISMATCH');
     requireValue(git(['diff','--name-only',attendedReleaseProfile(ci.retainedGatewayApproval).artifactCommit,ids.candidate,'--','src/AbitRemoteClient.cs','src/AbitRemoteClient.csproj','src/AbitRemoteClient.manifest','src/AbitRemoteRetry.cs']).length===0,'ARTIFACT_SOURCE_MISMATCH');
+  }
+  if(ci.retainedGatewayApproval===staffRedirectApproval){
+    const allowed=new Set(['src/abit-remote-auth.mjs','tests/abit-remote-platform.test.mjs','src/abit-erp-staff-auth.mjs','tests/abit-erp-staff-auth.test.mjs','scripts/abit-remote-retained-ad-inspect.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
+    const changes=git(['diff','--name-only',ids.priorCommit,ids.candidate]).toString('utf8').trim().split('\n');
+    requireValue(changes.length>0&&changes.every(p=>allowed.has(p)),'STAFF_REDIRECT_SCOPE_MISMATCH');
+    requireValue(g.hashFile(path.join(g.runtime,'ar-retained-gateway-activation-11344-1a4e50f1a0c3.json'),{privateFile:true})==='a0687524da2d231f252eed2315cb7d9c13261cc6239f1aa95bc72cf6d84e5b7b','STAFF_REDIRECT_PRIOR_RECEIPT_HASH_MISMATCH');
+    const priorCI=readPinnedReceipt('ar-ci-11344-1a4e50f1a0c3.json','74e423f75ad8e4cb03b071bc20843b81a88f7bc7b0deb74385dd7c5b52a31d0f');
+    requireValue(same(priorCI.baseline.protectedHashes,baseline.protectedHashes),'STAFF_REDIRECT_CONFIG_CHANGED');
   }
   if(ci.retainedGatewayApproval===staffTransportApproval){
     const allowed=new Set(['src/abit-erp-staff-auth.mjs','tests/abit-erp-staff-auth.test.mjs','scripts/abit-remote-retained-ad-inspect.mjs','tests/abit-remote-retained-ad-inspect.test.mjs']);
@@ -301,7 +318,7 @@ export async function inspectRetainedAdRelease(ids) {
   const tapHash=g.hashFile(tap,{privateFile:true});
   git(['merge-base','--is-ancestor',ids.priorCommit,ids.candidate]);
   const retainedUnknown=inspectUnfinishedJobs(ci);
-  if(ci.retainedGatewayApproval===staffApproval||ci.retainedGatewayApproval===staffRecoveryApproval||ci.retainedGatewayApproval===staffUnifiedApproval||ci.retainedGatewayApproval===staffPasswordApproval||ci.retainedGatewayApproval===staffTransportApproval)requireValue(same(retainedUnknown,prior.preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
+  if(ci.retainedGatewayApproval===staffApproval||ci.retainedGatewayApproval===staffRecoveryApproval||ci.retainedGatewayApproval===staffUnifiedApproval||ci.retainedGatewayApproval===staffPasswordApproval||ci.retainedGatewayApproval===staffTransportApproval||ci.retainedGatewayApproval===staffRedirectApproval)requireValue(same(retainedUnknown,prior.preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
   if(priorReconciliation){
     requireValue(same(retainedUnknown,prior.preflight.retainedUnknown),'UNFINISHED_JOB_STATE_CHANGED');
     const denied=await fetchRetainedPublic('/attended/download',65536);
@@ -452,7 +469,7 @@ export async function activateRetainedGateway(ids,approval) {
       requireValue(denied.status===401,'ANONYMOUS_ATTENDED_DOWNLOAD_NOT_DENIED');
       record.anonymousDownloadDenied=true;
     }
-    if(approval===staffUnifiedApproval||approval===staffPasswordApproval||approval===staffTransportApproval){
+    if(approval===staffUnifiedApproval||approval===staffPasswordApproval||approval===staffTransportApproval||approval===staffRedirectApproval){
       const login=await fetchRetainedPublic('/login',65536),old=await fetchRetainedPublic('/staff/login',65536),denied=await fetchRetainedPublic('/staff/attended/download',65536);
       requireValue(login.status===200&&login.bytes.toString('utf8').includes('action="/staff/login"')&&login.bytes.toString('utf8').includes('Sign in with ERP staff account')&&old.status===303&&denied.status===403,'STAFF_UNIFIED_PUBLIC_POSTCHECK_FAILED');
       record.staffLoginPageVerified=true;record.staffAnonymousDownloadDenied=true;

@@ -438,11 +438,15 @@ test('staff signs in directly from the existing gateway login without changing t
       }}}});
     await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
     const req=(route,opts={})=>fetch(base+route,{...opts,headers:{Host:'remote.example.test',...(opts.headers||{})}});
-    const html=await req('/login').then(r=>r.text());
+    const loginPage=await req('/login');
+    assert.match(loginPage.headers.get('content-security-policy'),/form-action 'self' https:\/\/erp\.abit\.ai;/);
+    const html=await loginPage.text();
     assert.match(html,/<form method="post" action="\/staff\/login"><button type="submit">Sign in with ERP staff account<\/button>/);
     assert.ok(html.indexOf('action="/staff/login"')<html.indexOf('action="/login"'));
     assert.match(html,/Windows account password/);
-    const native=await req('/login?returnTo=%2Fconsole%2F').then(r=>r.text());
+    const nativePage=await req('/login?returnTo=%2Fconsole%2F');
+    assert.ok(!nativePage.headers.get('content-security-policy').includes('https://erp.abit.ai'));
+    const native=await nativePage.text();
     assert.doesNotMatch(native,/action="\/staff\/login"/);
     const old=await req('/staff/login',{redirect:'manual'});
     assert.equal(old.status,303);assert.equal(old.headers.get('location'),'/login');

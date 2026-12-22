@@ -40,7 +40,9 @@ async function fixture(t,{holdTags=new Set(),onAuthenticate}={}){
   await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const origin='http://127.0.0.1:'+server.address().port;
+  const diagnostics=[];
   const proxy=createConsoleProxy({
+    websocketDiagnostic:event=>diagnostics.push(event),
     publicUrl:origin,meshBaseUrl:'http://127.0.0.1:'+upstream.address().port+'/console/',
     authenticate:async req=>{
       const key=String(req.headers.cookie||'').replace(/^test-session=/,'');
@@ -64,7 +66,7 @@ async function fixture(t,{holdTags=new Set(),onAuthenticate}={}){
     server.closeAllConnections();upstream.closeAllConnections();
     await Promise.all([new Promise(resolve=>server.close(resolve)),new Promise(resolve=>upstream.close(resolve)),new Promise(resolve=>mesh.close(resolve))]);
   });
-  return {proxy,active,held,remotes,calls,raw,open,release,requests,origin};
+  return {proxy,active,held,remotes,calls,raw,open,release,requests,origin,diagnostics};
 }
 function rejected(ws){
   return bounded(new Promise((resolve,reject)=>{
@@ -168,4 +170,31 @@ test('authenticated native HTTP uses only the verified delegated cookie',async t
   assert.deepEqual([...url.searchParams],[['view','devices']]);
   assert.equal(request.authorization,undefined);
   assert.equal(request.meshAuth,undefined);
+});
+
+
+test('directory unavailability and denial fail closed with distinct safe WebSocket diagnostics',async t=>{
+  const f=await fixture(t,{onAuthenticate:({key,principal})=>{
+    if(key==='a')throw Object.assign(new Error('private diagnostic marker'),{code:'AD_DIRECTORY_UNAVAILABLE'});
+    if(key==='b')throw Object.assign(new Error('private diagnostic marker'),{code:'AD_DIRECTORY_DENIED'});
+    return principal;
+  }});
+  assert.equal(await rejected(f.raw('a','sensitive-query')),503);
+  assert.equal(await rejected(f.raw('b','sensitive-query')),403);
+  assert.equal(f.remotes.size,0);
+  assert.deepEqual(f.diagnostics.map(({stage,status})=>({stage,status})),[
+    {stage:'authentication-error',status:503},{stage:'authentication-error',status:403}
+  ]);
+  assert.doesNotMatch(JSON.stringify(f.diagnostics),/private diagnostic marker|sensitive-query|synthetic-mesh/);
+});
+
+test('successful WebSocket emits only bounded handshake metadata',async t=>{
+  const f=await fixture(t);
+  const a=await f.open('a','sensitive-query');
+  await echo(a,'authorized payload');
+  assert.equal(f.diagnostics.length,1);
+  assert.deepEqual(Object.keys(f.diagnostics[0]).sort(),['elapsedMs','event','kind','stage','status']);
+  assert.equal(f.diagnostics[0].status,101);
+  assert.equal(f.diagnostics[0].stage,'upgraded');
+  assert.doesNotMatch(JSON.stringify(f.diagnostics),/sensitive-query|synthetic-mesh|authorized payload/);
 });

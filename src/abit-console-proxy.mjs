@@ -15,7 +15,7 @@ function sessionBoundTarget(value, upstream) {
   for (const key of keys) target.searchParams.delete(key);
   return target;
 }
-export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
+export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa,websocketDiagnostic=()=>{}}) {
   const publicOrigin=new URL(publicUrl).origin,upstream=new URL(meshBaseUrl),connections=new Set(),sessions=new Map();
   let closed=false;
   if(upstream.pathname!=='/console/'||upstream.search||upstream.hash)throw new Error('MeshCentral must use the console domain at /console/');
@@ -115,16 +115,25 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
   };
   const upgrade=async(req,socket,head)=>{
     if(!allowed(req))return false;
-    const fail=code=>{if(!socket.destroyed)socket.end('HTTP/1.1 '+code+' \r\nConnection: close\r\nContent-Length: 0\r\n\r\n',()=>socket.destroy());};
+    // Only fixed labels and elapsed time: never log URL/query, cookies, account,
+    // credentials, forwarded headers, or raw upstream exception text.
+    const started=Date.now();
+    const kind=req.url?.split('?')[0]==='/console/control.ashx'?'control':'other';
+    const report=(stage,status)=>{try{websocketDiagnostic({event:'console.websocket',kind,stage,status,elapsedMs:Math.max(0,Date.now()-started)});}catch{/* diagnostics must not affect access */}};
     let connection;
+    // The client can reset while asynchronous directory/session authorization is
+    // pending, before a connection object exists.
+    socket.on('error',()=>{if(connection)finish(connection);else socket.destroy();});
+    const fail=(code,stage)=>{report(stage,Number(code.slice(0,3)));if(!socket.destroyed)socket.end('HTTP/1.1 '+code+' \r\nConnection: close\r\nContent-Length: 0\r\n\r\n',()=>socket.destroy());};
+    const authFailure=error=>error?.code==='AD_DIRECTORY_UNAVAILABLE'?'503 Service Unavailable':error?.code==='AD_DIRECTORY_DENIED'?'403 Forbidden':'401 Unauthorized';
     try{
-      if(closed){fail('503 Service Unavailable');return true;}
-      if(req.headers.origin!==publicOrigin){fail('403 Forbidden');return true;}
+      if(closed){fail('503 Service Unavailable','shutdown');return true;}
+      if(req.headers.origin!==publicOrigin){fail('403 Forbidden','origin');return true;}
       const ctx=await authenticate(req);
-      if(!ctx){fail('401 Unauthorized');return true;}
-      if(closed||socket.destroyed){fail('503 Service Unavailable');return true;}
+      if(!ctx){fail('401 Unauthorized','authentication');return true;}
+      if(closed||socket.destroyed){fail('503 Service Unavailable','client-closed-or-shutdown');return true;}
       const target=sessionBoundTarget(req.url,upstream);
-      if(target.origin!==upstream.origin){fail('400 Bad Request');return true;}
+      if(target.origin!==upstream.origin){fail('400 Bad Request','target');return true;}
       connection={socket,remote:null,request:null,sessionId:typeof ctx.sessionId==='string'&&ctx.sessionId?ctx.sessionId:null,timer:null,closed:false};
       connections.add(connection);
       if(connection.sessionId){
@@ -132,12 +141,11 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
         if(!owned)sessions.set(connection.sessionId,owned=new Set());
         owned.add(connection);
       }
-      socket.on('error',()=>finish(connection));
       socket.on('close',()=>finish(connection));
-      if(!setExpiry(connection,ctx)){finish(connection,'401 Unauthorized');return true;}
+      if(!setExpiry(connection,ctx)){report('expired',401);finish(connection,'401 Unauthorized');return true;}
       const outgoingRequest=transport.request(target,{headers:outgoing(req,ctx,true),ca:tlsCa,rejectUnauthorized:true});
       connection.request=outgoingRequest;
-      outgoingRequest.setTimeout(30000,()=>finish(connection,'502 Bad Gateway'));
+      outgoingRequest.setTimeout(30000,()=>{if(!connection.closed)report('upstream-timeout',502);finish(connection,'502 Bad Gateway');});
       outgoingRequest.on('upgrade',async(response,remote,remoteHead)=>{
         if(connection.closed){remote.destroy();return;}
         connection.remote=remote;
@@ -150,20 +158,22 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa}) {
           const current=await authenticate(req);
           if(connection.closed||closed){finish(connection);return;}
           if(!current||current.sessionId!==ctx.sessionId||current.userId!==ctx.userId||current.meshCookie!==ctx.meshCookie||!setExpiry(connection,current)){
-            finish(connection,'401 Unauthorized');return;
+            report('reauthentication',401);finish(connection,'401 Unauthorized');return;
           }
+          report('upgraded',101);
           const headers=replyHeaders(response.headers,true);
           socket.write('HTTP/1.1 101 Switching Protocols\r\n'+Object.entries(headers).map(([k,v])=>k+': '+v).join('\r\n')+'\r\n\r\n');
           if(head.length)remote.write(head);if(remoteHead.length)socket.write(remoteHead);
           socket.pipe(remote);remote.pipe(socket);
-        }catch{finish(connection,'401 Unauthorized');}
+        }catch(error){const status=authFailure(error);if(!connection.closed)report('reauthentication',Number(status.slice(0,3)));finish(connection,status);}
       });
-      outgoingRequest.on('response',response=>{response.resume();finish(connection,'502 Bad Gateway');});
-      outgoingRequest.on('error',()=>finish(connection,'502 Bad Gateway'));
+      outgoingRequest.on('response',response=>{response.resume();if(!connection.closed)report('upstream-rejected',Number(response.statusCode)||502);finish(connection,'502 Bad Gateway');});
+      outgoingRequest.on('error',()=>{if(!connection.closed)report('upstream-error',502);finish(connection,'502 Bad Gateway');});
       outgoingRequest.end();
       return true;
-    }catch{
-      if(connection)finish(connection,'401 Unauthorized');else fail('401 Unauthorized');
+    }catch(error){
+      const status=authFailure(error);
+      if(connection){report('authentication-error',Number(status.slice(0,3)));finish(connection,status);}else fail(status,'authentication-error');
       return true;
     }
   };

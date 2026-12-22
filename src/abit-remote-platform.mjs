@@ -111,7 +111,7 @@ export function createRemotePlatform(options={}){
     app.get(REMOTE_BRAND.logoPath,(_req,res)=>res.set({'Cache-Control':'public, max-age=3600','Access-Control-Allow-Origin':'*'}).type('image/png').sendFile(path.join(sourceDirectory,'abit-remote-ar.png')));
     app.get(brandIconAliases,(_req,res)=>res.set('Access-Control-Allow-Origin','*').redirect(308,REMOTE_BRAND.logoPath));
     auth.install(app);
-    proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>authenticateDashboard(req),tlsCa:options.tlsCa});
+    proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>authenticateDashboard(req),tlsCa:options.tlsCa,websocketDiagnostic:event=>console.log(JSON.stringify(event))});
     if(options.meshAgentBaseUrl){
       agentProxy=createAgentProxy({publicUrl,meshAgentBaseUrl:options.meshAgentBaseUrl,tlsCa:options.tlsCa});
       app.use(async(req,res,next)=>{

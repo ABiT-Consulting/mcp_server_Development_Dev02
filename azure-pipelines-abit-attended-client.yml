@@ -5,10 +5,18 @@ parameters:
 - name: nativeIssue2Candidate
   type: boolean
   default: false
+- name: nativeIssue2PatchedAgent
+  type: boolean
+  default: false
 pool:
-  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
-  demands:
-  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+  \${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
+    name: Default
+    demands:
+    - Agent.Name -equals DEV-02
+  \${{ else }}:
+    name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+    demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
 steps:
 - ${{ if eq(parameters.nativeIssue2Candidate, true) }}:
   - checkout: self

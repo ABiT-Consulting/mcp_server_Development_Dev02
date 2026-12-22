@@ -109,27 +109,31 @@ namespace ABiT.AttendedSupport {
   static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
    http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseCookies=false,ConnectTimeout=TimeSpan.FromSeconds(3),PooledConnectionIdleTimeout=TimeSpan.FromMinutes(2) }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
-   Text="ABiT Remote — Attended Support"; AutoScaleMode=AutoScaleMode.Dpi; AutoScaleDimensions=new SizeF(96,96); ClientSize=new Size(520,490); MinimumSize=Size; FormBorderStyle=FormBorderStyle.Sizable; MaximizeBox=true; MinimizeBox=true; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
-   var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
-   var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
-   code.Text="—";code.Font=new Font("Segoe UI",27,FontStyle.Bold);code.Location=new Point(24,91);code.Size=new Size(330,48);
-   copy.Text="Copy ID";copy.Location=new Point(350,100);copy.Size=new Size(85,34);copy.Enabled=false;
+   SuspendLayout();
+   Text="ABiT Remote — Attended Support";AutoScaleMode=AutoScaleMode.None;
+   FormBorderStyle=FormBorderStyle.Sizable;MaximizeBox=true;MinimizeBox=true;
+   StartPosition=FormStartPosition.CenterScreen;BackColor=Color.White;ForeColor=Color.FromArgb(20,38,65);
+   ClientSize=new Size(600,540);MinimumSize=SizeFromClientSize(new Size(400,360));
+   var heading=new Label{Text="ABiT Remote"};
+   var caption=new Label{Text="Your temporary support ID"};
+   code.Text="—";
+   copy.Text="Copy ID";copy.Enabled=false;
    copy.Click+=(s,e)=>{if(id!=null)Clipboard.SetText(id);};
-   status.Text="Start a support session to get an ID.";status.Location=new Point(25,153);status.Size=new Size(410,54);
-   operatorLabel.Location=new Point(25,208);operatorLabel.Size=new Size(410,30);
-   start.Text="Get support ID";start.Location=new Point(25,243);start.Size=new Size(170,35);start.Click+=async(s,e)=>await StartSession();
-   stop.Text="STOP SHARING";stop.Location=new Point(255,243);stop.Size=new Size(180,35);stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
-   var panel=new Panel{Size=new Size(510,480),BackColor=Color.White};
-   var install=new Button{Text="Install",Location=new Point(355,20),Size=new Size(130,34)};
+   status.Text="Start a support session to get an ID.";
+   operatorLabel.AutoEllipsis=true;
+   start.Text="Get support ID";start.Click+=async(s,e)=>await StartSession();
+   stop.Text="STOP SHARING";stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
+   var viewport=new Panel{Dock=DockStyle.Fill,AutoScroll=true};
+   var panel=new Panel{BackColor=Color.White};
+   var install=new Button{Text="Install"};
    var installedPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","ABiT Remote","ABiT.Remote.Client.exe");
    if(String.Equals(Environment.ProcessPath,installedPath,StringComparison.OrdinalIgnoreCase)){install.Text="Installed";install.Enabled=false;}
    install.Click+=(s,e)=>InstallClient(installedPath,install);
-   copy.Left=400;stop.Left=305;status.Width=operatorLabel.Width=460;
-   var divider=new Panel{BackColor=Color.FromArgb(215,224,235),Location=new Point(25,302),Size=new Size(460,1)};
-   var remote=new Label{Text="Connect to another PC",Location=new Point(22,320),Font=new Font("Segoe UI",14,FontStyle.Bold),AutoSize=true};
-   var peer=new TextBox{AccessibleName="Remote support ID",PlaceholderText="9-digit support ID",Location=new Point(25,366),Size=new Size(265,36),MaxLength=15,Font=new Font("Segoe UI",14)};
-   var input=new CheckBox{Text="Request mouse and keyboard",AutoSize=true,Location=new Point(25,415)};
-   var connect=new Button{Text="Connect",Location=new Point(305,364),Size=new Size(180,38),BackColor=Color.FromArgb(29,85,176),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+   var divider=new Panel{BackColor=Color.FromArgb(215,224,235)};
+   var remote=new Label{Text="Connect to another PC"};
+   var peer=new TextBox{AccessibleName="Remote support ID",PlaceholderText="9-digit support ID",AutoSize=false,MaxLength=15};
+   var input=new CheckBox{Text="Request mouse and keyboard",AutoSize=false};
+   var connect=new Button{Text="Connect",BackColor=Color.FromArgb(29,85,176),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
    connect.Click+=(s,e)=>{
     string target=PeerId.Parse(peer.Text,id);
     if(target==null){MessageBox.Show(this,"Enter a different PC’s 9-digit support ID.","ABiT Remote");peer.Focus();return;}
@@ -137,10 +141,32 @@ namespace ABiT.AttendedSupport {
     using(var viewer=new OperatorWindow(target,input.Checked))viewer.ShowDialog(this);
    };
    peer.KeyDown+=(s,e)=>{if(e.KeyCode==System.Windows.Forms.Keys.Enter){e.SuppressKeyPress=true;connect.PerformClick();}};
-   panel.Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop,install,divider,remote,peer,input,connect});
-   BackColor=Color.FromArgb(239,244,250);Controls.Add(panel);
-   void CenterPanel(){panel.Location=new Point(Math.Max(0,(ClientSize.Width-panel.Width)/2),Math.Max(0,(ClientSize.Height-panel.Height)/2));}
-   Resize+=(s,e)=>CenterPanel();Shown+=(s,e)=>CenterPanel();CenterPanel();
+   var items=new Control[]{heading,install,caption,code,copy,status,operatorLabel,start,stop,divider,remote,peer,input,connect};
+   foreach(var c in items)if(c is Label label)label.TextAlign=ContentAlignment.MiddleLeft;
+   panel.Controls.AddRange(items);viewport.Controls.Add(panel);Controls.Add(viewport);
+   var fonts=new List<Font>();int lastScale=-1;bool arranging=false;
+   void Arrange(){
+    if(arranging||WindowState==FormWindowState.Minimized||IsDisposed)return;
+    arranging=true;panel.SuspendLayout();
+    try{
+     var layout=new ClientLayout(viewport.ClientSize.Width,viewport.ClientSize.Height,DeviceDpi);
+     int scale=(int)Math.Round(layout.Scale*100);
+     if(lastScale!=scale){
+      var old=fonts;fonts=new List<Font>();
+      Font Make(float size,FontStyle style=FontStyle.Regular){
+       var font=new Font("Segoe UI",size*scale/100f,style,GraphicsUnit.Pixel);fonts.Add(font);return font;
+      }
+      panel.Font=Make(15);heading.Font=Make(30,FontStyle.Bold);code.Font=Make(35,FontStyle.Bold);
+      remote.Font=Make(20,FontStyle.Bold);peer.Font=Make(19);lastScale=scale;
+      foreach(var f in old)f.Dispose();
+     }
+     panel.Size=layout.Canvas;
+     for(int n=0;n<items.Length;n++)items[n].Bounds=layout.Bounds[n];
+    }finally{panel.ResumeLayout();arranging=false;}
+   }
+   viewport.Resize+=(s,e)=>Arrange();Shown+=(s,e)=>Arrange();DpiChanged+=(s,e)=>Arrange();
+   Disposed+=(s,e)=>{foreach(var f in fonts)f.Dispose();};
+   ResumeLayout(true);Arrange();
    timer.Tick+=async(s,e)=>await Tick();
    SystemEvents.SessionSwitch+=OnSessionSwitch;
    FormClosing+=(s,e)=>{generation++;active=false;control=false;timer.Stop();SystemEvents.SessionSwitch-=OnSessionSwitch;};

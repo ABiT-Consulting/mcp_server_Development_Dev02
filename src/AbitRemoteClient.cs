@@ -15,6 +15,8 @@ using System.Threading.Tasks;
 using System.Text.Json;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
 
 namespace ABiT.AttendedSupport {
  static class Program {
@@ -29,6 +31,53 @@ namespace ABiT.AttendedSupport {
    } else if(args.Length!=0) return;
    ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
    Application.Run(new Client(origin));
+  }
+ }
+ sealed class OperatorWindow : Form {
+  const string GatewayOrigin="https://mcp.abit.ai";
+  readonly WebView2 browser=new WebView2{Dock=DockStyle.Fill};
+  readonly string peer;readonly bool input;
+  bool submitted;
+  public OperatorWindow(string target,bool control){
+   peer=target;input=control;
+   Text="ABiT Remote — "+peer;WindowState=FormWindowState.Maximized;StartPosition=FormStartPosition.CenterScreen;
+   Controls.Add(browser);Shown+=async(s,e)=>await Open();
+  }
+  static bool Trusted(string url)=>Uri.TryCreate(url,UriKind.Absolute,out var u)&&u.GetLeftPart(UriPartial.Authority)==GatewayOrigin&&u.UserInfo=="";
+  async Task Open(){
+   try{
+    browser.CreationProperties=new CoreWebView2CreationProperties{UserDataFolder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ABiT Remote","Viewer"),IsInPrivateModeEnabled=true};
+    await browser.EnsureCoreWebView2Async();
+    if(IsDisposed)return;
+    var core=browser.CoreWebView2;
+    core.Settings.IsPasswordAutosaveEnabled=false;core.Settings.IsGeneralAutofillEnabled=false;
+    core.NavigationStarting+=(s,e)=>{if(!Trusted(e.Uri))e.Cancel=true;};
+    core.NewWindowRequested+=(s,e)=>e.Handled=true;
+    core.NavigationCompleted+=async(s,e)=>{
+     if(IsDisposed||submitted||!Trusted(core.Source))return;
+     if(!e.IsSuccess){MessageBox.Show(this,"Could not open ABiT Remote. Check your connection and retry.");return;}
+     var path=new Uri(core.Source).AbsolutePath;
+     if(path=="/"){core.Navigate(GatewayOrigin+"/attended");return;}
+     if(path!="/attended"&&path!="/staff/attended")return;
+     submitted=true;
+     try{
+      for(int i=0;i<100&&!IsDisposed;i++){
+       var result=await core.ExecuteScriptAsync("(()=>{if(location.origin!=='https://mcp.abit.ai'||!['/attended','/staff/attended'].includes(location.pathname))return 'stop';let f=document.getElementById('request');if(!f||f.dataset.ready!=='yes')return 'wait';document.getElementById('id').value='"+peer+"';document.getElementById('control').checked="+(input?"true":"false")+";f.requestSubmit();return 'requested';})()");
+       if(result!="\"wait\"")return;
+       await Task.Delay(150);
+      }
+      if(!IsDisposed)MessageBox.Show(this,"Session not ready. Check sign-in and request the connection manually.");
+     }catch(Exception){if(!IsDisposed)MessageBox.Show(this,"Request the connection manually in the session window.");}
+    };
+    core.Navigate(GatewayOrigin+"/attended");
+   }catch(Exception ex){
+    if(IsDisposed)return;
+    if(ex is WebView2RuntimeNotFoundException){
+     if(MessageBox.Show(this,"Microsoft Edge WebView2 Runtime is required for Connect. Open the Microsoft download page?","ABiT Remote",MessageBoxButtons.YesNo)==DialogResult.Yes)
+      try{Process.Start(new ProcessStartInfo("https://developer.microsoft.com/microsoft-edge/webview2/"){UseShellExecute=true});}catch(Exception){}
+    }else MessageBox.Show(this,"Cannot open the session window: "+ex.Message);
+    Close();
+   }
   }
  }
  sealed class Client : Form {
@@ -60,7 +109,7 @@ namespace ABiT.AttendedSupport {
   static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
    http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseCookies=false,ConnectTimeout=TimeSpan.FromSeconds(3),PooledConnectionIdleTimeout=TimeSpan.FromMinutes(2) }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
-   Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
+   Text="ABiT Remote — Attended Support"; AutoScaleMode=AutoScaleMode.Dpi; AutoScaleDimensions=new SizeF(96,96); ClientSize=new Size(520,490); MinimumSize=Size; FormBorderStyle=FormBorderStyle.Sizable; MaximizeBox=true; MinimizeBox=true; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
    var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
    var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
    code.Text="—";code.Font=new Font("Segoe UI",27,FontStyle.Bold);code.Location=new Point(24,91);code.Size=new Size(330,48);
@@ -70,10 +119,46 @@ namespace ABiT.AttendedSupport {
    operatorLabel.Location=new Point(25,208);operatorLabel.Size=new Size(410,30);
    start.Text="Get support ID";start.Location=new Point(25,243);start.Size=new Size(170,35);start.Click+=async(s,e)=>await StartSession();
    stop.Text="STOP SHARING";stop.Location=new Point(255,243);stop.Size=new Size(180,35);stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
-   Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop});
+   var panel=new Panel{Size=new Size(510,480),BackColor=Color.White};
+   var install=new Button{Text="Install",Location=new Point(355,20),Size=new Size(130,34)};
+   var installedPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","ABiT Remote","ABiT.Remote.Client.exe");
+   if(String.Equals(Environment.ProcessPath,installedPath,StringComparison.OrdinalIgnoreCase)){install.Text="Installed";install.Enabled=false;}
+   install.Click+=(s,e)=>InstallClient(installedPath,install);
+   copy.Left=400;stop.Left=305;status.Width=operatorLabel.Width=460;
+   var divider=new Panel{BackColor=Color.FromArgb(215,224,235),Location=new Point(25,302),Size=new Size(460,1)};
+   var remote=new Label{Text="Connect to another PC",Location=new Point(22,320),Font=new Font("Segoe UI",14,FontStyle.Bold),AutoSize=true};
+   var peer=new TextBox{AccessibleName="Remote support ID",PlaceholderText="9-digit support ID",Location=new Point(25,366),Size=new Size(265,36),MaxLength=15,Font=new Font("Segoe UI",14)};
+   var input=new CheckBox{Text="Request mouse and keyboard",AutoSize=true,Location=new Point(25,415)};
+   var connect=new Button{Text="Connect",Location=new Point(305,364),Size=new Size(180,38),BackColor=Color.FromArgb(29,85,176),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+   connect.Click+=(s,e)=>{
+    string target=PeerId.Parse(peer.Text,id);
+    if(target==null){MessageBox.Show(this,"Enter a different PC’s 9-digit support ID.","ABiT Remote");peer.Focus();return;}
+    if(!start.Enabled){MessageBox.Show(this,"Stop sharing before signing in to another PC.");return;}
+    using(var viewer=new OperatorWindow(target,input.Checked))viewer.ShowDialog(this);
+   };
+   peer.KeyDown+=(s,e)=>{if(e.KeyCode==System.Windows.Forms.Keys.Enter){e.SuppressKeyPress=true;connect.PerformClick();}};
+   panel.Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop,install,divider,remote,peer,input,connect});
+   BackColor=Color.FromArgb(239,244,250);Controls.Add(panel);
+   void CenterPanel(){panel.Location=new Point(Math.Max(0,(ClientSize.Width-panel.Width)/2),Math.Max(0,(ClientSize.Height-panel.Height)/2));}
+   Resize+=(s,e)=>CenterPanel();Shown+=(s,e)=>CenterPanel();CenterPanel();
    timer.Tick+=async(s,e)=>await Tick();
    SystemEvents.SessionSwitch+=OnSessionSwitch;
    FormClosing+=(s,e)=>{generation++;active=false;control=false;timer.Stop();SystemEvents.SessionSwitch-=OnSessionSwitch;};
+  }
+  void InstallClient(string target,Button button){
+   if(MessageBox.Show(this,"Install for your Windows account and add a Start Menu shortcut?"+Environment.NewLine+target,"Install ABiT Remote",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+   var temp=target+"."+Guid.NewGuid().ToString("N")+".tmp";
+   try{
+    var folder=Path.GetDirectoryName(target);Directory.CreateDirectory(folder);
+    File.Copy(Environment.ProcessPath,temp,false);
+    File.Move(temp,target,true);
+    dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+    dynamic shortcut=shell.CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"ABiT Remote.lnk"));
+    shortcut.TargetPath=target;shortcut.WorkingDirectory=folder;shortcut.Arguments="";shortcut.Save();
+    button.Text="Installed";button.Enabled=false;
+    MessageBox.Show(this,"ABiT Remote is available from Start Menu. You can keep using this window.");
+   }catch(Exception ex){MessageBox.Show(this,"Installation did not finish. Close any installed copy and retry."+Environment.NewLine+ex.Message,"ABiT Remote");}
+   finally{try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
   }
   void OnSessionSwitch(object sender,SessionSwitchEventArgs e) {
    if(e.Reason==SessionSwitchReason.SessionLock||e.Reason==SessionSwitchReason.SessionLogoff||e.Reason==SessionSwitchReason.RemoteDisconnect||e.Reason==SessionSwitchReason.ConsoleDisconnect) {

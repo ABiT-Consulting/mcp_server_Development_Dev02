@@ -15,4 +15,4 @@ function pointer(e,button){e.preventDefault();const box=el('screen').getBounding
 el('screen').addEventListener('click',e=>pointer(e,'left'));el('screen').addEventListener('contextmenu',e=>pointer(e,'right'));
 const keys=new Set(['Enter','Tab','Escape','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown']);
 el('screen').addEventListener('keydown',e=>{if(!frame?.control||e.ctrlKey||e.altKey||e.metaKey||e.repeat)return;if(keys.has(e.key)){e.preventDefault();send({kind:'key',key:e.key});}else if(e.key.length===1){e.preventDefault();send({kind:'text',text:e.key});}});
-fetch(apiPrefix+'/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sign in required');return r.json();}).then(value=>{me=value;setInterval(tick,250);}).catch(e=>clear(e.message));
+fetch(apiPrefix+'/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sign in required');return r.json();}).then(value=>{me=value;el('request').dataset.ready='yes';setInterval(tick,250);}).catch(e=>clear(e.message));

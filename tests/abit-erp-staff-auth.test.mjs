@@ -105,7 +105,7 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
 });
 
 test('password uses the existing ERP session and verifies identity before granting any access',async()=>{
- for(const kind of ['staff','other','guest','mfa','mismatch','disabled','bad','boolean','duplicate','conflicting']){
+ for(const kind of ['staff','other','guest','mfa','mismatch','disabled','bad','boolean','duplicate','conflicting','omitted','portal','wrong-profile','missing-enabled']){
   let posts=0;
   const user=kind==='other'?'other@example.test':staff;
   const fetcher=async(url,opts)=>{
@@ -119,12 +119,17 @@ test('password uses the existing ERP session and verifies identity before granti
    }
    assert.equal(opts.headers.Cookie,'sid=fixture-session-123456789');
    if(url.endsWith('get_logged_user'))return Response.json({message:kind==='guest'?'Guest':kind==='mismatch'?'wrong@example.test':user});
-   if(url.includes('frappe.client.get_value'))return Response.json({message:{name:user,enabled:kind==='disabled'?0:kind==='boolean'?true:1,user_type:'System User'}});
+   if(url.includes('frappe.client.get_value')){
+    assert.deepEqual(JSON.parse(new URL(url).searchParams.get('fieldname')),['name','enabled']);
+    return Response.json({message:{name:kind==='wrong-profile'?'other@example.test':user,
+     enabled:kind==='missing-enabled'?undefined:kind==='disabled'?0:kind==='boolean'?true:1,
+     user_type:kind==='omitted'?undefined:kind==='portal'?'Website User':'System User'}});
+   }
    assert.ok(url.endsWith('/logout'));return Response.json({});
   };
   const provider=createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff],publicUrl,fetcher});
   const result=provider.passwordLogin(user,'fixture');
-  if(['staff','boolean','duplicate'].includes(kind))assert.equal((await result).proof.attended,true);
+  if(['staff','boolean','duplicate','omitted','portal'].includes(kind))assert.equal((await result).proof.attended,true);
   else await assert.rejects(result);
   assert.equal(posts,kind==='other'?0:1);
  }
@@ -157,4 +162,20 @@ test('transient portal read retries once, password submission never retries',asy
   else assert.equal((await result).proof.user,staff);
   assert.equal(posts,1);assert.equal(reads,failPost?0:2);
  }
+});
+
+test('approved portal identity must match the submitted address and remain enabled at recheck',async()=>{
+ const another='another@example.test';
+ let active=1,principal=staff;
+ const fetcher=async url=>{
+  if(url.endsWith('/login'))return Response.json({message:'Logged In'},{headers:{'Set-Cookie':'sid=fixture-session-123456789; Secure; HttpOnly'}});
+  if(url.endsWith('get_logged_user'))return Response.json({message:principal});
+  if(url.includes('frappe.client.get_value'))return Response.json({message:{name:principal,enabled:active}});
+  assert.ok(url.endsWith('/logout'));return Response.json({});
+ };
+ const provider=createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff,another],publicUrl,fetcher});
+ const result=await provider.passwordLogin(staff,'fixture');
+ assert.equal(result.proof.attended,true);
+ active=0;await assert.rejects(provider.verify(result.tokens));
+ active=1;principal=another;await assert.rejects(provider.passwordLogin(staff,'fixture'));
 });

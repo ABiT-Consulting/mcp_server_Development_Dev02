@@ -183,3 +183,9 @@ test('single login form preserves exact live OAuth configuration and previous ve
  assert.equal(validateRetainedAdPlan(build()).status,'read_only_release_preflight_passed');
  for(const mutate of [f=>f.prior.staffLoginPageVerified=false,f=>f.prior.ciRun='11332',f=>f.baseline.protectedHashes['gateway/staff-oauth.json']='6'.repeat(64)]){const f=build();mutate(f);f.ci.baseline=structuredClone(f.baseline);assert.throws(()=>validateRetainedAdPlan(f),{code:'SINGLE_LOGIN_RECEIPT_MISMATCH'});}
 });
+
+test('approved profile fix preserves exact live OAuth configuration and previous verified gateway',()=>{
+ const build=()=>{const f=fixture();f.ids.priorRun='11346';f.ids.priorCommit='a0713703df9153bf2aa97e1c16705eb6931772fd';f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval='chat-20261222-mcp-13-approved-profile';f.baseline.protectedHashes={'staff-oauth.pending.json':'5'.repeat(64),'gateway/staff-oauth.json':'5'.repeat(64)};f.ci.baseline=structuredClone(f.baseline);f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:f.ids.priorRun,protectedStateUnchanged:true,staffLoginPageVerified:true,staffAnonymousDownloadDenied:true,servicesAfter:structuredClone(f.baseline.services)};f.candidateInstallerHash=f.priorInstallerHash;return f;};
+ assert.equal(validateRetainedAdPlan(build()).status,'read_only_release_preflight_passed');
+ for(const mutate of [f=>f.prior.staffLoginPageVerified=false,f=>f.prior.ciRun='11332',f=>f.baseline.protectedHashes['gateway/staff-oauth.json']='6'.repeat(64)]){const f=build();mutate(f);f.ci.baseline=structuredClone(f.baseline);assert.throws(()=>validateRetainedAdPlan(f),{code:'APPROVED_PROFILE_RECEIPT_MISMATCH'});}
+});

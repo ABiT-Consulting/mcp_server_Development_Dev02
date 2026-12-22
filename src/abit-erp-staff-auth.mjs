@@ -111,7 +111,7 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   const tokens={sid,expiresAt:now()+SESSION_TTL};
   try{
    const proof=await verify(tokens);
-   if(username.includes('@')&&username.toLowerCase()!==proof.user)rejectPassword('password-user-mismatch');
+   if(username.toLowerCase()!==proof.user)rejectPassword('password-user-mismatch');
    return {tokens,proof};
   }catch(e){await revoke(tokens);throw e;}
  }
@@ -122,11 +122,12 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
    const canonical=user.toLowerCase(),attended=operators.has(canonical);
    if(!attended)rejectPassword('password-principal-access');
    {
-    const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(['name','enabled','user_type'])});
+    const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(['name','enabled'])});
     const record=(await portalRead(tokens.sid,'frappe.client.get_value?'+query)).message;
     if(record?.name!==user)rejectPassword('password-profile-identity');
     if(record.enabled!==1&&record.enabled!==true)rejectPassword('password-profile-disabled');
-    if(record.user_type!=='System User')rejectPassword('password-profile-type');
+    // The approved roster grants attended support only. ERP Desk classification
+    // is not an MCP permission and can be omitted from a user's own profile.
    }
    return {user:canonical,expiresAt:tokens.expiresAt,attended};
   }

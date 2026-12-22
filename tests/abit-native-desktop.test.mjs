@@ -331,3 +331,29 @@ test('simultaneous opens for different Windows sessions serialize before relay c
   assert.equal(results.filter(r=>r.status==='rejected'&&r.reason.code==='DESKTOP_SESSION_CONFLICT').length,1);
   assert.equal(state.openRequests.length,1);
 });
+
+test('online agent and disconnected desktop are separate; a fresh explicit open is needed after recovery',async t=>{
+  const {bridge,state,open}=harness(t);
+  const first=await open();
+  state.sessions=[{...fixtureSession,state:'Disconnected'}];
+  const unavailable=await bridge.action(ctx,{device_id:deviceId,action:'list_sessions'});
+  assert.equal(unavailable.agentOnline,true);
+  assert.equal(unavailable.desktopAvailability,'no-interactive-session-observed');
+  assert.equal(unavailable.eligibleSessionCount,0);
+  await assert.rejects(call(bridge,first,{action:'type',text:'never replay'}),error=>{
+    assert.equal(error.code,'DESKTOP_SESSION_INACTIVE');assert.match(error.message,/agent may still be online/);return true;
+  });
+  assert.equal(state.sent.length,0);
+  await assert.rejects(open(),hasCode('DESKTOP_SESSION_INACTIVE'));
+  state.sessions=[];
+  const absent=await bridge.action(ctx,{device_id:deviceId,action:'list_sessions'});
+  assert.equal(absent.agentOnline,true);assert.equal(absent.eligibleSessionCount,0);
+  await assert.rejects(open(),error=>{assert.equal(error.code,'DESKTOP_SESSION_UNAVAILABLE');assert.match(error.message,/does not mean the AR agent is offline/);return true;});
+  state.sessions=[{...fixtureSession}];
+  const recovered=await bridge.action(ctx,{device_id:deviceId,action:'list_sessions'});
+  assert.equal(recovered.desktopAvailability,'interactive-session-observed');
+  const second=await open();
+  assert.notEqual(second.sessionId,first.sessionId);assert.notEqual(second.frameId,first.frameId);
+  await assert.rejects(call(bridge,first,{action:'type',text:'stale'}),hasCode('DESKTOP_SESSION_DENIED'));
+  assert.equal(state.sent.length,0);
+});

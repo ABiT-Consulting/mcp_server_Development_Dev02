@@ -111,8 +111,8 @@ export function selectNativeSession(sessions,id,expected) {
   if(id===undefined)throw fail('DESKTOP_SESSION_SELECTION_REQUIRED','Select an observed Windows OS session with os_session_id; no console or user is selected automatically.',{sessions});
   if(!Number.isInteger(id)||id<1||id>2147483647)throw fail('INVALID_OS_SESSION','Use an OS session ID from the selected device session inventory.');
   const session=sessions.find(item=>item.osSessionId===id);
-  if(!session)throw fail('DESKTOP_SESSION_UNAVAILABLE','The selected Windows OS session is no longer available.',{sessions});
-  if(!['Active','Connected'].includes(session.state))throw fail('DESKTOP_SESSION_INACTIVE','The selected Windows OS session is not active or connected.',{session});
+  if(!session)throw fail('DESKTOP_SESSION_UNAVAILABLE','The selected Windows desktop is not in the current session inventory. This does not mean the AR agent is offline. Authorized command and file operations can be checked independently; list sessions again before opening a desktop.',{sessions,desktopAvailability:'session-not-observed'});
+  if(!['Active','Connected'].includes(session.state))throw fail('DESKTOP_SESSION_INACTIVE','Windows reports that the selected desktop is not active or connected. The AR agent may still be online; use authorized command/file operations when a desktop is not required. Recheck the same session after Windows makes it interactive.',{session,desktopAvailability:'inactive-session'});
   if(expected&&(session.osSessionId!==expected.osSessionId||session.username!==expected.username||session.domain!==expected.domain))throw fail('DESKTOP_SESSION_CHANGED','The selected Windows OS session now belongs to a different user. Read the inventory and open it explicitly again.');
   return Object.freeze({...session});
 }
@@ -289,7 +289,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
         const consoleStatus=/Unable to capture display/i.test(message)?'capture-failed':/Waiting for user/i.test(message)?'waiting-consent':/Denied/i.test(message)?'denied':'none';
         return {state:window.desktop?.State??0,receivedFrames:window.__abitNative?.frames??0,consoleStatus};
       }).catch(() => ({state:0,receivedFrames:0,consoleStatus:'none'}));
-      throw fail(evidence.consoleStatus==='waiting-consent'?'DESKTOP_CONSENT_REQUIRED':'DESKTOP_FRAME_UNAVAILABLE','No native desktop image was received. An available interactive OS desktop and a supported native-agent capture mode are required.',evidence);
+      throw fail(evidence.consoleStatus==='waiting-consent'?'DESKTOP_CONSENT_REQUIRED':'DESKTOP_FRAME_UNAVAILABLE','No native desktop image was received. This is a desktop-capture failure, not proof that the AR agent is offline. Check authorized command/file connectivity independently; do not switch to another user or auto-retry input.',evidence);
     }
     const capture = async () => {
       if(selectedSession.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
@@ -300,7 +300,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
         if(!canvas?.width||!canvas?.height||canvas.width>8192||canvas.height>8192||canvas.width*canvas.height>16777216) return {tooLarge:true};
         return {width:canvas.width,height:canvas.height,data:canvas.toDataURL('image/jpeg',0.75).split(',')[1]};
       },selectedSession.osSessionId);
-      if(!image)throw fail('DESKTOP_DISCONNECTED','The native desktop disconnected; open a new session.');
+      if(!image)throw fail('DESKTOP_DISCONNECTED','The native desktop stream disconnected, not necessarily the server agent. List sessions again and explicitly open the intended interactive desktop; do not replay input.');
       if(image.tooLarge)throw fail('DESKTOP_IMAGE_LIMIT','Native desktop dimensions exceed the capture limit.');
       const data=Buffer.from(image.data,'base64');
       if(!data.length||data.length>2*1024*1024)throw fail('DESKTOP_IMAGE_LIMIT','The native desktop image exceeds the 2 MiB capture limit.');
@@ -382,7 +382,8 @@ export class NativeDesktopBridge {
           const permission=await driver.permissions();
           if(!permission.view)throw fail('DESKTOP_DENIED','This account does not have native desktop permission.');
           if(!Array.isArray(driver.sessions))throw fail('DESKTOP_SESSION_PROTOCOL','No verified native session inventory was returned.');
-          return {deviceId:input.device_id,sessionKind:driver.sessionKind,sessions:driver.sessions,selectionRequired:driver.sessionKind==='windows-session',observedAt:this.clock()};
+          const eligible=driver.sessions.filter(item=>item.kind==='windows-session'?['Active','Connected'].includes(item.state):item.state==='Available');
+          return {deviceId:input.device_id,agentOnline:true,desktopAvailability:eligible.length?'interactive-session-observed':'no-interactive-session-observed',eligibleSessionCount:eligible.length,sessionKind:driver.sessionKind,sessions:driver.sessions,selectionRequired:driver.sessionKind==='windows-session',observedAt:this.clock()};
         }catch(error){if(error.nativeSafe)throw error;throw fail('DESKTOP_SESSION_UNAVAILABLE','The authorized native session inventory could not be read.');}
         finally{await driver?.close();}
       }
@@ -452,7 +453,7 @@ export class NativeDesktopBridge {
   }
   async close(){await Promise.allSettled([...this.#sessions.values()].map(session=>this.#drop(session)));}
   register({register,ctx,device}){
-    register('native_desktop_action','Prototype: operate the selected device through its authenticated native-agent desktop. List OS sessions first and supply the observed os_session_id when opening a Windows target. No other user is selected automatically. Open is view-only by default. Read the returned image; input requires that exact account/device/session/frame, unchanged pixels and a fresh frame. Input receipt means sent, not verified success. Unavailable native capture returns an explicit error; no local gateway desktop fallback.',{
+    register('native_desktop_action','Prototype: operate the selected device through its authenticated native-agent desktop. List OS sessions first and supply the observed os_session_id when opening a Windows target. No other user is selected automatically. Open is view-only by default. Read the returned image; input requires that exact account/device/session/frame, unchanged pixels and a fresh frame. Input receipt means sent, not verified success. An online agent is independent of the Windows desktop: use list_devices and separately authorized command/file functions if desktop capture is unavailable. List sessions before attempting another desktop open; never reconnect another user or replay input. No local gateway desktop fallback.',{
       device_id:device,action:z.enum(['list_sessions','open','snapshot','click','type','key','scroll','close']),
       os_session_id:z.number().int().min(1).max(2147483647).optional(),
       session_id:z.string().uuid().optional(),frame_id:z.string().uuid().optional(),view_only:z.boolean().default(true),

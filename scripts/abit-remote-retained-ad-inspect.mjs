@@ -52,7 +52,7 @@ export function validateRetainedAdPlan({ids,ci,baseline,prior,tapHash,priorIsAnc
       prior.ciRun===ids.priorRun && prior.protectedStateUnchanged===true &&
       priorIsAncestor===true && same(prior.servicesAfter,baseline.services) &&
       ci.attendedArtifact?.run===attendedReleaseProfile(ci.retainedGatewayApproval).artifactRun && /^[a-f0-9]{64}$/.test(ci.attendedArtifact?.sha256||'') &&
-      (ci.retainedGatewayApproval!==attendedPointerApproval||(ci.attendedArtifact.sha256==='9352d50481fe869f1a9952e5077eac625ea9736b2d5e402297a28a53a9228e5a'&&ci.attendedArtifact.bytes===71651084)),
+      (ci.retainedGatewayApproval!==attendedPointerApproval||(ci.attendedArtifact.sha256==='93b251963def40daec15a1dd5b19369d6a6ebb42aac032eea36336dd86e5d337'&&ci.attendedArtifact.bytes===71651801)),
       'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH');
   } else requireValue(prior?.schema === 1 && prior.phase === 'activated' && prior.sourceCommit === ids.priorCommit &&
     prior.runId === ids.priorRun && prior.provider === CURRENT_AD_CI_PROVIDER && prior.configurationChangeVerified === true &&
@@ -114,12 +114,12 @@ const attendedApproval='chat-20261221-attended-audited-hold';
 const attendedUpdateApproval='chat-20261221-attended-retry-update';
 const attendedNetworkApproval='chat-20261221-attended-network-retry';
 const attendedMonitorApproval='chat-20261221-attended-monitor-update';
-const attendedPointerApproval='chat-20261221-attended-pointer-update';
+const attendedPointerApproval='chat-20261222-attended-minimize-pointer-update';
 const isAttendedApproval=approval=>[attendedApproval,attendedUpdateApproval,attendedNetworkApproval,attendedMonitorApproval,attendedPointerApproval].includes(approval);
 const attendedReleaseProfile=approval=>({
  [attendedApproval]:{priorRun:'11319',priorCommit:'30e845592f6cf01432579119cc13b3159a564bd3',artifactRun:'11323',artifactCommit:'7067b2b3a77de99af42828edc6f691bb74b62c6d'},
  [attendedUpdateApproval]:{priorRun:'11324',priorCommit:'a32b1e244e83c3083056333597f8ea2ccba4a064',artifactRun:'11325',artifactCommit:'9e2446023b4f474e33d2e2c0f517305c54b2fc16',oldRun:'11323',oldHash:'0816c8bebef41d0bdf755fdfb69bf58512bfb2059bad1f5a3aeaef72b9991fd3'},
- [attendedPointerApproval]:{priorRun:'11332',priorCommit:'1a59d5bad7be9458a216a1f27c67bc0a353c80a0',artifactRun:'11334',artifactCommit:'6f60a57bea4ea0fc8ed1bc88feefba1b9736d423',oldRun:'11330',oldHash:'f7e69faaa67cb9683bcaea9cb3fd082b8fa8ba4e91fe229c49568fc5ebde02c4'},
+ [attendedPointerApproval]:{priorRun:'11332',priorCommit:'1a59d5bad7be9458a216a1f27c67bc0a353c80a0',artifactRun:'11335',artifactCommit:'81669dc664f8faab2694d6bd499820227492fdd2',oldRun:'11330',oldHash:'f7e69faaa67cb9683bcaea9cb3fd082b8fa8ba4e91fe229c49568fc5ebde02c4'},
  [attendedMonitorApproval]:{priorRun:'11328',priorCommit:'cbbddb2770543cbf988c3cb796b01af28d9ed247',artifactRun:'11330',artifactCommit:'b3b6c340552f0ea9251733922a586dd7d127d16b',oldRun:'11327',oldHash:'922447990d4193c005ab7f96c1214a59dc4c81b0689ea7ea3fdb61322be0f4fa'},
  [attendedNetworkApproval]:{priorRun:'11326',priorCommit:'94f96f6427b0fd94a74b0aaf71b9fb0b7f66ba12',artifactRun:'11327',artifactCommit:'a1a9a2f7d7599550ea30e8c4024f0f12754d486c',oldRun:'11325',oldHash:'a5903b4ee9ff0a4deea3585466edf604f3fc8470210af74f5b808ecd93851782'}
 })[approval];

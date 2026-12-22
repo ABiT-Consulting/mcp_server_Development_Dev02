@@ -9,16 +9,59 @@ parameters:
   type: boolean
   default: false
 pool:
-  \${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
+  ${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
     name: Default
     demands:
     - Agent.Name -equals DEV-02
-  \${{ else }}:
+  ${{ else }}:
     name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
     demands:
     - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
 steps:
-- ${{ if eq(parameters.nativeIssue2Candidate, true) }}:
+- ${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
+  - checkout: self
+    clean: false
+    persistCredentials: false
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+      $commit = '97bb7b9597bab06d69b1e024fb98babcb2755b1a'
+      $dep = Join-Path '$(Agent.TempDirectory)' ('abit-native-issue2-' + '$(Build.BuildId)')
+      if (Test-Path $dep) { throw 'Unexpected existing dependency checkout' }
+      New-Item -ItemType Directory -Path $dep | Out-Null
+      try {
+        git -C $dep init
+        if ($LASTEXITCODE) { throw 'git init failed' }
+        git -C $dep -c http.sslVerify=true fetch --depth 1 https://github.com/Ylianst/MeshAgent.git $commit
+        if ($LASTEXITCODE) { throw 'Pinned upstream fetch failed' }
+        git -C $dep -c core.autocrlf=false checkout --detach FETCH_HEAD
+        if ($LASTEXITCODE -or (git -C $dep rev-parse HEAD) -ne $commit) { throw 'Upstream commit mismatch' }
+        python scripts/abit-native-issue2-patch.py $dep
+        if ($LASTEXITCODE) { throw 'Exact native patch failed' }
+        $msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
+        if (!(Test-Path $msbuild)) { throw 'MSBuild unavailable' }
+        Push-Location $dep
+        try {
+          & $msbuild MeshAgent-2022.sln /m:2 /p:Configuration=Release /p:Platform=x64 /v:minimal
+          if ($LASTEXITCODE) { throw 'Native Windows build failed' }
+        } finally { Pop-Location }
+        $candidate = Join-Path $dep 'Release\MeshService64.exe'
+        if (!(Test-Path $candidate)) { throw 'Compiled candidate missing' }
+        $out = Join-Path '$(Build.ArtifactStagingDirectory)' 'native-issue2-patched'
+        New-Item -ItemType Directory -Path $out | Out-Null
+        Copy-Item -LiteralPath $candidate -Destination (Join-Path $out 'MeshService64.exe')
+        git -C $dep diff --output="$out\upstream.patch"
+        if ($LASTEXITCODE) { throw 'Patch evidence failed' }
+        $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+        $sig = Get-AuthenticodeSignature -FilePath $candidate
+        @{upstreamCommit=$commit;sourceCommit='$(Build.SourceVersion)';buildId='$(Build.BuildId)';sha256=$hash;signature=$sig.Status.ToString();state='candidate only, Windows runtime QA required'} | ConvertTo-Json | Set-Content (Join-Path $out 'candidate.json')
+        Get-Content (Join-Path $out 'candidate.json')
+      } finally {
+        if (Test-Path $dep) { Remove-Item -LiteralPath $dep -Recurse -Force }
+      }
+    displayName: Compile pinned Windows native KVM guard on DEV-02
+  - publish: $(Build.ArtifactStagingDirectory)/native-issue2-patched
+    artifact: abit-remote-native-issue2-patched
+- ${{ if and(eq(parameters.nativeIssue2Candidate, true), eq(parameters.nativeIssue2PatchedAgent, false)) }}:
   - checkout: self
     clean: false
     persistCredentials: false
@@ -41,7 +84,7 @@ steps:
     displayName: Verify exact upstream RDP session fix artifact
   - publish: $(Build.ArtifactStagingDirectory)/native-issue2
     artifact: abit-remote-native-issue2-candidate
-- ${{ if eq(parameters.nativeIssue2Candidate, false) }}:
+- ${{ if and(eq(parameters.nativeIssue2Candidate, false), eq(parameters.nativeIssue2PatchedAgent, false)) }}:
   - checkout: self
     clean: false
     persistCredentials: false

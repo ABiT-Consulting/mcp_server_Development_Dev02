@@ -205,3 +205,19 @@ test('desktop connect release retains the prior verified gateway and exact histo
  assert.equal(validateRetainedUnknownJobs([row],approval,row.expires_at+1).state,'outcome_unknown');
  assert.throws(()=>validateRetainedUnknownJobs([row,{...row,id:'different'}],approval,row.expires_at+1),{code:'UNFINISHED_REMOTE_JOBS'});
 });
+
+test('responsive layout release retains the prior verified gateway and exact historical job only',()=>{
+ const f=fixture(),approval='chat-20261222-window-layout';
+ f.ids.priorRun='11349';f.ids.priorCommit='73c518fbb999b8350fd63b014456b22252e36ff2';
+ f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval=approval;
+ f.ci.attendedArtifact={run:'11350',sha256:'4'.repeat(64)};
+ f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:'11349',protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.ci.attendedArtifact.run='different';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+ const row={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',
+ request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756',
+ expires_at:1797541671546,finished_at:null};
+ assert.equal(validateRetainedUnknownJobs([row],approval,row.expires_at+1).state,'outcome_unknown');
+ assert.throws(()=>validateRetainedUnknownJobs([row,{...row,id:'different'}],approval,row.expires_at+1),{code:'UNFINISHED_REMOTE_JOBS'});
+});

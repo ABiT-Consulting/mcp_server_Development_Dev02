@@ -263,7 +263,7 @@ export function validateDev02RetainedJobs(rows) {
   need(retained===null || retained.rowSHA256===DEV02_RETAINED_JOB_SHA256,'UNFINISHED_JOB_STATE_CHANGED');
   return retained;
 }
-function assertNoJobs() {
+export function assertNoJobs() {
   const filename = path.join(g.runtime,'gateway/jobs.sqlite');
   privateFile(filename);
   const db = new DatabaseSync(filename,{readOnly:true});

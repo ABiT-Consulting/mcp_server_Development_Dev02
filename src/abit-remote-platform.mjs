@@ -194,7 +194,7 @@ export function createRemotePlatform(options={}){
         staff.get('/attended',async(req,res)=>{
           try{await staffSessions.authenticate(req);}catch(e){
             const unavailable=e?.status===503;
-            return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/staff/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
+            return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
           }
           res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
           const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');

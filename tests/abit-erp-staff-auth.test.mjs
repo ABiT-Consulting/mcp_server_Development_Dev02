@@ -56,6 +56,7 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
  const cookie=(r,kind)=>r.headers.getSetCookie().find(v=>v.startsWith('__Secure-abit_staff_'+kind+'=')).split(';')[0];
  try{
   assert.equal((await req('/staff/attended/download')).status,403);
+  const publicLogin=await req('/staff/login');assert.equal(publicLogin.status,303);assert.equal(publicLogin.headers.get('location'),'/login');
   assert.equal((await req('/staff/login',{method:'POST'})).status,403);
   const start=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl}});assert.equal(start.status,303);
   const flowCookie=cookie(start,'flow'),state=new URL(start.headers.get('location')).searchParams.get('state');

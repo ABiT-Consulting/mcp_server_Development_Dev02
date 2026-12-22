@@ -91,7 +91,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   return s;
  }
  function install(router){
-  router.get('/login',(req,res)=>getSession(req)?res.redirect(303,'/staff/attended'):page(res,'<p>Use your approved ERP account. This sign-in supports attended client sessions only.</p><form method="post" action="/staff/login"><button>Continue to ERP</button></form><p><a href="/login">Windows AD sign-in</a></p>'));
+  router.get('/login',(req,res)=>res.redirect(303,getSession(req)?'/staff/attended':'/login'));
   router.post('/login',(req,res)=>{
    if(!sameOrigin(req)||closed)return page(res,'Request denied.',403);
    reap();if(flows.size>=MAX_FLOWS)return page(res,'Please retry shortly.',429);
@@ -102,9 +102,9 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   });
   router.get('/callback',async(req,res)=>{
    reap();const binding=readCookie(req,flowName),key=binding&&hash(binding),flow=key&&flows.get(key);
-   if(!flow||!equal(req.query.state,flow.state)||typeof req.query.code!=='string'||req.query.code.length>4096||!req.query.code||req.query.error||closed){diagnostic('oauth-callback','invalid-flow');return page(res,'Sign-in expired or denied. <a href="/staff/login">Try again</a>.',403);}
+   if(!flow||!equal(req.query.state,flow.state)||typeof req.query.code!=='string'||req.query.code.length>4096||!req.query.code||req.query.error||closed){diagnostic('oauth-callback','invalid-flow');return page(res,'Sign-in expired or denied. <a href="/login">Try again</a>.',403);}
    diagnostic('oauth-callback','received');flows.delete(key);clear(res,flowName);
-   if((getSession(req)?.key||null)!==flow.previousSession||sessions.size>=MAX_SESSIONS)return page(res,'Session unavailable. <a href="/staff/login">Try again</a>.',403);
+   if((getSession(req)?.key||null)!==flow.previousSession||sessions.size>=MAX_SESSIONS)return page(res,'Session unavailable. <a href="/login">Try again</a>.',403);
    let result;
    try{
     result=await provider.complete({code:req.query.code,verifier:flow.verifier});
@@ -114,10 +114,10 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
     const raw=rand(),sessionKey=hash(raw),sid=rand(),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
     sessions.set(sessionKey,{key:sessionKey,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:sid,scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
     diagnostic('session-created','verified');res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});return res.redirect(303,'/staff/attended');
-   }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('oauth-callback',e?.status===503?'unavailable':'denied');return page(res,e?.status===503?'Identity verification temporarily unavailable. <a href="/staff/login">Retry sign-in</a>.':'Staff sign-in could not be verified. <a href="/staff/login">Try again</a>.',e?.status===503?503:403);}
+   }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('oauth-callback',e?.status===503?'unavailable':'denied');return page(res,e?.status===503?'Identity verification temporarily unavailable. <a href="/login">Retry sign-in</a>.':'Staff sign-in could not be verified. <a href="/login">Try again</a>.',e?.status===503?503:403);}
   });
-  router.get('/logout',(req,res)=>{const s=getSession(req);return s?page(res,'<form method="post" action="/staff/logout"><input type="hidden" name="csrf" value="'+s.csrf+'"><button>Sign out</button></form>'):res.redirect(303,'/staff/login');});
-  router.post('/logout',(req,res)=>{const s=getSession(req);if(!s||!sameOrigin(req)||!equal(req.body?.csrf,s.csrf))return page(res,'Request denied.',403);end(s);clear(res,sessionName);return res.redirect(303,'/staff/login');});
+  router.get('/logout',(req,res)=>{const s=getSession(req);return s?page(res,'<form method="post" action="/staff/logout"><input type="hidden" name="csrf" value="'+s.csrf+'"><button>Sign out</button></form>'):res.redirect(303,'/login');});
+  router.post('/logout',(req,res)=>{const s=getSession(req);if(!s||!sameOrigin(req)||!equal(req.body?.csrf,s.csrf))return page(res,'Request denied.',403);end(s);clear(res,sessionName);return res.redirect(303,'/login');});
  }
  function authorizePost(req,s){if(!sameOrigin(req)||!equal(req.headers['x-csrf-token'],s.csrf)||!equal(req.headers['x-abit-session'],s.ctx.sessionId))throw deny();}
  return {install,authenticate,authorizePost,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};

@@ -8,15 +8,22 @@ parameters:
 - name: nativeIssue2PatchedAgent
   type: boolean
   default: false
+- name: nativeIssue2Pool
+  type: string
+  default: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  values:
+  - ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  - Default
+- name: nativeIssue2Agent
+  type: string
+  default: ABIT-DEV-LINUX-ORCH21
+  values:
+  - ABIT-DEV-LINUX-ORCH21
+  - DEV-02
 pool:
-  ${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
-    name: Default
-    demands:
-    - Agent.Name -equals DEV-02
-  ${{ else }}:
-    name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
-    demands:
-    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+  name: ${{ parameters.nativeIssue2Pool }}
+  demands:
+  - Agent.Name -equals ${{ parameters.nativeIssue2Agent }}
 steps:
 - ${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
   - checkout: self
@@ -24,6 +31,7 @@ steps:
     persistCredentials: false
   - powershell: |
       $ErrorActionPreference = 'Stop'
+      if ($env:COMPUTERNAME -ne 'DEV-02') { throw 'Unexpected Windows build host' }
       $commit = '97bb7b9597bab06d69b1e024fb98babcb2755b1a'
       $dep = Join-Path '$(Agent.TempDirectory)' ('abit-native-issue2-' + '$(Build.BuildId)')
       if (Test-Path $dep) { throw 'Unexpected existing dependency checkout' }

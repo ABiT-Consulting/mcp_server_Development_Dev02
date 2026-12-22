@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import {validateRetainedUnknownJobs} from './abit-remote-retained-ad-inspect.mjs';
 import { releaseGuards as g, accessRecoveryDriverHashes, currentAdNativeHashes } from './abit-remote-activate.mjs';
 
 export const ACCESS_RECOVERY_SCOPE = Object.freeze({
@@ -29,7 +30,11 @@ const DB = path.join(g.runtime, 'meshcentral.db');
 const GLOBAL_LOCK = path.join(g.runtime,'ar-dev02-access.maintenance.json');
 const MAX = 128 * 1024 * 1024;
 const AUTH_FIELDS = ['_id','type','domain','name','email','meshid','links','siteadmin','realms','groups','consent','flags','creatorid','deleted','disabled'];
-const TERMINAL = new Set(['completed','failed','timed_out','cancelled','rejected','expired']);
+// The same previously approved retained job used by Linux access recovery.
+// Fresh read-only reconciliation on 2026-12-22 returned NOT_FOUND, with
+// originalCommandDispatchAttempted=false. Bind the exact post-inspection row;
+// do not alter its state, repeat its operation, or admit another unknown job.
+const DEV02_RETAINED_JOB_SHA256 = '79ac6784f4fac3b69293a65388fccdc88342c74acae297bf23f2af06e59f23cc';
 const own = (v,k) => Object.prototype.hasOwnProperty.call(v,k);
 const sha = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => Array.isArray(value) ? value.map(canonical) :
@@ -251,14 +256,21 @@ function assertNoNativeWriter() {
     }
   }
 }
+export function validateDev02RetainedJobs(rows) {
+  let retained;
+  try { retained=validateRetainedUnknownJobs(rows,'chat-20261221-retain-10b3dcbc-linux-release'); }
+  catch { throw new AccessRecoveryError('UNFINISHED_REMOTE_JOBS'); }
+  need(retained===null || retained.rowSHA256===DEV02_RETAINED_JOB_SHA256,'UNFINISHED_JOB_STATE_CHANGED');
+  return retained;
+}
 function assertNoJobs() {
   const filename = path.join(g.runtime,'gateway/jobs.sqlite');
   privateFile(filename);
   const db = new DatabaseSync(filename,{readOnly:true});
   try {
     db.exec('PRAGMA query_only=ON');
-    const rows = db.prepare('SELECT state,COUNT(*) AS count FROM remote_jobs GROUP BY state').all();
-    need(rows.every(row => TERMINAL.has(row.state)),'UNFINISHED_REMOTE_JOBS');
+    const rows=db.prepare("SELECT * FROM remote_jobs WHERE state NOT IN ('completed','failed','timed_out','cancelled','rejected','expired') ORDER BY id").all();
+    return validateDev02RetainedJobs(rows);
   } finally { db.close(); }
 }
 function activeAdSessionCount() {
@@ -440,7 +452,8 @@ export async function recoverDev02Access(options) {
     const plan={schema:1,phase:'prepared',scope,commit,runId,actor:ACTOR,actorUid:UID,database:DB,
       native,activeAdSessions:activeAdSessionCount(),ciSHA256:ci.sha256,
       protectedHashes:g.protectedHashes(),nativeHashes:currentAdNativeHashes(),driverHashes:driver.hashes,preparedAt:Date.now(),
-      serviceRequirement:'Both exact units effectively masked, inactive/dead, MainPID0; no native writer or unfinished jobs.',
+      serviceRequirement:'Both exact units effectively masked, inactive/dead, MainPID0; no native writer or other unfinished jobs; exact previously approved audited hold retained.',
+      retainedUnknownJob:assertNoJobs(),
       serviceControlPerformed:false,authorizationScope:'Only two direct-device links; no password, MFA, group or global role change.'};
     const raw=Buffer.from(packed(plan)+'\n');writeNew(paths.plan,raw);
     return {phase:'prepared',plan:paths.plan,planSHA256:sha(raw),scope,databaseModified:false,serviceControlPerformed:false};
@@ -454,6 +467,7 @@ export async function recoverDev02Access(options) {
       equal(driverMetadata().hashes,plan.driverHashes),
       'PROTECTED_STATE_CHANGED');
     if(requireSession)activeAdSessionCount();
+    need(equal(assertNoJobs(),plan.retainedUnknownJob),'UNFINISHED_JOB_STATE_CHANGED');
   };
   if (mode==='--verify' || mode==='--reconcile') {
     offline();revalidate({requireSession:false});

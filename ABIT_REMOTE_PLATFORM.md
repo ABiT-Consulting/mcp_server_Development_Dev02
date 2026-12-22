@@ -631,8 +631,10 @@ controls services; the reviewed operator orchestration owns isolation and recove
 After isolation, use `--apply` with the same commit/run plus
 `--reviewed-plan-sha256 <hash> --approval-reference <approved-reference>`.
 The CLI requires the real service operator, a verified active AD session,
-no unfinished jobs or known native writer, effective offline masks, unchanged
-source/protected state and a fixed exclusive recovery lock across run IDs.
+no unfinished jobs other than the exact previously approved, fingerprint-bound
+audited hold (if present), no known native writer, effective offline masks,
+unchanged source/protected state and a fixed exclusive recovery lock across run IDs.
+Do not replay, cancel or relabel the held job to pass maintenance.
 
 It records private intent, saves original database bytes, stages a copy through
 pinned NeDB 4.1.2, and proves the entire logical snapshot differs only in the two

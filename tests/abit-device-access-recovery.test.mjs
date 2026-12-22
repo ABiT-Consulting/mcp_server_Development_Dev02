@@ -9,7 +9,7 @@ import {
   ACCESS_RECOVERY_SCOPE as S, AccessRecoveryError, escapeLinkKey, parseNativeSnapshot,
   inspectRecoveryScope, verifyRecoveryTransition, assertOfflineServiceStates,
   validateRecoveryCi, assertArtifactAbsent, stageNativeGrant, executeRecoveryTransaction,
-  reconcileRecoveryArtifacts, parseRecoveryArguments, isKnownNativeWriterCommand
+  reconcileRecoveryArtifacts, parseRecoveryArguments, isKnownNativeWriterCommand, validateDev02RetainedJobs
 } from '../scripts/abit-device-access-recovery.mjs';
 
 // Isolated synthetic fixtures only. No real runtime, credentials, service control,
@@ -363,4 +363,14 @@ test('native writer scan covers file, directory, module, eval and private-datapa
   ])assert.equal(isKnownNativeWriterCommand(argv.join('\0')),true,argv[1]);
   assert.equal(isKnownNativeWriterCommand(['/usr/bin/node','/repo/scripts/abit-device-access-recovery.mjs'].join('\0')),false);
   assert.equal(isKnownNativeWriterCommand(['/usr/bin/node','/repo/src/unrelated-server.js'].join('\0')),false);
+});
+
+
+test('DEV-02 maintenance allows terminal jobs only or the exact approved retained row fingerprint',()=>{
+  assert.equal(validateDev02RetainedJobs([]),null);
+  assert.equal(validateDev02RetainedJobs([{state:'completed'}]),null);
+  for(const state of ['running','queued','outcome_unknown'])assert.throws(()=>validateDev02RetainedJobs([{id:'unrelated',state}]),code('UNFINISHED_REMOTE_JOBS'));
+  const identity={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756',expires_at:1797541671546,finished_at:null};
+  assert.throws(()=>validateDev02RetainedJobs([identity]),code('UNFINISHED_JOB_STATE_CHANGED'));
+  assert.throws(()=>validateDev02RetainedJobs([identity,{id:'another',state:'running'}]),code('UNFINISHED_REMOTE_JOBS'));
 });

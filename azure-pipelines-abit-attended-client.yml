@@ -16,6 +16,19 @@ steps:
     persistCredentials: false
   - bash: |
       set -euo pipefail
+      shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+      cmp package-lock.json "$shared/package-lock.json"
+      test -d "$shared/node_modules"
+      if test -e node_modules || test -L node_modules; then
+        test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+      else
+        ln -s "$shared/node_modules" node_modules
+        trap 'unlink node_modules' EXIT
+      fi
+      /usr/local/bin/node --test tests/abit-native-desktop.test.mjs
+    displayName: Native desktop session conflict regression tests
+  - bash: |
+      set -euo pipefail
       python3 scripts/abit-native-issue2-candidate.py "$(Build.ArtifactStagingDirectory)/native-issue2"
     displayName: Verify exact upstream RDP session fix artifact
   - publish: $(Build.ArtifactStagingDirectory)/native-issue2

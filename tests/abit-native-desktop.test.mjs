@@ -308,3 +308,26 @@ test('ending one work identity closes only its native desktop sessions',async t=
   assert.equal(stillOpen.sessionId,b.sessionId);
   assert.equal(await bridge.closeOwner(alice.userId),0);
 });
+
+
+test('different Windows OS sessions on one native device cannot share the cached KVM stream',async t=>{
+  const {bridge,state,open}=harness(t);
+  state.sessions.push({...fixtureSession,osSessionId:2,username:'second-user'});
+  const first=await open();
+  const before=state.openRequests.length;
+  await assert.rejects(bridge.action(ctx,{device_id:deviceId,action:'open',os_session_id:2}),hasCode('DESKTOP_SESSION_CONFLICT'));
+  assert.equal(state.openRequests.length,before,'a conflicting request must not open another relay');
+  assert.equal(state.sent.length,0);
+  await bridge.action(ctx,{device_id:deviceId,session_id:first.sessionId,action:'close'});
+  const next=await bridge.action(ctx,{device_id:deviceId,action:'open',os_session_id:2});
+  assert.equal(next.osSession.osSessionId,2);
+});
+
+test('simultaneous opens for different Windows sessions serialize before relay creation',async t=>{
+  const {bridge,state}=harness(t);
+  state.sessions.push({...fixtureSession,osSessionId:2,username:'second-user'});
+  const results=await Promise.allSettled([1,2].map(id=>bridge.action(ctx,{device_id:deviceId,action:'open',os_session_id:id})));
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal(results.filter(r=>r.status==='rejected'&&r.reason.code==='DESKTOP_SESSION_CONFLICT').length,1);
+  assert.equal(state.openRequests.length,1);
+});

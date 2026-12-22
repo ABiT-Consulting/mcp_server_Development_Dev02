@@ -389,6 +389,17 @@ export class NativeDesktopBridge {
       if(input.action==='open'){
         await this.#authorize(ctx,input.device_id);
         if(this.#sessions.size>=this.maxSessions)throw fail('DESKTOP_SESSION_LIMIT','Close an existing native desktop session first.');
+        // The pinned Windows MeshAgent caches one KVM stream per process.
+        // Distinct OS-session viewers may otherwise receive the first viewer's
+        // desktop even though the browser reports the newly requested TSID.
+        // Enforce this under the existing device-wide lock, before opening a
+        // second native relay. This is a gateway guard, not an OS stream attestation.
+        const conflictingSession=[...this.#sessions.values()].some(session=>
+          session.deviceId===input.device_id &&
+          session.osSession.kind==='windows-session' &&
+          session.osSession.osSessionId!==input.os_session_id);
+        if(conflictingSession)throw fail('DESKTOP_SESSION_CONFLICT','Close the other Windows desktop session on this device before selecting a different OS session.');
+
         let driver;
         try { driver=await this.driverFactory({meshBaseUrl:this.meshBaseUrl,tlsCa:this.tlsCa,ctx,deviceId:input.device_id,osSessionId:input.os_session_id,timeoutMs:this.timeoutMs}); }
         catch(error) { if(error.nativeSafe)throw error;throw fail('DESKTOP_CONSOLE_UNAVAILABLE','The authenticated native console could not be opened.'); }

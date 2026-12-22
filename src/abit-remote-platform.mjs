@@ -1,6 +1,6 @@
 import express from 'express';
 import http from 'node:http';
-import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync,lstatSync,realpathSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync,lstatSync,realpathSync,openSync,closeSync,fstatSync,writeSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -176,13 +176,26 @@ export function createRemotePlatform(options={}){
       app.get('/assets/attended-operator.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-attended-operator.js')));
       installAttended({app,api,registry,parseJson:express.json({limit:'1500kb',inflate:false}),allowedOperators});
       if(options.staffOAuth){
-        const provider=options.staffOAuth.provider||createErpStaffProvider({...options.staffOAuth,publicUrl});
-        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid)});
+        // Bounded operational events only. Never log users, cookies, OAuth codes, or tokens.
+        const diagnostic=(stage,outcome)=>{
+          let fd;
+          try{
+            fd=openSync(path.join(runtimeDirectory,'staff-auth-diagnostics.jsonl'),constants.O_WRONLY|constants.O_APPEND|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+            const st=fstatSync(fd);if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.nlink!==1||st.size>=262144)return;
+            if(!/^[a-z-]{1,40}$/.test(stage)||!/^[a-z-]{1,24}$/.test(outcome))return;
+            writeSync(fd,JSON.stringify({at:new Date().toISOString(),stage,outcome})+'\n');
+          }catch{/* Diagnostics failure must never grant access or block valid login. */}finally{if(fd!==undefined)closeSync(fd);}
+        };
+        const provider=options.staffOAuth.provider||createErpStaffProvider({...options.staffOAuth,publicUrl,diagnostic});
+        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid),diagnostic});
         const staff=express.Router();
         staff.use(express.urlencoded({limit:'8kb',extended:false}));
         staffSessions.install(staff);
         staff.get('/attended',async(req,res)=>{
-          try{await staffSessions.authenticate(req);}catch{return res.redirect(303,'/staff/login');}
+          try{await staffSessions.authenticate(req);}catch(e){
+            const unavailable=e?.status===503;
+            return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/staff/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
+          }
           res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
           const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
           return res.type('html').send(html);
@@ -190,7 +203,7 @@ export function createRemotePlatform(options={}){
         const staffApi=express.Router();
         staffApi.use(async(req,res,next)=>{
           try{const session=await staffSessions.authenticate(req);if(req.method!=='GET')staffSessions.authorizePost(req,session);req.staffSession=session;next();}
-          catch(e){res.status(e.status||403).json({error:{code:'STAFF_DENIED'}});}
+          catch(e){res.status(e.status||403).json({error:{code:e?.status===503?'STAFF_UNAVAILABLE':'STAFF_DENIED'}});}
         });
         staffApi.use(express.json({limit:'1500kb',inflate:false}));
         staffApi.get('/me',(req,res)=>res.json({sessionId:req.staffSession.ctx.sessionId,email:req.staffSession.ctx.email,csrf:req.staffSession.csrf,attendedSupport:true,attendedDownload:!!attendedClientBytes}));

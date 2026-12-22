@@ -46,7 +46,7 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
  const exe=Buffer.from('MZ-fixture-executable');
  writeFileSync(path.join(runtime,'ABiT.Remote.Client.exe'),exe,{mode:0o600});
  let verified=true,revokeCount=0,completed=0;
- const provider={begin({state}){return 'https://erp.abit.ai/login?state='+state;},async complete(){completed++;return {tokens:{access:'fixture'},proof:{user:staff,expiresAt:Date.now()+60000}};},async verify(){if(!verified)throw Error('disabled');return {user:staff,expiresAt:Date.now()+60000};},async revoke(){revokeCount++;}};
+ const provider={begin({state}){return 'https://erp.abit.ai/login?state='+state;},async complete(){completed++;return {tokens:{access:'fixture'},proof:{user:staff,expiresAt:Date.now()+60000}};},async verify(){if(verified==='unavailable')throw Object.assign(Error('temporary'),{status:503});if(!verified)throw Error('disabled');return {user:staff,expiresAt:Date.now()+60000};},async revoke(){revokeCount++;}};
  const auth={install(){},authenticateDashboard(){return null;},authenticateBearer(){return null;},dashboardCsrf(){return null;},close(){}};
  const reserve=http.createServer();await new Promise(resolve=>reserve.listen(0,'127.0.0.1',resolve));const port=reserve.address().port;await new Promise(resolve=>reserve.close(resolve));
  const platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,auth,enableAttendedSupport:true,attendedOperators:['user/console/native'],attendedClientSha256:createHash('sha256').update(exe).digest('hex'),staffOAuth:{provider}});
@@ -93,6 +93,11 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
   const start2=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl}});const state2=new URL(start2.headers.get('location')).searchParams.get('state');
   const done2=await req('/staff/callback?state='+state2+'&code=valid',{headers:{Cookie:cookie(start2,'flow')}});const cookie2=cookie(done2,'session');
   assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,200);
+  verified='unavailable';await new Promise(resolve=>setTimeout(resolve,5100));
+  assert.equal((await req('/staff/attended',{headers:{Cookie:cookie2}})).status,503);
+  assert.equal(revokeCount,1);
+  verified=true;assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,200);
+  const landing=await req('/staff/login',{headers:{Cookie:cookie2}});assert.equal(landing.status,303);assert.equal(landing.headers.get('location'),'/staff/attended');
   verified=false;await new Promise(resolve=>setTimeout(resolve,5100));
   assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,403);assert.equal(revokeCount,2);
  }finally{await platform.close();rmSync(runtime,{recursive:true,force:true});}

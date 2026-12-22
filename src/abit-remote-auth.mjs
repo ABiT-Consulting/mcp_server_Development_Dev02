@@ -330,18 +330,16 @@ export function createRemoteAuth({
       const recoveryOpen = req.body?.mode === 'local-recovery' || (returnTo === '/console/' && req.query?.setup === 'complete');
       const recovery = adGoogleMigration ? '<details' + (recoveryOpen ? ' open' : '') + '><summary>Administrator recovery</summary><p>Use the existing imran administrator account for the management console. Its password and authenticator remain required; this account cannot connect an AI client.</p><form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><input type="hidden" name="mode" value="local-recovery"><label for="recovery-username">Administrator username</label><input id="recovery-username" name="username" value="imran" autocomplete="username" required maxlength="256"><label for="recovery-password">Administrator password</label><input id="recovery-password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="recovery-token">Authenticator code</label><input id="recovery-token" name="token" autocomplete="one-time-code" maxlength="512"><small>If an authenticator has not been configured, the verified administrator account can finish its existing setup before signing in again.</small><button type="submit">Open administrator recovery</button></form></details>' : '';
       const legacy = adGoogleMigration ? '<details><summary>Existing Google sign-in during migration</summary><p>Use this only for an existing ABiT Google account while its server access is being transferred.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with existing Google account</button></form></details>' : '';
-      // Chrome checks form-action again when the staff POST redirects to the issuer.
-      if (staffSignInEnabled && (returnTo === '/' || returnTo === '/attended'))
-        res.set('Content-Security-Policy',formCsp('https://erp.abit.ai'));
-      const staffForm = staffSignInEnabled && (returnTo === '/' || returnTo === '/attended')
-        ? '<form method="post" action="/staff/login"><button type="submit">Sign in with ERP staff account</button><small>Use your existing ERP account for attended remote support, including Google sign-in.</small></form><hr><h2>Windows server access</h2>' : '';
+      const shared = staffSignInEnabled && (returnTo === '/' || returnTo === '/attended');
       return res.status(status).type('html').send(page('Sign in to ABiT Remote',
-        (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') + staffForm +
-        '<p>Use your own ABiT Windows Active Directory account.</p><form method="post" action="/login">' +
+        (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
+        (shared ? '<p>Use your ABiT Windows account or approved staff email.</p>' : '<p>Use your own ABiT Windows Active Directory account.</p>') +
+        '<form method="post" action="/login">' +
         '<input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Company account</label>' +
         '<input id="username" name="username" autocomplete="username" placeholder="jam.kamran@' + escapeHtml(adConfiguration.upnSuffix) + '" required maxlength="256">' +
-        '<label for="password">Windows account password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
-        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + legacy + recovery));
+        '<label for="password">' + (shared ? 'Password' : 'Windows account password') + '</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
+        (shared ? '<small>Use your Windows password for a company domain account or your ERP password for an approved external email.</small>' : '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small>') +
+        '<button type="submit">Sign in</button></form>' + legacy + recovery));
     }
     const federatedForm = entraConfiguration
       ? '<p>Sign in with your ABiT work account, such as <strong>jam.kamran@' + escapeHtml(entraConfiguration.upnDomains[0]) + '</strong>.</p><form method="post" action="/login/entra"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Microsoft</button></form><small>Use your own company account. Your organization manages sign-in and account access.</small><details><summary>Sign in with an administrator account</summary>'
@@ -684,8 +682,8 @@ export function createRemoteAuth({
           /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username.trim())) {
         delete req.body.password; delete req.body.token;
         if(form.previous_sid||sessionRecord(req))return showLogin(req,res,form.return_to,'Sign out of the current server account before switching accounts.',409);
-        try{return await portalPassword(req,res,username.trim(),password);}
-        catch(error){return showLogin(req,res,form.return_to,error.status===503?'Portal verification temporarily unavailable. Please try again.':'Portal sign-in failed. Check your credentials or use ERP sign-in for Google or two-step verification.',error.status===503?503:401);}
+        try{return await portalPassword(req,res,username.trim().toLowerCase(),password);}
+        catch(error){return showLogin(req,res,form.return_to,error.status===503?'Portal verification temporarily unavailable. Please try again.':'Sign-in failed. Check your approved email and ERP password.',error.status===503?503:401);}
       }
       if (adConfiguration && !recovery && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
         delete req.body.password; delete req.body.token;

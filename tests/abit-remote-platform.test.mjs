@@ -439,11 +439,12 @@ test('staff signs in directly from the existing gateway login without changing t
     await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
     const req=(route,opts={})=>fetch(base+route,{...opts,headers:{Host:'remote.example.test',...(opts.headers||{})}});
     const loginPage=await req('/login');
-    assert.match(loginPage.headers.get('content-security-policy'),/form-action 'self' https:\/\/erp\.abit\.ai;/);
+    assert.ok(!loginPage.headers.get('content-security-policy').includes('https://erp.abit.ai'));
     const html=await loginPage.text();
-    assert.match(html,/<form method="post" action="\/staff\/login"><button type="submit">Sign in with ERP staff account<\/button>/);
-    assert.ok(html.indexOf('action="/staff/login"')<html.indexOf('action="/login"'));
-    assert.match(html,/Windows account password/);
+    assert.doesNotMatch(html,/staff\/login|Sign in with ERP staff account|Windows server access/);
+    assert.equal((html.match(/<form /g)||[]).length,1);
+    assert.match(html,/<form method="post" action="\/login">/);
+    assert.match(html,/for="password">Password</);
     const nativePage=await req('/login?returnTo=%2Fconsole%2F');
     assert.ok(!nativePage.headers.get('content-security-policy').includes('https://erp.abit.ai'));
     const native=await nativePage.text();
@@ -458,7 +459,7 @@ test('staff signs in directly from the existing gateway login without changing t
       return req('/login',{method:'POST',redirect:'manual',headers:{Origin:publicUrl,Cookie},body:new URLSearchParams({csrf,username,password})});
     }
     assert.equal((await login('staff@example.test','wrong')).status,401);
-    const operator=await login('staff@example.test','fixture-success');
+    const operator=await login('  Staff@Example.Test  ','fixture-success');
     assert.equal(operator.status,303);assert.equal(operator.headers.get('location'),'/staff/attended');
     const customer=await login('customer@example.test','fixture-success');
     assert.equal(customer.status,401);

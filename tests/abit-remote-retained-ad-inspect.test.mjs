@@ -189,3 +189,19 @@ test('approved profile fix preserves exact live OAuth configuration and previous
  assert.equal(validateRetainedAdPlan(build()).status,'read_only_release_preflight_passed');
  for(const mutate of [f=>f.prior.staffLoginPageVerified=false,f=>f.prior.ciRun='11332',f=>f.baseline.protectedHashes['gateway/staff-oauth.json']='6'.repeat(64)]){const f=build();mutate(f);f.ci.baseline=structuredClone(f.baseline);assert.throws(()=>validateRetainedAdPlan(f),{code:'APPROVED_PROFILE_RECEIPT_MISMATCH'});}
 });
+
+test('desktop connect release retains the prior verified gateway and exact historical job only',()=>{
+ const f=fixture(),approval='chat-20261222-desktop-connect';
+ f.ids.priorRun='11347';f.ids.priorCommit='d1369e56a47271ab6518cb1076e9e3ace845af12';
+ f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval=approval;
+ f.ci.attendedArtifact={run:'11348',sha256:'4'.repeat(64)};
+ f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:'11347',protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services)};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.doesNotThrow(()=>validateRetainedAdPlan(f));
+ f.ci.attendedArtifact.run='different';assert.throws(()=>validateRetainedAdPlan(f),{code:'RUNNING_ATTENDED_RELEASE_RECEIPT_MISMATCH'});
+ const row={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',
+ request_id:'intermarket-gl-sid-20261218-bundle-001-v1',request_hash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756',
+ expires_at:1797541671546,finished_at:null};
+ assert.equal(validateRetainedUnknownJobs([row],approval,row.expires_at+1).state,'outcome_unknown');
+ assert.throws(()=>validateRetainedUnknownJobs([row,{...row,id:'different'}],approval,row.expires_at+1),{code:'UNFINISHED_REMOTE_JOBS'});
+});

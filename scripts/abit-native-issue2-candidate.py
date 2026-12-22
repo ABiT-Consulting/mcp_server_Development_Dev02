@@ -41,7 +41,7 @@ def main():
             binary = z.read(matches[0])
         require(binary[:2] == b"MZ", "Missing DOS header")
         pe = struct.unpack_from("<I", binary, 60)[0]
-        require(pe < len(binary) - 26 and binary[pe:pe+4] == b"PE\\x00\\x00" and struct.unpack_from("<H", binary, pe+4)[0] == 0x8664 and struct.unpack_from("<H", binary, pe+24)[0] == 0x20b, "Not a Windows x64 PE32+ executable")
+        require(pe < len(binary) - 26 and binary[pe:pe+4] == bytes.fromhex("50450000") and struct.unpack_from("<H", binary, pe+4)[0] == 0x8664 and struct.unpack_from("<H", binary, pe+24)[0] == 0x20b, "Not a Windows x64 PE32+ executable")
         out.mkdir(parents=True, exist_ok=True)
         (out / NAME).write_bytes(binary)
         evidence = {"upstreamRepository": REPO, "commit": COMMIT, "run": RUN, "artifact": ARTIFACT, "archiveSha256": ZIP_SHA, "candidateSha256": hashlib.sha256(binary).hexdigest(), "size": len(binary), "state": "candidate-only; no Windows runtime or code-signing verification; no deployment"}

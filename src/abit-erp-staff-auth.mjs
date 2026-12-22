@@ -19,9 +19,8 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
  if(!/^[A-Za-z0-9._-]{8,256}$/.test(clientId)||typeof clientSecret!=='string'||clientSecret.length<16||clientSecret.length>512||/[\r\n]/.test(clientSecret))throw Error('Invalid dedicated ERP OAuth client');
  createStaffEligibility({clientId,approvedUsers,readUser:async()=>null});
  const callback=new URL('/staff/callback',publicUrl).href;
- const basic='Basic '+Buffer.from(clientId+':'+clientSecret).toString('base64');
  async function post(name,data){
-  return jsonResponse(await fetcher(ERP+method+name,{method:'POST',headers:{Authorization:basic,'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams(data),redirect:'error',signal:AbortSignal.timeout(7000)}));
+  return jsonResponse(await fetcher(ERP+method+name,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams({...data,client_id:clientId,client_secret:clientSecret}),redirect:'error',signal:AbortSignal.timeout(7000)}));
  }
  async function get(endpoint,token){
   return jsonResponse(await fetcher(ERP+endpoint,{headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(7000)}));

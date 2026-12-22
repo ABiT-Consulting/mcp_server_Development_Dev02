@@ -30,7 +30,7 @@ test('ERP OAuth uses pinned redirect, code + PKCE, canonical principal and restr
  assert.equal(url.searchParams.get('redirect_uri'),publicUrl+'/staff/callback');
  const result=await provider.complete({code:'test-code',verifier:'test-verifier'});
  assert.equal(result.proof.user,staff);assert.equal(calls[0].opts.body.get('code_verifier'),'test-verifier');
- assert.equal(calls[0].opts.redirect,'error');assert.match(calls[0].opts.headers.Authorization,/^Basic /);assert.equal(calls[2].opts.headers.Authorization,'Bearer '+token);
+ assert.equal(calls[0].opts.redirect,'error');assert.equal(calls[0].opts.headers.Authorization,undefined);assert.equal(calls[0].opts.body.get('client_id'),clientId);assert.equal(calls[0].opts.body.get('client_secret'),clientSecret);assert.equal(calls[2].opts.headers.Authorization,'Bearer '+token);
  assert.deepEqual(JSON.parse(new URL(calls[3].url).searchParams.get('fieldname')),['name','enabled','user_type']);
  await provider.revoke(result.tokens);assert.match(calls.at(-1).url,/revoke_token$/);
 });

@@ -37,6 +37,8 @@ namespace ABiT.AttendedSupport {
   readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer { Interval=350 };
   readonly Label status=new Label(), code=new Label(), operatorLabel=new Label();
   readonly Button start=new Button(), stop=new Button(), copy=new Button();
+  readonly NotifyIcon sharingTray=new NotifyIcon();
+  readonly ContextMenuStrip sharingMenu=new ContextMenuStrip();
   string id,token,requestId; bool active,control,busy,stopping; int generation,transientFailures;
   readonly Stopwatch recovery=new Stopwatch();
   string phase="idle";
@@ -60,7 +62,7 @@ namespace ABiT.AttendedSupport {
   static bool IsTransient(Exception ex)=>ex is TaskCanceledException||ex is HttpRequestException||(ex is GatewayFailure f&&(f.Status==408||f.Status==429||f.Status>=500));
   public Client(string origin) {
    http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseCookies=false,ConnectTimeout=TimeSpan.FromSeconds(3),PooledConnectionIdleTimeout=TimeSpan.FromMinutes(2) }) { BaseAddress=new Uri(origin),Timeout=TimeSpan.FromSeconds(6),MaxResponseContentBufferSize=2000000 };
-   Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
+   Text="ABiT Remote — Attended Support"; ClientSize=new Size(460,300); FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; MinimizeBox=true; ShowInTaskbar=true; StartPosition=FormStartPosition.CenterScreen; Font=new Font("Segoe UI",10); BackColor=Color.White; ForeColor=Color.FromArgb(20,38,65);
    var heading=new Label { Text="ABiT Remote",Font=new Font("Segoe UI",22,FontStyle.Bold),Location=new Point(22,14),AutoSize=true };
    var caption=new Label { Text="Your temporary support ID",Location=new Point(25,66),AutoSize=true };
    code.Text="—";code.Font=new Font("Segoe UI",27,FontStyle.Bold);code.Location=new Point(24,91);code.Size=new Size(330,48);
@@ -71,9 +73,24 @@ namespace ABiT.AttendedSupport {
    start.Text="Get support ID";start.Location=new Point(25,243);start.Size=new Size(170,35);start.Click+=async(s,e)=>await StartSession();
    stop.Text="STOP SHARING";stop.Location=new Point(255,243);stop.Size=new Size(180,35);stop.BackColor=Color.FromArgb(165,45,54);stop.ForeColor=Color.White;stop.FlatStyle=FlatStyle.Flat;stop.Enabled=false;stop.Click+=async(s,e)=>await EndSession("Sharing stopped.");
    Controls.AddRange(new Control[]{heading,caption,code,copy,status,operatorLabel,start,stop});
+   sharingMenu.Items.Add("Open ABiT Remote",null,(s,e)=>RestoreClient());
+   sharingMenu.Items.Add("STOP SHARING",null,async(s,e)=>await EndSession("Sharing stopped."));
+   sharingTray.Icon=SystemIcons.Information;sharingTray.Text="ABiT Remote — Sharing active";sharingTray.ContextMenuStrip=sharingMenu;sharingTray.Visible=false;
+   sharingTray.DoubleClick+=(s,e)=>RestoreClient();
+   Resize+=(s,e)=>{if(active&&WindowState==FormWindowState.Minimized)UpdateSharingIndicator(capturePaused);};
    timer.Tick+=async(s,e)=>await Tick();
    SystemEvents.SessionSwitch+=OnSessionSwitch;
-   FormClosing+=(s,e)=>{generation++;active=false;control=false;timer.Stop();SystemEvents.SessionSwitch-=OnSessionSwitch;};
+   FormClosing+=(s,e)=>{generation++;active=false;control=false;timer.Stop();SystemEvents.SessionSwitch-=OnSessionSwitch;sharingTray.Visible=false;sharingTray.Dispose();sharingMenu.Dispose();};
+  }
+  void RestoreClient(){
+   if(IsDisposed||Disposing)return;
+   Show();WindowState=FormWindowState.Normal;Activate();
+  }
+  void UpdateSharingIndicator(bool paused=false){
+   if(IsDisposed||Disposing)return;
+   Text=active?(paused?"ABiT Remote — Sharing paused":"ABiT Remote — SHARING ACTIVE"):"ABiT Remote — Attended Support";
+   sharingTray.Text=active?(paused?"ABiT Remote — Sharing paused":"ABiT Remote — Sharing active"):"ABiT Remote";
+   sharingTray.Visible=active;
   }
   void OnSessionSwitch(object sender,SessionSwitchEventArgs e) {
    if(e.Reason==SessionSwitchReason.SessionLock||e.Reason==SessionSwitchReason.SessionLogoff||e.Reason==SessionSwitchReason.RemoteDisconnect||e.Reason==SessionSwitchReason.ConsoleDisconnect) {
@@ -128,7 +145,7 @@ namespace ABiT.AttendedSupport {
     copy.Enabled=true;stop.Enabled=true;status.Text="Share this ID with your trusted support representative.";timer.Start();
    }catch(Exception ex){if(g==generation&&!IsDisposed&&!Disposing)Reset("Connection failed: "+FailureCode(ex));}finally{busy=false;}
   }
-  void Reset(string message){active=false;control=false;approvedScreens=null;lastMonitor=-1;lastDisplayRevision=-1;capturePaused=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;}
+  void Reset(string message){active=false;control=false;approvedScreens=null;lastMonitor=-1;lastDisplayRevision=-1;capturePaused=false;transientFailures=0;recovery.Reset();generation++;timer.Stop();id=null;token=null;requestId=null;code.Text="—";operatorLabel.Text="";status.Text=message;start.Enabled=true;stop.Enabled=false;copy.Enabled=false;TopMost=false;UpdateSharingIndicator();}
   async Task EndSession(string message){
    if(stopping)return;stopping=true;
    string h=id,t=token,r=requestId;Reset(message);
@@ -158,7 +175,7 @@ namespace ABiT.AttendedSupport {
      var decision=await Post(PathFor(h,"decision"),Map("requestId",rid,"accept",accept,"monitors",screens.Length,"pointerGestures",true),t);
      if(g!=generation)return;
      active=accept&&Str(decision,"state")=="active";control=active&&Bool(r,"control");approvedScreens=active?screens:null;
-     TopMost=active;status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
+     TopMost=active;UpdateSharingIndicator();status.Text=active?"SHARING ACTIVE — use STOP SHARING at any time.":"Connection rejected.";if(!active)operatorLabel.Text="";
     } else if(state=="active"&&active&&rid==requestId) {
      int monitor=Number(r,"monitor",0),displayRevision=Number(r,"displayRevision",0);
      if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
@@ -170,7 +187,7 @@ namespace ABiT.AttendedSupport {
      try{jpeg=CaptureFrame(bounds);}
      catch(Win32Exception ex){
       // Windows can withhold pixels while RDP is minimized. No input, no stale frames, no security workaround.
-      capturePaused=true;lastMonitor=-1;lastDisplayRevision=-1;
+      capturePaused=true;UpdateSharingIndicator(true);lastMonitor=-1;lastDisplayRevision=-1;
       if(!NormalInputDesktop()){await EndSession("Windows desktop unavailable. Sharing stopped.");return;}
       status.Text="Screen paused ("+FailureCode(ex)+"). Restore the RDP window to resume.";
       phase="capture pause";
@@ -189,7 +206,7 @@ namespace ABiT.AttendedSupport {
       phase="frame upload";
       await Post(PathFor(h,"frame"),Map("requestId",rid,"jpeg",jpeg,"monitor",monitor,"displayRevision",displayRevision,"cursor",CursorIn(bounds)),t);
      }
-     if(g==generation){capturePaused=false;lastMonitor=monitor;lastDisplayRevision=displayRevision;transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — Screen "+(monitor+1)+" of "+screens.Length+". STOP SHARING at any time.";}
+     if(g==generation){capturePaused=false;UpdateSharingIndicator();lastMonitor=monitor;lastDisplayRevision=displayRevision;transientFailures=0;recovery.Reset();status.Text="SHARING ACTIVE — Screen "+(monitor+1)+" of "+screens.Length+". STOP SHARING at any time.";}
     } else if(active){await EndSession("Connection ended. Sharing stopped.");}
    }catch(Exception ex){
     if(g==generation){
@@ -206,6 +223,7 @@ namespace ABiT.AttendedSupport {
    }finally{busy=false;}
   }
   bool AskLocalConsent(string who,string permission){
+   if(WindowState==FormWindowState.Minimized)RestoreClient();
    using(var dialog=new Form{Text="ABiT Remote connection request",ClientSize=new Size(430,220),FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,MaximizeBox=false,MinimizeBox=false,TopMost=true,Font=new Font("Segoe UI",10)}){
     var text=new Label{Text=who+" requests permission to "+permission+".\n\nAccept only if you know and trust this person. You can stop sharing at any time.",Location=new Point(18,18),Size=new Size(394,128)};
     var accept=new Button{Text="Accept",DialogResult=DialogResult.Yes,Location=new Point(205,164),Size=new Size(98,36)};
@@ -245,7 +263,7 @@ namespace ABiT.AttendedSupport {
    target=new Point(b.Left+(int)(x*b.Width),b.Top+(int)(y*b.Height));
    return b.Contains(target);
   }
-  bool LocalControlAt(Point p)=>Visible&&Bounds.Contains(p);
+  bool LocalControlAt(Point p)=>Visible&&WindowState!=FormWindowState.Minimized&&Bounds.Contains(p);
   static INPUT Mouse(uint flags,uint data=0)=>new INPUT{type=0,u=new UNION{mouse=new MOUSEINPUT{flags=flags,data=data}}};
   static INPUT MoveTo(Point target){
    var v=SystemInformation.VirtualScreen;
@@ -278,7 +296,7 @@ namespace ABiT.AttendedSupport {
     // A bounded atomic drag cannot leave a down event outstanding across a network loss.
     // Reject trajectories crossing the local Stop Sharing window, conservatively by bounding rectangle.
     var path=Rectangle.FromLTRB(Math.Min(target.X,end.X),Math.Min(target.Y,end.Y),Math.Max(target.X,end.X)+1,Math.Max(target.Y,end.Y)+1);
-    if(Visible&&Bounds.IntersectsWith(path))return;
+    if(Visible&&WindowState!=FormWindowState.Minimized&&Bounds.IntersectsWith(path))return;
     Gesture(new[]{MoveTo(target),Mouse(2),MoveTo(end),Mouse(4)},4);
    }else if(kind=="key"){
     ushort key;if(Keys.TryGetValue(Str(input,"key")??"",out key)&&FocusOnMonitor(b))Key(key,0,(key>=33&&key<=40)||key==46?1u:0u);

@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
-import {createErpStaffProvider} from '../src/abit-erp-staff-auth.mjs';
+import {createErpStaffProvider,erpTransport} from '../src/abit-erp-staff-auth.mjs';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 const staff='staff@example.test',publicUrl='https://remote.example.test',clientId='fixture-client-id',clientSecret='fixture-only-not-live-secret',token='test-token-long-enough-for-validation';
 const now=Date.now();
@@ -124,5 +124,34 @@ test('password uses the existing ERP session and verifies identity before granti
   if(kind==='staff')assert.equal((await result).proof.attended,true);
   else await assert.rejects(result);
   assert.equal(posts,kind==='other'?0:1);
+ }
+});
+
+test('ERP transport rejects foreign origins, redirects and cancelled calls before sending',async()=>{
+ const signal=AbortSignal.timeout(5000);
+ for(const url of ['https://other.example.test/api/method/login','http://erp.abit.ai/api/method/login','https://foo@erp.abit.ai/api/method/login','https://erp.abit.ai/login'])
+  await assert.rejects(erpTransport(url,{signal,redirect:'error'}));
+ await assert.rejects(erpTransport('https://erp.abit.ai/api/method/login',{signal,redirect:'follow'}));
+ await assert.rejects(erpTransport('https://erp.abit.ai/api/method/login',{signal:AbortSignal.abort(),redirect:'error'}));
+});
+test('transient portal read retries once, password submission never retries',async()=>{
+ for(const failPost of [false,true]){
+  let posts=0,reads=0;
+  const fetcher=async(url,opts)=>{
+   if(opts.method==='POST'){
+    posts++;if(failPost)throw Object.assign(Error('timeout'),{code:'ETIMEDOUT'});
+    return Response.json({message:'Logged In'},{headers:{'Set-Cookie':'sid=fixture-session-123456789; HttpOnly; Secure'}});
+   }
+   if(url.endsWith('get_logged_user')){
+    if(++reads===1)throw Error('timeout');
+    return Response.json({message:staff});
+   }
+   return Response.json({message:{name:staff,enabled:1,user_type:'System User'}});
+  };
+  const provider=createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff],publicUrl,fetcher});
+  const result=provider.passwordLogin(staff,'fixture');
+  if(failPost)await assert.rejects(result,{status:503});
+  else assert.equal((await result).proof.user,staff);
+  assert.equal(posts,1);assert.equal(reads,failPost?0:2);
  }
 });

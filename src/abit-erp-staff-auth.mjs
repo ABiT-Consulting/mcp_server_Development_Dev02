@@ -1,3 +1,5 @@
+import {Agent,request as httpsRequest} from 'node:https';
+import {connect as tlsConnect} from 'node:tls';
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
 import {createStaffEligibility} from './abit-staff-eligibility.mjs';
 const ERP='https://erp.abit.ai';
@@ -15,7 +17,64 @@ async function jsonResponse(response){
  finally{await reader.cancel().catch(()=>{});}
  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw deny();}
 }
-export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publicUrl,fetcher=fetch,now=Date.now,diagnostic=()=>{}}){
+// Only ERP traffic uses IPv4. Keep TLS hostname validation and never replay a POST.
+const erpAgent=new Agent({keepAlive:true,maxSockets:32,maxFreeSockets:4,timeout:15000});
+// Race only TLS handshakes, never credentials. Only one verified socket reaches HTTP.
+erpAgent.createConnection=function(_options,callback){
+ const pending=new Set(),timers=[];
+ let done=false,attempts=0;
+ function finish(error,winner){
+  if(done)return;
+  done=true;
+  for(const timer of timers)clearTimeout(timer);
+  for(const socket of pending)if(socket!==winner)socket.destroy();
+  callback(error,winner);
+ }
+ function connect(){
+  if(done)return;
+  attempts++;
+  const socket=tlsConnect({host:'erp.abit.ai',servername:'erp.abit.ai',port:443,family:4,autoSelectFamily:false,rejectUnauthorized:true});
+  pending.add(socket);
+  const fail=error=>{
+   pending.delete(socket);socket.destroy();
+   if(!done&&(error.code?.includes('CERT')||attempts===3&&!pending.size))finish(error);
+  };
+  socket.once('error',fail);
+  socket.once('secureConnect',()=>{
+   if(done||!socket.authorized){socket.destroy();if(!done)finish(deny(503));return;}
+   socket.off('error',fail);
+   finish(null,socket);
+  });
+ }
+ timers.push(setTimeout(connect,650),setTimeout(connect,1700),setTimeout(()=>finish(Object.assign(Error('ERP connection timeout'),{code:'ETIMEDOUT'})),6500));
+ connect();
+};
+export async function erpTransport(input,options={}){
+ const url=new URL(input);
+ if(url.origin!==ERP||url.username||url.password||url.hash||!url.pathname.startsWith('/api/method/')||
+    options.redirect!=='error'||!options.signal||!['GET','POST'].includes(options.method||'GET'))throw deny();
+ options.signal.throwIfAborted();
+ const body=options.body?.toString();
+ return new Promise((resolve,reject)=>{
+  const req=httpsRequest(url,{agent:erpAgent,family:4,autoSelectFamily:false,rejectUnauthorized:true,
+   method:options.method||'GET',signal:options.signal,
+   headers:{...options.headers,'Accept-Encoding':'identity',...(body!==undefined?{'Content-Length':Buffer.byteLength(body)}:{})}
+  },res=>{
+   const chunks=[];let bytes=0;
+   res.on('error',reject);
+   res.on('data',chunk=>{bytes+=chunk.length;if(bytes>65536){reject(deny(503));res.destroy();}else chunks.push(chunk);});
+   res.on('end',()=>{
+    if(!res.complete||res.statusCode>=300&&res.statusCode<400)return reject(deny(503));
+    const headers=new Headers();
+    for(const value of res.headers['set-cookie']||[])headers.append('Set-Cookie',value);
+    resolve(new Response([204,205,304].includes(res.statusCode)?null:Buffer.concat(chunks),{status:res.statusCode,headers}));
+   });
+  });
+  req.on('error',reject);
+  req.end(body);
+ });
+}
+export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publicUrl,fetcher=erpTransport,now=Date.now,diagnostic=()=>{}}){
  if(!/^[A-Za-z0-9._-]{8,256}$/.test(clientId)||typeof clientSecret!=='string'||clientSecret.length<16||clientSecret.length>512||/[\r\n]/.test(clientSecret))throw Error('Invalid dedicated ERP OAuth client');
  createStaffEligibility({clientId,approvedUsers,readUser:async()=>null});
  const callback=new URL('/staff/callback',publicUrl).href;
@@ -30,15 +89,17 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
  }
  const operators=new Set(approvedUsers);
  async function portalRead(sid,endpoint){
-  return request(ERP+'/api/method/'+endpoint,{headers:{Cookie:'sid='+sid,Accept:'application/json'}});
+  const read=()=>request(ERP+'/api/method/'+endpoint,{headers:{Cookie:'sid='+sid,Accept:'application/json'}});
+  if(endpoint==='logout')return read();
+  try{return await readRetry(read);}catch(e){report(endpoint==='frappe.auth.get_logged_user'?'password-principal':'password-profile',e);throw e;}
  }
  async function passwordLogin(username,password){
   if(!operators.has(username.toLowerCase()))throw deny();
   let response;
   try{
    response=await fetcher(ERP+'/api/method/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams({usr:username,pwd:password}),redirect:'error',signal:AbortSignal.timeout(15000)});
-  }catch{throw deny(503);}
-  const data=await jsonResponse(response);
+  }catch(e){diagnostic('password-transport',['ETIMEDOUT','ABORT_ERR'].includes(e.code)?'timeout':'unavailable');throw deny(503);}
+  let data;try{data=await jsonResponse(response);}catch(e){report('password-response',e);throw e;}
   const cookies=response.headers.getSetCookie().filter(c=>/^sid=/.test(c));
   const sid=cookies.length===1?cookies[0].split(';')[0].slice(4):'';
   if(data.verification||data.tmp_id||!data.message||!/^[-A-Za-z0-9._~]{16,256}$/.test(sid))throw deny();

@@ -28,7 +28,40 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
  async function get(endpoint,token){
   return readRetry(()=>request(ERP+endpoint,{headers:{Authorization:'Bearer '+token,Accept:'application/json'}}));
  }
+ const operators=new Set(approvedUsers);
+ async function portalRead(sid,endpoint){
+  return request(ERP+'/api/method/'+endpoint,{headers:{Cookie:'sid='+sid,Accept:'application/json'}});
+ }
+ async function passwordLogin(username,password){
+  if(!operators.has(username.toLowerCase()))throw deny();
+  let response;
+  try{
+   response=await fetcher(ERP+'/api/method/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams({usr:username,pwd:password}),redirect:'error',signal:AbortSignal.timeout(15000)});
+  }catch{throw deny(503);}
+  const data=await jsonResponse(response);
+  const cookies=response.headers.getSetCookie().filter(c=>/^sid=/.test(c));
+  const sid=cookies.length===1?cookies[0].split(';')[0].slice(4):'';
+  if(data.verification||data.tmp_id||!data.message||!/^[-A-Za-z0-9._~]{16,256}$/.test(sid))throw deny();
+  const tokens={sid,expiresAt:now()+SESSION_TTL};
+  try{
+   const proof=await verify(tokens);
+   if(username.includes('@')&&username.toLowerCase()!==proof.user)throw deny();
+   return {tokens,proof};
+  }catch(e){await revoke(tokens);throw e;}
+ }
  async function verify(tokens){
+  if(tokens.sid){
+   const user=(await portalRead(tokens.sid,'frappe.auth.get_logged_user')).message;
+   if(typeof user!=='string'||!user.trim()||/^(guest|administrator)$/i.test(user)||user.length>254||/[\s\x00-\x1f]/.test(user))throw deny();
+   const canonical=user.toLowerCase(),attended=operators.has(canonical);
+   if(!attended)throw deny();
+   {
+    const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(['name','enabled','user_type'])});
+    const record=(await portalRead(tokens.sid,'frappe.client.get_value?'+query)).message;
+    if(record?.name!==user||record.enabled!==1||record.user_type!=='System User')throw deny();
+   }
+   return {user:canonical,expiresAt:tokens.expiresAt,attended};
+  }
   if(!tokenOk(tokens.access))throw deny();
   let proof;try{proof=await readRetry(()=>post('introspect_token',{token:tokens.access,token_type_hint:'access_token'}));}catch(e){report('introspection-request',e);throw e;}
   if(proof.active!==true||proof.client_id!==clientId||proof.iss!==ERP||proof.aud!==clientId||!Number.isFinite(proof.exp)||proof.exp*1000<=now()||proof.exp*1000-now()>3600000||proof.scope!=='openid'){report('introspection-claims',deny());throw deny();}
@@ -41,6 +74,7 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   return {user:staff.user,expiresAt:proof.exp*1000};
  }
  async function revoke(tokens){
+  if(tokens?.sid){try{await portalRead(tokens.sid,'logout');}catch{}return;}
   for(const token of [tokens?.refresh,tokens?.access])if(tokenOk(token)){
    try{await post('revoke_token',{token});}catch{/* Provider expiry remains the fallback; no refresh is used or persisted. */}
   }
@@ -57,7 +91,7 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
     if(!tokenOk(tokens.access)||String(result.token_type).toLowerCase()!=='bearer'||result.scope!=='openid'){report('token-shape',deny());throw deny();}
     return {tokens,proof:await verify(tokens)};
    }catch(e){await revoke(tokens);throw e;}
-  },verify,revoke
+  },verify,revoke,passwordLogin
  });
 }
 const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,CHECK_TTL=5000;
@@ -90,6 +124,21 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   if(!sessions.has(s.key)||s.until<=now())throw deny(401);
   return s;
  }
+ async function loginPassword(req,res,username,password){
+  reap();
+  if(closed||!sameOrigin(req)||sessions.size>=MAX_SESSIONS)throw deny(503);
+  let result;
+  try{
+   result=await provider.passwordLogin(username,password);
+   const {proof,tokens}=result;
+   if(closed||proof?.attended!==true||!proof.user||!(proof.expiresAt>now())||sessions.size>=MAX_SESSIONS)throw deny();
+   const raw=rand(),key=hash(raw),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
+   sessions.set(key,{key,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
+   res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});
+   diagnostic('password-login','verified');
+   return res.redirect(303,'/staff/attended');
+  }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('password-login',e.status===503?'unavailable':'denied');throw e;}
+ }
  function install(router){
   router.get('/login',(req,res)=>res.redirect(303,getSession(req)?'/staff/attended':'/login'));
   router.post('/login',(req,res)=>{
@@ -120,5 +169,5 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   router.post('/logout',(req,res)=>{const s=getSession(req);if(!s||!sameOrigin(req)||!equal(req.body?.csrf,s.csrf))return page(res,'Request denied.',403);end(s);clear(res,sessionName);return res.redirect(303,'/login');});
  }
  function authorizePost(req,s){if(!sameOrigin(req)||!equal(req.headers['x-csrf-token'],s.csrf)||!equal(req.headers['x-abit-session'],s.ctx.sessionId))throw deny();}
- return {install,authenticate,authorizePost,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
+ return {install,authenticate,authorizePost,loginPassword,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
 }

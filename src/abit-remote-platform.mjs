@@ -75,7 +75,7 @@ export function createRemotePlatform(options={}){
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,portalPassword:(...args)=>staffSessions.loginPassword(...args),onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
       onWorkIdentityEnded:userId=>nativeBridge?.closeOwner(userId).catch(()=>{}),
       persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined

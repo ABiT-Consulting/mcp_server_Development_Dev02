@@ -432,7 +432,10 @@ test('staff signs in directly from the existing gateway login without changing t
   let platform;
   try{
     platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,ad,enableAttendedSupport:true,attendedOperators:['user/console/native'],
-      staffOAuth:{provider:{begin(){return 'https://erp.abit.ai/login';},async revoke(){}}}});
+      staffOAuth:{provider:{begin(){return 'https://erp.abit.ai/login';},async revoke(){},async passwordLogin(user,pwd){
+        if(pwd!=='fixture-success')throw Error('invalid');
+        return {proof:{user,expiresAt:Date.now()+60000,attended:user==='staff@example.test'},tokens:{sid:'fixture'}};
+      }}}});
     await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
     const req=(route,opts={})=>fetch(base+route,{...opts,headers:{Host:'remote.example.test',...(opts.headers||{})}});
     const html=await req('/login').then(r=>r.text());
@@ -445,6 +448,22 @@ test('staff signs in directly from the existing gateway login without changing t
     assert.equal(old.status,303);assert.equal(old.headers.get('location'),'/login');
     const start=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl},redirect:'manual'});
     assert.equal(start.status,303);assert.equal(start.headers.get('location'),'https://erp.abit.ai/login');
+    async function login(username,password){
+      const form=await req('/login'),csrf=(await form.text()).match(/name="csrf" value="([^"]+)"/)[1];
+      const Cookie=form.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
+      return req('/login',{method:'POST',redirect:'manual',headers:{Origin:publicUrl,Cookie},body:new URLSearchParams({csrf,username,password})});
+    }
+    assert.equal((await login('staff@example.test','wrong')).status,401);
+    const operator=await login('staff@example.test','fixture-success');
+    assert.equal(operator.status,303);assert.equal(operator.headers.get('location'),'/staff/attended');
+    const customer=await login('customer@example.test','fixture-success');
+    assert.equal(customer.status,401);
+    const Cookie=operator.headers.getSetCookie().find(c=>c.startsWith('__Secure-abit_staff_session=')).split(';')[0];
+    const read=route=>req(route,{headers:{Cookie},redirect:'manual'});
+    assert.equal((await read('/staff/attended')).status,200);
+    assert.equal((await (await read('/staff/api/me')).json()).email,'staff@example.test');
+    assert.equal((await read('/api/devices')).status,401);
+    assert.equal((await req('/api/jobs',{method:'POST',headers:{Cookie}})).status,401);
   }finally{if(platform)await platform.close();rmSync(runtime,{recursive:true,force:true});}
 });
 

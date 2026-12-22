@@ -82,7 +82,7 @@ function appendPrivateDiagnostic(path, line) {
  */
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
-  googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, staffSignInEnabled = false, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
+  googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, staffSignInEnabled = false, portalPassword, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
   allowedRedirectUris = [], now = () => Date.now(), persistentAuthorization = false,
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -675,6 +675,14 @@ export function createRemoteAuth({
       if (mode !== undefined && !recovery) {
         delete req.body.password; delete req.body.token;
         return showLogin(req,res,form.return_to,'Sign in could not be completed with these account details.',400);
+      }
+      if (adConfiguration && staffSignInEnabled && portalPassword && !recovery && !token &&
+          !isAdUpn(username.trim(),adConfiguration) && ['/', '/attended'].includes(form.return_to) &&
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username.trim())) {
+        delete req.body.password; delete req.body.token;
+        if(form.previous_sid||sessionRecord(req))return showLogin(req,res,form.return_to,'Sign out of the current server account before switching accounts.',409);
+        try{return await portalPassword(req,res,username.trim(),password);}
+        catch(error){return showLogin(req,res,form.return_to,error.status===503?'Portal verification temporarily unavailable. Please try again.':'Portal sign-in failed. Check your credentials or use ERP sign-in for Google or two-step verification.',error.status===503?503:401);}
       }
       if (adConfiguration && !recovery && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
         delete req.body.password; delete req.body.token;

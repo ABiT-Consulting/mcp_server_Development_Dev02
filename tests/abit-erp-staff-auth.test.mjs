@@ -103,3 +103,26 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
   assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,403);assert.equal(revokeCount,2);
  }finally{await platform.close();rmSync(runtime,{recursive:true,force:true});}
 });
+
+test('password uses the existing ERP session and verifies identity before granting any access',async()=>{
+ for(const kind of ['staff','other','guest','mfa','mismatch','disabled','bad']){
+  let posts=0;
+  const user=kind==='other'?'other@example.test':staff;
+  const fetcher=async(url,opts)=>{
+   assert.equal(opts.redirect,'error');
+   if(url==='https://erp.abit.ai/api/method/login'){
+    posts++;assert.equal(opts.body.get('usr'),user);assert.equal(opts.body.get('pwd'),'fixture');
+    return Response.json(kind==='mfa'?{verification:{}}:{message:'Logged In'},{status:kind==='bad'?401:200,headers:{'Set-Cookie':'sid=fixture-session-123456789; HttpOnly; Secure'}});
+   }
+   assert.equal(opts.headers.Cookie,'sid=fixture-session-123456789');
+   if(url.endsWith('get_logged_user'))return Response.json({message:kind==='guest'?'Guest':kind==='mismatch'?'wrong@example.test':user});
+   if(url.includes('frappe.client.get_value'))return Response.json({message:{name:user,enabled:kind==='disabled'?0:1,user_type:'System User'}});
+   assert.ok(url.endsWith('/logout'));return Response.json({});
+  };
+  const provider=createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff],publicUrl,fetcher});
+  const result=provider.passwordLogin(user,'fixture');
+  if(kind==='staff')assert.equal((await result).proof.attended,true);
+  else await assert.rejects(result);
+  assert.equal(posts,kind==='other'?0:1);
+ }
+});

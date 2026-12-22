@@ -8,121 +8,123 @@ parameters:
 - name: nativeIssue2PatchedAgent
   type: boolean
   default: false
-- name: nativeIssue2Pool
-  type: string
-  default: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
-  values:
-  - ABIT-AI-PLATFORM-ABIT-DEV-LINUX
-  - Default
-- name: nativeIssue2Agent
-  type: string
-  default: ABIT-DEV-LINUX-ORCH21
-  values:
-  - ABIT-DEV-LINUX-ORCH21
-  - DEV-02
-pool:
-  name: ${{ parameters.nativeIssue2Pool }}
-  demands:
-  - Agent.Name -equals ${{ parameters.nativeIssue2Agent }}
-steps:
+jobs:
 - ${{ if eq(parameters.nativeIssue2PatchedAgent, true) }}:
-  - checkout: self
-    clean: false
-    persistCredentials: false
-  - powershell: |
-      $ErrorActionPreference = 'Stop'
-      if ($env:COMPUTERNAME -ne 'DEV-02') { throw 'Unexpected Windows build host' }
-      $commit = '97bb7b9597bab06d69b1e024fb98babcb2755b1a'
-      $dep = Join-Path '$(Agent.TempDirectory)' ('abit-native-issue2-' + '$(Build.BuildId)')
-      if (Test-Path $dep) { throw 'Unexpected existing dependency checkout' }
-      New-Item -ItemType Directory -Path $dep | Out-Null
-      try {
-        git -C $dep init
-        if ($LASTEXITCODE) { throw 'git init failed' }
-        git -C $dep -c http.sslVerify=true fetch --depth 1 https://github.com/Ylianst/MeshAgent.git $commit
-        if ($LASTEXITCODE) { throw 'Pinned upstream fetch failed' }
-        git -C $dep -c core.autocrlf=false checkout --detach FETCH_HEAD
-        if ($LASTEXITCODE -or (git -C $dep rev-parse HEAD) -ne $commit) { throw 'Upstream commit mismatch' }
-        python scripts/abit-native-issue2-patch.py $dep
-        if ($LASTEXITCODE) { throw 'Exact native patch failed' }
-        $msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
-        if (!(Test-Path $msbuild)) { throw 'MSBuild unavailable' }
-        Push-Location $dep
+  - job: NativeWindowsCandidate
+    pool:
+      name: Default
+      demands:
+      - Agent.Name -equals DEV-02
+    steps:
+    - checkout: self
+      clean: false
+      persistCredentials: false
+    - powershell: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:COMPUTERNAME -ne 'DEV-02') { throw 'Unexpected Windows build host' }
+        $commit = '97bb7b9597bab06d69b1e024fb98babcb2755b1a'
+        $dep = Join-Path '$(Agent.TempDirectory)' ('abit-native-issue2-' + '$(Build.BuildId)')
+        if (Test-Path $dep) { throw 'Unexpected existing dependency checkout' }
+        New-Item -ItemType Directory -Path $dep | Out-Null
         try {
-          & $msbuild MeshAgent-2022.sln /m:2 /p:Configuration=Release /p:Platform=x64 /v:minimal
-          if ($LASTEXITCODE) { throw 'Native Windows build failed' }
-        } finally { Pop-Location }
-        $candidate = Join-Path $dep 'Release\MeshService64.exe'
-        if (!(Test-Path $candidate)) { throw 'Compiled candidate missing' }
-        $out = Join-Path '$(Build.ArtifactStagingDirectory)' 'native-issue2-patched'
-        New-Item -ItemType Directory -Path $out | Out-Null
-        Copy-Item -LiteralPath $candidate -Destination (Join-Path $out 'MeshService64.exe')
-        git -C $dep diff --output="$out\upstream.patch"
-        if ($LASTEXITCODE) { throw 'Patch evidence failed' }
-        $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
-        $sig = Get-AuthenticodeSignature -FilePath $candidate
-        @{upstreamCommit=$commit;sourceCommit='$(Build.SourceVersion)';buildId='$(Build.BuildId)';sha256=$hash;signature=$sig.Status.ToString();state='candidate only, Windows runtime QA required'} | ConvertTo-Json | Set-Content (Join-Path $out 'candidate.json')
-        Get-Content (Join-Path $out 'candidate.json')
-      } finally {
-        if (Test-Path $dep) { Remove-Item -LiteralPath $dep -Recurse -Force }
-      }
-    displayName: Compile pinned Windows native KVM guard on DEV-02
-  - publish: $(Build.ArtifactStagingDirectory)/native-issue2-patched
-    artifact: abit-remote-native-issue2-patched
+          git -C $dep init
+          if ($LASTEXITCODE) { throw 'git init failed' }
+          git -C $dep -c http.sslVerify=true fetch --depth 1 https://github.com/Ylianst/MeshAgent.git $commit
+          if ($LASTEXITCODE) { throw 'Pinned upstream fetch failed' }
+          git -C $dep -c core.autocrlf=false checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -or (git -C $dep rev-parse HEAD) -ne $commit) { throw 'Upstream commit mismatch' }
+          python scripts/abit-native-issue2-patch.py $dep
+          if ($LASTEXITCODE) { throw 'Exact native patch failed' }
+          $msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
+          if (!(Test-Path $msbuild)) { throw 'MSBuild unavailable' }
+          Push-Location $dep
+          try {
+            & $msbuild MeshAgent-2022.sln /m:2 /p:Configuration=Release /p:Platform=x64 /v:minimal
+            if ($LASTEXITCODE) { throw 'Native Windows build failed' }
+          } finally { Pop-Location }
+          $candidate = Join-Path $dep 'Release\MeshService64.exe'
+          if (!(Test-Path $candidate)) { throw 'Compiled candidate missing' }
+          $out = Join-Path '$(Build.ArtifactStagingDirectory)' 'native-issue2-patched'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item -LiteralPath $candidate -Destination (Join-Path $out 'MeshService64.exe')
+          git -C $dep diff --output="$out\upstream.patch"
+          if ($LASTEXITCODE) { throw 'Patch evidence failed' }
+          $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+          $sig = Get-AuthenticodeSignature -FilePath $candidate
+          @{upstreamCommit=$commit;sourceCommit='$(Build.SourceVersion)';buildId='$(Build.BuildId)';sha256=$hash;signature=$sig.Status.ToString();state='candidate only, Windows runtime QA required'} | ConvertTo-Json | Set-Content (Join-Path $out 'candidate.json')
+          Get-Content (Join-Path $out 'candidate.json')
+        } finally {
+          if (Test-Path $dep) { Remove-Item -LiteralPath $dep -Recurse -Force }
+        }
+      displayName: Compile pinned Windows native KVM guard on DEV-02
+    - publish: $(Build.ArtifactStagingDirectory)/native-issue2-patched
+      artifact: abit-remote-native-issue2-patched
 - ${{ if and(eq(parameters.nativeIssue2Candidate, true), eq(parameters.nativeIssue2PatchedAgent, false)) }}:
-  - checkout: self
-    clean: false
-    persistCredentials: false
-  - bash: |
-      set -euo pipefail
-      shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
-      cmp package-lock.json "$shared/package-lock.json"
-      test -d "$shared/node_modules"
-      if test -e node_modules || test -L node_modules; then
-        test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
-      else
-        ln -s "$shared/node_modules" node_modules
-        trap 'unlink node_modules' EXIT
-      fi
-      /usr/local/bin/node --test tests/abit-native-desktop.test.mjs
-    displayName: Native desktop session conflict regression tests
-  - bash: |
-      set -euo pipefail
-      python3 scripts/abit-native-issue2-candidate.py "$(Build.ArtifactStagingDirectory)/native-issue2"
-    displayName: Verify exact upstream RDP session fix artifact
-  - publish: $(Build.ArtifactStagingDirectory)/native-issue2
-    artifact: abit-remote-native-issue2-candidate
+  - job: NativeGatewayCandidate
+    pool:
+      name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+      demands:
+      - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+    steps:
+    - checkout: self
+      clean: false
+      persistCredentials: false
+    - bash: |
+        set -euo pipefail
+        shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+        cmp package-lock.json "$shared/package-lock.json"
+        test -d "$shared/node_modules"
+        if test -e node_modules || test -L node_modules; then
+          test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+        else
+          ln -s "$shared/node_modules" node_modules
+          trap 'unlink node_modules' EXIT
+        fi
+        /usr/local/bin/node --test tests/abit-native-desktop.test.mjs
+      displayName: Native desktop session conflict regression tests
+    - bash: |
+        set -euo pipefail
+        python3 scripts/abit-native-issue2-candidate.py "$(Build.ArtifactStagingDirectory)/native-issue2"
+      displayName: Verify exact upstream RDP session fix artifact
+    - publish: $(Build.ArtifactStagingDirectory)/native-issue2
+      artifact: abit-remote-native-issue2-candidate
 - ${{ if and(eq(parameters.nativeIssue2Candidate, false), eq(parameters.nativeIssue2PatchedAgent, false)) }}:
-  - checkout: self
-    clean: false
-    persistCredentials: false
-  - bash: |
-      set -euo pipefail
-      /usr/local/bin/node --check src/abit-remote-platform.mjs
-      /usr/local/bin/node --check src/abit-attended-operator.js
-      /usr/local/bin/node --test tests/abit-attended-support.test.mjs
-    displayName: Test attended session protocol
-  - bash: |
-      set -euo pipefail
-      shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
-      cmp package-lock.json "$shared/package-lock.json"
-      test -d "$shared/node_modules"
-      if test -e node_modules || test -L node_modules; then
-        test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
-      else
-        ln -s "$shared/node_modules" node_modules
-        trap 'unlink node_modules' EXIT
-      fi
-      /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
-    displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
-  - bash: |
-      set -euo pipefail
-      dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
-      "$dotnet_bin" run --project tests/AbitRemoteRetryTests.csproj -c Release
-      "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
-      test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
-      file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
-      (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
-    displayName: Cross-build standalone Win64 client
-  - publish: $(Build.ArtifactStagingDirectory)/client
-    artifact: abit-remote-attended-client-candidate
+  - job: AttendedClientCandidate
+    pool:
+      name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+      demands:
+      - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+    steps:
+    - checkout: self
+      clean: false
+      persistCredentials: false
+    - bash: |
+        set -euo pipefail
+        /usr/local/bin/node --check src/abit-remote-platform.mjs
+        /usr/local/bin/node --check src/abit-attended-operator.js
+        /usr/local/bin/node --test tests/abit-attended-support.test.mjs
+      displayName: Test attended session protocol
+    - bash: |
+        set -euo pipefail
+        shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+        cmp package-lock.json "$shared/package-lock.json"
+        test -d "$shared/node_modules"
+        if test -e node_modules || test -L node_modules; then
+          test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+        else
+          ln -s "$shared/node_modules" node_modules
+          trap 'unlink node_modules' EXIT
+        fi
+        /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
+      displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
+    - bash: |
+        set -euo pipefail
+        dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
+        "$dotnet_bin" run --project tests/AbitRemoteRetryTests.csproj -c Release
+        "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
+        test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+        file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+        (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
+      displayName: Cross-build standalone Win64 client
+    - publish: $(Build.ArtifactStagingDirectory)/client
+      artifact: abit-remote-attended-client-candidate

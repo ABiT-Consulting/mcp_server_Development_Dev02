@@ -81,6 +81,7 @@ jobs:
           trap 'unlink node_modules' EXIT
         fi
         /usr/local/bin/node --test tests/abit-native-desktop.test.mjs
+        /usr/local/bin/node --test --test-name-pattern='human console describes' tests/abit-remote-platform.test.mjs
       displayName: Native desktop session conflict regression tests
     - bash: |
         set -euo pipefail

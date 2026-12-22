@@ -529,3 +529,18 @@ test('private attended client download is opt-in, exact-account scoped and hash 
   try{assert.equal((await fetch(disabled.publicUrl+'/attended/download',{headers:{'x-test-account':'alice'}})).status,404);}
   finally{await disabled.close();}
 });
+
+test('human console describes independently authenticated Windows RDP without creating a new portal or device grant',async()=>{
+  const f=await fixture();try{
+    const device_id='node/console/one';
+    const info=await rpc(f,'alice','remote_console',{device_id});
+    assert.equal(info.result.url,f.publicUrl+'/console/');
+    assert.equal(info.result.deviceId,device_id);
+    assert.equal(info.result.windowsRdp.availability,'requires_existing_rdp_policy_and_windows_authentication');
+    assert.match(info.result.windowsRdp.note,/not an automatic native-desktop fallback/);
+    assert(!JSON.stringify(info.result).includes('private-alice-cookie'));
+    const denied=await rpc(f,'bob','remote_console',{device_id});
+    assert.equal(denied.body.result.isError,true);assert.equal(denied.result.error.code,'DEVICE_DENIED');
+    const noDevice=await rpc(f,'alice','remote_console');assert.equal(noDevice.result.windowsRdp,undefined);
+  }finally{await f.close();}
+});

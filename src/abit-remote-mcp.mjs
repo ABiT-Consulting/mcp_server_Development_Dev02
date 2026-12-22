@@ -39,9 +39,12 @@ export function createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,native
   register('reconcile_job','Inspect the selected job receipt on its original device. Never executes the original command again. Use for an outcome_unknown or unfinished job.',{job_id:job},true,input=>service.reconcileJob(ctx,input.job_id));
   register('cancel_job','Request cancellation of the owned job. Only a final cancelled receipt confirms that the owned child process exited. Cannot undo changes already made by a command.',{job_id:job},false,input=>service.cancelJob(ctx,input.job_id));
   register('audit_log','Read the connected account job audit metadata.',{limit:z.number().int().min(1).max(200).default(50)},true,input=>jobs.auditLog(ctx.userId,input.limit));
-  register('remote_console','Return the authenticated browser console for human desktop, terminal, files and device enrollment. Native desktop requires an available interactive session on the device.',{device_id:device.optional()},true,async input=>{
-    if(input.device_id)await service.permittedDevice(ctx,input.device_id,async()=>{});
-    return {url:new URL('/console/',publicUrl).href,deviceId:input.device_id||null,mode:'human_remote_console',note:'Sign in as the same ABiT account. Select the named device inside the console.'};
+  register('remote_console','Return the authenticated browser console for human desktop, terminal, files and device enrollment. Native desktop requires an available interactive session. For a disconnected Windows desktop, the existing RDP Connect option can establish an independently authenticated RDP connection, if enabled and permitted; credentials must be entered by the user in the console.',{device_id:device.optional()},true,async input=>{
+    let windowsAgent=false;
+    if(input.device_id)await service.permittedDevice(ctx,input.device_id,async(_client,node)=>{
+      windowsAgent=Boolean((node.conn&1)&&/^Windows|^Microsoft Windows/i.test(node.osdesc||''));
+    });
+    return {url:new URL('/console/',publicUrl).href,deviceId:input.device_id||null,mode:'human_remote_console',note:'Sign in as the same ABiT account. Select the named device inside the console.',...(windowsAgent?{windowsRdp:{availability:'requires_existing_rdp_policy_and_windows_authentication',steps:['Select the same device in Device workspace','Open Desktop, then RDP Connect if offered','Sign in directly using your own authorized Windows account; do not save or share the password'],note:'This is a separate human RDP connection, not an automatic native-desktop fallback. It does not bypass Windows logon or restore a disconnected native stream. ChatGPT native capture remains unverified until a new valid frame is obtained.'}}:{})};
   });
   if(browserBridge)browserBridge.register({register,ctx,device,request});
   if(nativeBridge)nativeBridge.register({register,ctx,device});

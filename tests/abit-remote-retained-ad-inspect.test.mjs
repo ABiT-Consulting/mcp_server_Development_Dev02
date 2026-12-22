@@ -133,3 +133,17 @@ test('reconciliation accepts only the original failed transport outcome and exac
  assert.throws(()=>validateAttendedReconciliation({...prior,phase:'verified'},{original,verified},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
  assert.throws(()=>validateAttendedReconciliation(prior,{original,verified:{...verified,retainedGatewayActivationRequested:true}},current),{code:'ATTENDED_PRIOR_RECONCILIATION_MISMATCH'});
 });
+
+test('staff OAuth rollout requires exact verified prior release, unchanged EXE, private pending hash, and no live staff config',()=>{
+ const build=()=>{
+  const f=fixture();f.ids.priorRun='11332';f.ids.priorCommit='1a59d5bad7be9458a216a1f27c67bc0a353c80a0';
+  f.ci.retainedGatewayActivationRequested=true;f.ci.retainedGatewayApproval='chat-20261222-erp-staff-attended-live';
+  f.baseline.protectedHashes={'gateway/ABiT.Remote.Client.exe':'4'.repeat(64),'staff-oauth.pending.json':'5'.repeat(64)};f.ci.baseline=structuredClone(f.baseline);
+  f.prior={schema:1,phase:'verified',candidate:f.ids.priorCommit,ciRun:f.ids.priorRun,protectedStateUnchanged:true,servicesAfter:structuredClone(f.baseline.services),attendedArtifact:{run:'11330',sha256:'4'.repeat(64)}};
+  f.candidateInstallerHash=f.priorInstallerHash;return f;
+ };
+ assert.equal(validateRetainedAdPlan(build()).status,'read_only_release_preflight_passed');
+ for(const mutate of [f=>f.prior.phase='failed',f=>f.prior.ciRun='11331',f=>f.prior.attendedArtifact.sha256='6'.repeat(64),f=>delete f.baseline.protectedHashes['staff-oauth.pending.json'],f=>f.baseline.protectedHashes['gateway/staff-oauth.json']='5'.repeat(64)]){
+  const f=build();mutate(f);f.ci.baseline=structuredClone(f.baseline);assert.throws(()=>validateRetainedAdPlan(f),{code:'STAFF_RELEASE_RECEIPT_MISMATCH'});
+ }
+});

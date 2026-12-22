@@ -1,0 +1,122 @@
+import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
+import {createStaffEligibility} from './abit-staff-eligibility.mjs';
+const ERP='https://erp.abit.ai';
+const method='/api/method/frappe.integrations.oauth2.';
+const rand=()=>randomBytes(32).toString('base64url');
+const hash=s=>createHash('sha256').update(s).digest('base64url');
+const equal=(a,b)=>typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
+const deny=(status=403)=>Object.assign(Error('ERP staff authentication failed'),{code:status===503?'STAFF_UNAVAILABLE':'STAFF_DENIED',status});
+const tokenOk=t=>typeof t==='string'&&t.length>15&&t.length<8192&&!/[\s\x00-\x1f]/.test(t);
+async function jsonResponse(response){
+ if(!response.ok)throw deny(response.status>=500?503:403);
+ const reader=response.body?.getReader();if(!reader)throw deny();
+ const chunks=[];let size=0;
+ try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>65536)throw deny();chunks.push(Buffer.from(value));}}
+ finally{await reader.cancel().catch(()=>{});}
+ try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw deny();}
+}
+export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publicUrl,fetcher=fetch,now=Date.now}){
+ if(!/^[A-Za-z0-9._-]{8,256}$/.test(clientId)||typeof clientSecret!=='string'||clientSecret.length<16||clientSecret.length>512||/[\r\n]/.test(clientSecret))throw Error('Invalid dedicated ERP OAuth client');
+ createStaffEligibility({clientId,approvedUsers,readUser:async()=>null});
+ const callback=new URL('/staff/callback',publicUrl).href;
+ const basic='Basic '+Buffer.from(clientId+':'+clientSecret).toString('base64');
+ async function post(name,data){
+  return jsonResponse(await fetcher(ERP+method+name,{method:'POST',headers:{Authorization:basic,'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams(data),redirect:'error',signal:AbortSignal.timeout(7000)}));
+ }
+ async function get(endpoint,token){
+  return jsonResponse(await fetcher(ERP+endpoint,{headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(7000)}));
+ }
+ async function verify(tokens){
+  if(!tokenOk(tokens.access))throw deny();
+  const proof=await post('introspect_token',{token:tokens.access,token_type_hint:'access_token'});
+  if(proof.active!==true||proof.client_id!==clientId||proof.iss!==ERP||proof.aud!==clientId||!Number.isFinite(proof.exp)||proof.exp*1000<=now()||proof.exp*1000-now()>3600000||proof.scope!=='openid')throw deny();
+  const principal=(await get('/api/method/frappe.auth.get_logged_user',tokens.access)).message;
+  const policy=createStaffEligibility({clientId,approvedUsers,readUser:async name=>{
+   const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name}),fieldname:JSON.stringify(['name','enabled','user_type'])});
+   return (await get('/api/method/frappe.client.get_value?'+query,tokens.access)).message;
+  }});
+  const staff=await policy.authorize({issuer:ERP,clientId,active:true,user:principal});
+  return {user:staff.user,expiresAt:proof.exp*1000};
+ }
+ async function revoke(tokens){
+  for(const token of [tokens?.refresh,tokens?.access])if(tokenOk(token)){
+   try{await post('revoke_token',{token});}catch{/* Provider expiry remains the fallback; no refresh is used or persisted. */}
+  }
+ }
+ return Object.freeze({
+  begin({state,challenge}){
+   const url=new URL(ERP+method+'authorize');
+   url.search=new URLSearchParams({client_id:clientId,redirect_uri:callback,response_type:'code',scope:'openid',state,code_challenge:challenge,code_challenge_method:'S256'});return url.href;
+  },
+  async complete({code,verifier}){
+   const result=await post('get_token',{grant_type:'authorization_code',code,redirect_uri:callback,client_id:clientId,code_verifier:verifier});
+   const tokens={access:result.access_token,refresh:result.refresh_token};
+   try{
+    if(!tokenOk(tokens.access)||String(result.token_type).toLowerCase()!=='bearer'||result.scope!=='openid')throw deny();
+    return {tokens,proof:await verify(tokens)};
+   }catch(e){await revoke(tokens);throw e;}
+  },verify,revoke
+ });
+}
+const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,CHECK_TTL=5000;
+const cookieOptions={httpOnly:true,secure:true,sameSite:'lax',path:'/staff'};
+function readCookie(req,name){
+ const pairs=String(req.headers.cookie||'').split(';').map(x=>x.trim()).filter(x=>x.startsWith(name+'='));
+ return pairs.length===1&&/^[A-Za-z0-9_-]{43}$/.test(pairs[0].slice(name.length+1))?pairs[0].slice(name.length+1):null;
+}
+export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=()=>{}}){
+ if(new URL(publicUrl).protocol!=='https:'||!provider)throw Error('ERP staff requires HTTPS and a dedicated provider');
+ const flows=new Map(),sessions=new Map(),flowName='__Secure-abit_staff_flow',sessionName='__Secure-abit_staff_session';
+ let closed=false;
+ const end=s=>{if(!sessions.delete(s.key))return;onEnded(s.ctx.sessionId);void provider.revoke(s.tokens);};
+ const reap=()=>{for(const [key,f] of flows)if(f.until<=now())flows.delete(key);for(const s of sessions.values())if(s.until<=now())end(s);};
+ const timer=setInterval(reap,5000);timer.unref();
+ const sameOrigin=req=>req.headers.origin===publicUrl&&!['cross-site','none'].includes(req.headers['sec-fetch-site']);
+ const page=(res,body,status=200)=>res.status(status).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send('<!doctype html><html lang="en"><meta charset="utf-8"><title>ABiT Remote staff sign-in</title><main><h1>ABiT Remote — Staff support</h1>'+body+'</main></html>');
+ const clear=(res,name)=>res.clearCookie(name,cookieOptions);
+ function getSession(req){const raw=readCookie(req,sessionName);return raw?sessions.get(hash(raw)):null;}
+ async function authenticate(req){
+  reap();const s=getSession(req);if(!s||closed)throw deny(401);
+  if(s.checkedUntil<=now()){
+   if(!s.checking)s.checking=(async()=>{
+    try{const proof=await provider.verify(s.tokens);if(proof.user!==s.ctx.email||proof.expiresAt<=now())throw deny();s.until=Math.min(s.until,proof.expiresAt);s.checkedUntil=Math.min(now()+CHECK_TTL,s.until);}
+    catch{end(s);throw deny(403);}
+    finally{s.checking=null;}
+   })();
+   await s.checking;
+  }
+  if(!sessions.has(s.key)||s.until<=now())throw deny(401);
+  return s;
+ }
+ function install(router){
+  router.get('/login',(req,res)=>page(res,'<p>Use your approved ERP account. This sign-in supports attended client sessions only.</p><form method="post" action="/staff/login"><button>Continue to ERP</button></form><p><a href="/login">Windows AD sign-in</a></p>'));
+  router.post('/login',(req,res)=>{
+   if(!sameOrigin(req)||closed)return page(res,'Request denied.',403);
+   reap();if(flows.size>=MAX_FLOWS)return page(res,'Please retry shortly.',429);
+   const previous=readCookie(req,flowName);if(previous)flows.delete(hash(previous));
+   const binding=rand(),state=rand(),verifier=rand();
+   flows.set(hash(binding),{state,verifier,previousSession:getSession(req)?.key||null,until:now()+FLOW_TTL});
+   res.cookie(flowName,binding,{...cookieOptions,maxAge:FLOW_TTL});return res.redirect(303,provider.begin({state,challenge:hash(verifier)}));
+  });
+  router.get('/callback',async(req,res)=>{
+   reap();const binding=readCookie(req,flowName),key=binding&&hash(binding),flow=key&&flows.get(key);
+   if(!flow||!equal(req.query.state,flow.state)||typeof req.query.code!=='string'||req.query.code.length>4096||!req.query.code||req.query.error||closed)return page(res,'Sign-in expired or denied. <a href="/staff/login">Try again</a>.',403);
+   flows.delete(key);clear(res,flowName);
+   if((getSession(req)?.key||null)!==flow.previousSession||sessions.size>=MAX_SESSIONS)return page(res,'Session unavailable. <a href="/staff/login">Try again</a>.',403);
+   let result;
+   try{
+    result=await provider.complete({code:req.query.code,verifier:flow.verifier});
+    const {proof,tokens}=result;
+    if(closed||flow.until<=now()||!proof?.user||proof.expiresAt<=now()||sessions.size>=MAX_SESSIONS||(getSession(req)?.key||null)!==flow.previousSession)throw deny();
+    const old=getSession(req);if(old)end(old);
+    const raw=rand(),sessionKey=hash(raw),sid=rand(),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
+    sessions.set(sessionKey,{key:sessionKey,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:sid,scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
+    res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});return res.redirect(303,'/staff/attended');
+   }catch{if(result?.tokens)void provider.revoke(result.tokens);return page(res,'ERP staff sign-in could not be verified. <a href="/staff/login">Try again</a>.',403);}
+  });
+  router.get('/logout',(req,res)=>{const s=getSession(req);return s?page(res,'<form method="post" action="/staff/logout"><input type="hidden" name="csrf" value="'+s.csrf+'"><button>Sign out</button></form>'):res.redirect(303,'/staff/login');});
+  router.post('/logout',(req,res)=>{const s=getSession(req);if(!s||!sameOrigin(req)||!equal(req.body?.csrf,s.csrf))return page(res,'Request denied.',403);end(s);clear(res,sessionName);return res.redirect(303,'/staff/login');});
+ }
+ function authorizePost(req,s){if(!sameOrigin(req)||!equal(req.headers['x-csrf-token'],s.csrf)||!equal(req.headers['x-abit-session'],s.ctx.sessionId))throw deny();}
+ return {install,authenticate,authorizePost,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
+}

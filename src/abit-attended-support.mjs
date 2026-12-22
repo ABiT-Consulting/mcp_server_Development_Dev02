@@ -29,6 +29,7 @@ export class AttendedRegistry {
  status(ctx,id,requestId){const [,r]=this.owner(ctx,id,requestId);return {...this.publicRequest(r),frame:r.state==='active'?r.frame:null};}
  input(ctx,id,requestId,seq,event){const [,r]=this.owner(ctx,id,requestId);if(r.state!=='active'||!r.control)throw fault('CONTROL_NOT_ACCEPTED',403);if(r.capturePaused||!r.frame||!Number.isInteger(seq)||seq<Math.max(r.minInputSeq,r.seq-20)||seq>r.seq||this.now()-r.frame.at>3000)throw fault('STALE_FRAME');if(r.events.length>=24)throw fault('INPUT_QUEUE_FULL',429);r.events.push(cleanEvent(event));return {queued:true};}
  stopHost(id,token,requestId){const h=this.host(id,token);if(h.request?.id!==requestId)throw fault('REQUEST_UNAVAILABLE');this.end(h,'stopped');return {state:h.request.state};}
+ endOperatorSession(sessionId){for(const h of this.hosts.values())if(h.request?.session===sessionId)this.end(h,'stopped');}
  stopOperator(ctx,id,rid){const [h,r]=this.owner(ctx,id,rid);this.end(h,'stopped');return {state:r.state};}
 }
 export function installAttended({app,api,registry,parseJson,allowedOperators}){

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {createRemoteAuth} from './abit-remote-auth.mjs';
+import {createErpStaffProvider,createErpStaffSessions} from './abit-erp-staff-auth.mjs';
 import {MeshClient} from './abit-mesh-client.mjs';
 import {RemoteJobStore} from './abit-remote-jobs.mjs';
 import {RemoteService,publicError} from './abit-remote-service.mjs';
@@ -62,10 +63,11 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup;
+  let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup,staffSessions;
   const attendedOperators=new Set();
   let attendedClientBytes;
   try{
+    if(options.staffOAuth&&options.enableAttendedSupport!==true)throw new Error('Staff sign-in requires attended support');
     if(options.enableAttendedSupport===true){
       if(!Array.isArray(options.attendedOperators))throw new Error('Explicit attended-support operator allowlist required');
       for(const id of options.attendedOperators)attendedOperators.add(id);
@@ -73,7 +75,7 @@ export function createRemotePlatform(options={}){
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
       onWorkIdentityEnded:userId=>nativeBridge?.closeOwner(userId).catch(()=>{}),
       persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
@@ -173,6 +175,41 @@ export function createRemotePlatform(options={}){
       app.get('/attended',operatorPage);
       app.get('/assets/attended-operator.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-attended-operator.js')));
       installAttended({app,api,registry,parseJson:express.json({limit:'1500kb',inflate:false}),allowedOperators});
+      if(options.staffOAuth){
+        const provider=options.staffOAuth.provider||createErpStaffProvider({...options.staffOAuth,publicUrl});
+        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid)});
+        const staff=express.Router();
+        staff.use(express.urlencoded({limit:'8kb',extended:false}));
+        staffSessions.install(staff);
+        staff.get('/attended',async(req,res)=>{
+          try{await staffSessions.authenticate(req);}catch{return res.redirect(303,'/staff/login');}
+          res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
+          return res.type('html').send(html);
+        });
+        const staffApi=express.Router();
+        staffApi.use(async(req,res,next)=>{
+          try{const session=await staffSessions.authenticate(req);if(req.method!=='GET')staffSessions.authorizePost(req,session);req.staffSession=session;next();}
+          catch(e){res.status(e.status||403).json({error:{code:'STAFF_DENIED'}});}
+        });
+        staffApi.use(express.json({limit:'1500kb',inflate:false}));
+        staffApi.get('/me',(req,res)=>res.json({sessionId:req.staffSession.ctx.sessionId,email:req.staffSession.ctx.email,csrf:req.staffSession.csrf,attendedSupport:true,attendedDownload:!!attendedClientBytes}));
+        for(const [action,invoke] of Object.entries({
+          request:(ctx,b)=>registry.request(ctx,b.id,b.control),
+          select:(ctx,b)=>registry.select(ctx,b.id,b.requestId,b.monitor),
+          status:(ctx,b)=>registry.status(ctx,b.id,b.requestId),
+          input:(ctx,b)=>registry.input(ctx,b.id,b.requestId,b.seq,b.event),
+          stop:(ctx,b)=>registry.stopOperator(ctx,b.id,b.requestId)
+        }))staffApi.post('/attended/'+action,(req,res)=>{try{res.json(invoke(req.staffSession.ctx,req.body));}catch(e){res.status(e.status||500).json({error:{code:e.status?e.code:'INTERNAL_ERROR'}});}});
+        staff.use('/api',staffApi);
+        staff.get('/attended/download',async(req,res)=>{
+          try{await staffSessions.authenticate(req);}catch{return res.sendStatus(403);}
+          if(!attendedClientBytes)return res.sendStatus(404);
+          return res.set({'Cache-Control':'private, no-store','Content-Disposition':'attachment; filename="ABiT.Remote.Client.exe"','X-Content-Type-Options':'nosniff','Content-Type':'application/octet-stream','X-ABit-SHA256':options.attendedClientSha256}).send(attendedClientBytes);
+        });
+        staff.use((_req,res)=>res.sendStatus(404));
+        app.use('/staff',staff);
+      }
     }
     app.use('/api',api);
     app.post('/mcp',async(req,res,next)=>{
@@ -241,14 +278,14 @@ export function createRemotePlatform(options={}){
     let closed=false;
     async function close(){
       if(closed)return;closed=true;
-      clearInterval(attendedCleanup);proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
+      clearInterval(attendedCleanup);staffSessions?.close();proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
       await new Promise(resolve=>server.listening?server.close(resolve):resolve());
       await nativeBridge?.close();
       await service.waitForIdle();
       auth.close();jobs.close();releaseLock();
     }
     return {app,server,service,jobs,auth,publicUrl,close};
-  }catch(error){clearInterval(attendedCleanup);proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
@@ -275,8 +312,17 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     attendedRelease=JSON.parse(readFileSync(manifestPath,'utf8'));
     if(attendedRelease?.schema!==1||!Array.isArray(attendedRelease.operators)||!attendedRelease.operators.length||!attendedRelease.operators.every(id=>/^user\/console\/~ad:S-[0-9-]+$/.test(id))||! /^[a-f0-9]{64}$/.test(attendedRelease.sha256))throw new Error('Invalid attended release profile');
   }
+  let staffOAuth;
+  const staffConfigPath=path.join(process.env.ABIT_RUNTIME_DIR||path.join(process.cwd(),'.runtime','abit-remote'),'staff-oauth.json');
+  if(existsSync(staffConfigPath)){
+    const st=lstatSync(staffConfigPath);
+    if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1||realpathSync(staffConfigPath)!==staffConfigPath||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size>16384)throw new Error('Invalid private staff OAuth configuration');
+    const config=JSON.parse(readFileSync(staffConfigPath,'utf8'));
+    if(config.schema!==1||Object.keys(config).some(k=>!['schema','clientId','clientSecret','approvedUsers'].includes(k)))throw new Error('Invalid staff OAuth profile');
+    staffOAuth={clientId:config.clientId,clientSecret:config.clientSecret,approvedUsers:config.approvedUsers};
+  }
   const platform=createRemotePlatform({
-    publicUrl,devicePairingRelease,
+    publicUrl,devicePairingRelease,staffOAuth,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',

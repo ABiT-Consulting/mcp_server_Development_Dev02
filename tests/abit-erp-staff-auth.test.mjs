@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
+import {createErpStaffProvider} from '../src/abit-erp-staff-auth.mjs';
+import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
+const staff='staff@example.test',publicUrl='https://remote.example.test',clientId='fixture-client-id',clientSecret='fixture-only-not-live-secret',token='test-token-long-enough-for-validation';
+const now=Date.now();
+function mockProvider({active=true,enabled=1,scope='openid',aud=clientId,user=staff}={}){
+ const calls=[];
+ const fetcher=async(url,opts)=>{
+  calls.push({url,opts});let value;
+  if(url.endsWith('.get_token'))value={access_token:token,token_type:'Bearer',scope:'openid'};
+  else if(url.endsWith('.introspect_token'))value={active,client_id:clientId,iss:'https://erp.abit.ai',aud,exp:Math.floor(now/1000)+300,scope};
+  else if(url.endsWith('get_logged_user'))value={message:user};
+  else if(url.includes('frappe.client.get_value?'))value={message:{name:user,enabled,user_type:'System User'}};
+  else if(url.endsWith('.revoke_token'))value={};
+  else assert.fail('unexpected endpoint');
+  return new Response(JSON.stringify(value),{status:200});
+ };
+ return {calls,provider:createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff],publicUrl,fetcher,now:()=>now})};
+}
+test('ERP OAuth uses pinned redirect, code + PKCE, canonical principal and restricted identity read',async()=>{
+ const {provider,calls}=mockProvider();
+ const url=new URL(provider.begin({state:'fixture-state',challenge:'fixture-challenge'}));
+ assert.equal(url.origin,'https://erp.abit.ai');assert.equal(url.searchParams.get('scope'),'openid');assert.equal(url.searchParams.get('code_challenge_method'),'S256');
+ assert.equal(url.searchParams.get('redirect_uri'),publicUrl+'/staff/callback');
+ const result=await provider.complete({code:'test-code',verifier:'test-verifier'});
+ assert.equal(result.proof.user,staff);assert.equal(calls[0].opts.body.get('code_verifier'),'test-verifier');
+ assert.equal(calls[0].opts.redirect,'error');assert.match(calls[0].opts.headers.Authorization,/^Basic /);assert.equal(calls[2].opts.headers.Authorization,'Bearer '+token);
+ assert.deepEqual(JSON.parse(new URL(calls[3].url).searchParams.get('fieldname')),['name','enabled','user_type']);
+ await provider.revoke(result.tokens);assert.match(calls.at(-1).url,/revoke_token$/);
+});
+test('wrong OAuth audience, non-openid scope, inactive token, unapproved or disabled staff denied and token revoked',async()=>{
+ for(const settings of [{aud:'other'},{scope:'openid all'},{active:false},{user:'external@example.test'},{enabled:0}]){
+  const {provider,calls}=mockProvider(settings);
+  await assert.rejects(provider.complete({code:'fixture',verifier:'fixture'}));
+  assert.match(calls.at(-1).url,/revoke_token$/);
+ }
+});
+test('staff-only browser flow binds state, isolates native routes, requires CSRF and client consent, delivers input, revokes on logout',async()=>{
+ const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-erp-staff-test-'));
+ const exe=Buffer.from('MZ-fixture-executable');
+ writeFileSync(path.join(runtime,'ABiT.Remote.Client.exe'),exe,{mode:0o600});
+ let verified=true,revokeCount=0,completed=0;
+ const provider={begin({state}){return 'https://erp.abit.ai/login?state='+state;},async complete(){completed++;return {tokens:{access:'fixture'},proof:{user:staff,expiresAt:Date.now()+60000}};},async verify(){if(!verified)throw Error('disabled');return {user:staff,expiresAt:Date.now()+60000};},async revoke(){revokeCount++;}};
+ const auth={install(){},authenticateDashboard(){return null;},authenticateBearer(){return null;},dashboardCsrf(){return null;},close(){}};
+ const reserve=http.createServer();await new Promise(resolve=>reserve.listen(0,'127.0.0.1',resolve));const port=reserve.address().port;await new Promise(resolve=>reserve.close(resolve));
+ const platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,auth,enableAttendedSupport:true,attendedOperators:['user/console/native'],attendedClientSha256:createHash('sha256').update(exe).digest('hex'),staffOAuth:{provider}});
+ await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
+ const base='http://127.0.0.1:'+platform.server.address().port;
+ const req=(route,opts={})=>fetch(base+route,{...opts,headers:{Host:'remote.example.test',...(opts.headers||{})},redirect:'manual'});
+ const cookie=(r,kind)=>r.headers.getSetCookie().find(v=>v.startsWith('__Secure-abit_staff_'+kind+'=')).split(';')[0];
+ try{
+  assert.equal((await req('/staff/attended/download')).status,403);
+  assert.equal((await req('/staff/login',{method:'POST'})).status,403);
+  const start=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl}});assert.equal(start.status,303);
+  const flowCookie=cookie(start,'flow'),state=new URL(start.headers.get('location')).searchParams.get('state');
+  assert.equal((await req('/staff/callback?state=wrong&code=invalid',{headers:{Cookie:flowCookie}})).status,403);
+  assert.equal(completed,0);
+  const done=await req('/staff/callback?state='+state+'&code=valid',{headers:{Cookie:flowCookie}});
+  assert.equal(done.status,303);assert.equal(completed,1);
+  const sessionCookie=cookie(done,'session');
+  const me=await req('/staff/api/me',{headers:{Cookie:sessionCookie}}).then(r=>r.json());
+  assert.equal(me.email,staff);assert.equal(me.meshCookie,undefined);
+  for(const route of ['/api/devices','/api/jobs','/mcp','/staff/api/devices','/staff/api/jobs']){
+   const r=await req(route,{method:route==='/mcp'?'POST':'GET',headers:{Cookie:sessionCookie}});assert.ok([401,404].includes(r.status),route+' '+r.status);
+  }
+  const download=await req('/staff/attended/download',{headers:{Cookie:sessionCookie}});
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()),exe);
+  const post=(route,body,headers={})=>req(route,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
+  const host=await post('/attended-host/register',{}).then(r=>r.json());
+  const headers={Cookie:sessionCookie,Origin:publicUrl,'X-CSRF-Token':me.csrf,'X-ABiT-Session':me.sessionId};
+  assert.equal((await post('/staff/api/attended/request',{id:host.id,control:true},{Cookie:sessionCookie,Origin:publicUrl})).status,403);
+  const call=(action,b)=>post('/staff/api/attended/'+action,b,headers);
+  const request=await call('request',{id:host.id,control:true}).then(r=>r.json());
+  const own={id:host.id,requestId:request.requestId},hostHeaders={Authorization:'Bearer '+host.token};
+  const hostCall=(action,b)=>post('/attended-host/'+host.id+'/'+action,b,hostHeaders);
+  assert.equal((await call('input',{...own,seq:1,event:{kind:'key',key:'Enter'}})).status,403);
+  await hostCall('decision',{requestId:own.requestId,accept:true,monitors:1});
+  const jpeg=Buffer.from([255,216,255,224,10,20,255,217]).toString('base64');
+  const f=await hostCall('frame',{requestId:own.requestId,jpeg,monitor:0,displayRevision:0}).then(r=>r.json());
+  assert.equal((await call('status',own).then(r=>r.json())).frame.jpeg,jpeg);
+  for(const event of [{kind:'click',button:'left',x:.2,y:.4},{kind:'text',text:'QA'},{kind:'key',key:'Enter'}])assert.equal((await call('input',{...own,seq:f.seq,event})).status,200);
+  assert.equal((await hostCall('poll',{}).then(r=>r.json())).events.length,3);
+  assert.equal((await req('/staff/logout',{method:'POST',headers:{Cookie:sessionCookie,Origin:publicUrl,'Content-Type':'application/x-www-form-urlencoded'},body:'csrf='+me.csrf})).status,303);
+  assert.equal(revokeCount,1);assert.equal((await hostCall('poll',{}).then(r=>r.json())).request.state,'stopped');
+  assert.equal((await req('/staff/api/me',{headers:{Cookie:sessionCookie}})).status,401);
+  assert.equal((await req('/staff/callback?state='+state+'&code=valid',{headers:{Cookie:flowCookie}})).status,403);
+  const start2=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl}});const state2=new URL(start2.headers.get('location')).searchParams.get('state');
+  const done2=await req('/staff/callback?state='+state2+'&code=valid',{headers:{Cookie:cookie(start2,'flow')}});const cookie2=cookie(done2,'session');
+  assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,200);
+  verified=false;await new Promise(resolve=>setTimeout(resolve,5100));
+  assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,403);assert.equal(revokeCount,2);
+ }finally{await platform.close();rmSync(runtime,{recursive:true,force:true});}
+});

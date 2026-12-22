@@ -58,6 +58,8 @@ const OPTIONAL_TEST_FILES = Object.freeze([
   'tests/abit-access-recovery-ci.test.mjs',
   'tests/abit-remote-retained-ad-inspect.test.mjs',
   'tests/abit-attended-support.test.mjs',
+  'tests/abit-staff-eligibility.test.mjs',
+  'tests/abit-erp-staff-auth.test.mjs',
 ]);
 const terminalStates = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'rejected', 'expired']);
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -108,7 +110,7 @@ function assertSource(expectedCommit) {
 }
 function protectedHashes() {
   const names = ['gateway.env', 'config.json', 'gateway/auth.key', 'gateway/jobs.key'];
-  for(const name of ['gateway/attended-release.json','gateway/ABiT.Remote.Client.exe'])if(fs.existsSync(path.join(RUNTIME,name)))names.push(name);
+  for(const name of ['gateway/attended-release.json','gateway/ABiT.Remote.Client.exe','staff-oauth.pending.json','gateway/staff-oauth.json'])if(fs.existsSync(path.join(RUNTIME,name)))names.push(name);
   for (const name of fs.readdirSync(RUNTIME).sort()) if (/\.(?:key|crt)$/.test(name)) names.push(name);
   return Object.fromEntries([...new Set(names)].sort().map(name => {
     const filename = path.join(RUNTIME, name);

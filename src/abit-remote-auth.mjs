@@ -82,7 +82,7 @@ function appendPrivateDiagnostic(path, line) {
  */
 export function createRemoteAuth({
   dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
-  googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
+  googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, staffSignInEnabled = false, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
   allowedRedirectUris = [], now = () => Date.now(), persistentAuthorization = false,
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
 } = {}) {
@@ -336,7 +336,7 @@ export function createRemoteAuth({
         '<input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Company account</label>' +
         '<input id="username" name="username" autocomplete="username" placeholder="jam.kamran@' + escapeHtml(adConfiguration.upnSuffix) + '" required maxlength="256">' +
         '<label for="password">Windows account password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
-        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + legacy + recovery));
+        '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small><button type="submit">Sign in</button></form>' + (staffSignInEnabled ? '<p><a href="/staff/login">Sign in with ERP for attended support</a></p>' : '') + legacy + recovery));
     }
     const federatedForm = entraConfiguration
       ? '<p>Sign in with your ABiT work account, such as <strong>jam.kamran@' + escapeHtml(entraConfiguration.upnDomains[0]) + '</strong>.</p><form method="post" action="/login/entra"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Microsoft</button></form><small>Use your own company account. Your organization manages sign-in and account access.</small><details><summary>Sign in with an administrator account</summary>'

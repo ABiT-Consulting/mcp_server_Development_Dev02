@@ -151,6 +151,64 @@ test('device label dialog edits only the exact selected device and searches its 
   assert.equal(fixture.requests.filter(item=>item.method==='PUT').length,1);
   assert.deepEqual(fixture.errors,[]);
 });
+test('inline friendly name editing preserves the hostname and server-side aliases', async t => {
+  const original = { ...devices[1], agentName: devices[1].name, name: 'Existing name', displayName: 'Existing name', endpointAlias: 'qa.example.test:3389', lookupReferences: ['receiving'] };
+  const { page, fixture } = await scenario(t, { devices: [devices[0], original] });
+  fixture.overrides.set('PUT /api/devices/label', entry => {
+    assert.equal(entry.headers['x-csrf-token'], me.csrf);
+    assert.deepEqual(entry.body, { device_id: original.deviceId, display_name: 'Imran Laptop' });
+    const device = { ...original, name: 'Imran Laptop', displayName: 'Imran Laptop' };
+    fixture.devices[1] = device;
+    return { body: device };
+  });
+  const row = page.locator('#deviceRows tr').nth(1);
+  const edit = row.getByRole('button', { name: 'Edit friendly name for LINUX-QA-01' });
+  await edit.click();
+  let input = row.getByRole('textbox', { name: 'Friendly name for LINUX-QA-01' });
+  assert.equal(await input.inputValue(), 'Existing name');
+  assert.equal(await input.evaluate(node => node === document.activeElement), true);
+  await input.fill('Cancelled');
+  await input.press('Escape');
+  assert.equal(await row.locator('[data-field="friendly-name"]').textContent(), 'Existing name');
+  assert.equal(fixture.requests.filter(item => item.method === 'PUT').length, 0);
+  await edit.click();
+  input = row.getByRole('textbox', { name: 'Friendly name for LINUX-QA-01' });
+  await input.fill('Imran Laptop');
+  await input.press('Enter');
+  await row.getByText('Imran Laptop', { exact: true }).waitFor();
+  assert.equal(await row.locator('[data-field="name"]').textContent(), original.agentName);
+  assert.equal(await row.locator('[data-field="endpoint-alias"]').textContent(), original.endpointAlias + ' (+1)');
+  assert.equal(fixture.requests.filter(item => item.method === 'PUT').length, 1);
+  assert.deepEqual(fixture.errors, []);
+});
+test('inline friendly name validation retains the draft and uncertain saves wait for refresh', async t => {
+  const { page, fixture } = await scenario(t, { devices: [devices[0]] });
+  let attempts = 0;
+  fixture.overrides.set('PUT /api/devices/label', entry => {
+    attempts++;
+    if (attempts === 1) return { status: 400, body: { error: { message: 'Invalid friendly name' } } };
+    assert.deepEqual(entry.body, { device_id: devices[0].deviceId, display_name: 'Recovered name' });
+    fixture.devices[0] = { ...devices[0], agentName: devices[0].name, name: 'Recovered name', displayName: 'Recovered name' };
+    return { status: 502, body: { error: { message: 'Incomplete response' } } };
+  });
+  const row = page.locator('#deviceRows tr').first();
+  await row.getByRole('button', { name: 'Edit friendly name for WINDOWS-QA-01' }).click();
+  const input = row.getByRole('textbox', { name: 'Friendly name for WINDOWS-QA-01' });
+  await input.fill('Invalid!');
+  await row.getByRole('button', { name: 'Save', exact: true }).click();
+  await row.getByText('Invalid friendly name', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), 'Invalid!');
+  await input.fill('Recovered name');
+  await input.press('Enter');
+  await row.getByText(/Refresh to verify the saved value/).waitFor();
+  assert.equal(await row.getByRole('button', { name: 'Save', exact: true }).isDisabled(), true);
+  assert.equal(attempts, 2);
+  await page.locator('#refreshButton').click();
+  await row.getByText('Recovered name', { exact: true }).waitFor();
+  assert.equal(attempts, 2);
+  assert.equal(await row.locator('[data-field="name"]').textContent(), devices[0].name);
+  assert.deepEqual(fixture.errors, []);
+});
 test('mobile empty states are honest and all navigation stays within the viewport', async t => {
   const { page, fixture } = await scenario(t, { viewport: { width: 375, height: 812 }, devices: [] });
   assert.equal(await page.locator('#metricTotal').textContent(), '0');

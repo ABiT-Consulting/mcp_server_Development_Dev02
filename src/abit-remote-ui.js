@@ -12,7 +12,7 @@
     error: { devices: false, jobs: false, audit: false },
     timer: null, controller: null, refreshId: 0, jobId: null, job: null,
     jobBusy: false, commandBusy: false, draft: null, output: '', noticeKind: '',
-    focus: new Map(), layout: 'list', labelDeviceId: null, labelBusy: false
+    focus: new Map(), layout: 'list', labelDeviceId: null, labelBusy: false, inlineLabel: null
   };
   const labelStates = {
     queued: 'Queued', accepted: 'Accepted', dispatching: 'Dispatching', dispatched: 'Dispatched',
@@ -56,7 +56,7 @@
   function safeMessage(error) { return plain(error?.message, 'The request could not be completed.').slice(0, 1000); }
   function expireSession() {
     if (state.me === null && state.noticeKind === 'auth') return;
-    state.me = null; clearTimeout(state.timer);
+    state.me = null; state.inlineLabel = null; clearTimeout(state.timer);
     state.data = { devices: null, jobs: null, audit: null };
     for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog']) if ($(name).open) $(name).close();
     $('signoutButton').disabled = true;
@@ -114,6 +114,7 @@
   function fillDevice(node, device, card) {
     text(node.querySelector('[data-field="name"]'), device.agentName || device.name, 'Unnamed device');
     text(node.querySelector('[data-field="friendly-name"]'), card ? 'Friendly name: ' + plain(device.displayName, '—') : plain(device.displayName, '—'));
+    if (!card) fillFriendlyEditor(node, device);
     const id = node.querySelector('[data-field="id"]');
     text(id, shorten(device.deviceId)); id.title = plain(device.deviceId);
     text(node.querySelector('[data-field="os"]'), device.os, 'Operating system not reported');
@@ -126,7 +127,7 @@
     alias.title = references.join(', ');
     const labelButton = node.querySelector('[data-action="device-label"]');
     labelButton.dataset.deviceId = plain(device.deviceId);
-    labelButton.disabled = !state.me;
+    labelButton.disabled = !state.me || state.labelBusy;
     labelButton.setAttribute('aria-label', 'Edit label for ' + plain(device.name, 'this device'));
     const command = node.querySelector('[data-action="command"]');
     command.dataset.deviceId = plain(device.deviceId);
@@ -135,7 +136,43 @@
     node.querySelector('a[href="/console/"]').title = 'Open the console to check session availability for ' + plain(device.name, 'this device');
     if (card) capabilityChips(node.querySelector('[data-field="capabilities"]'), device);
   }
+  function friendlyControl(id, selector) {
+    const row = [...$('deviceRows').querySelectorAll('tr')].find(item => item.querySelector('[data-friendly-form]')?.dataset.deviceId === id);
+    return row?.querySelector(selector);
+  }
+  function fillFriendlyEditor(node, device) {
+    const id = plain(device.deviceId);
+    const form = node.querySelector('[data-friendly-form]');
+    const display = node.querySelector('[data-friendly-display]');
+    const edit = display.querySelector('[data-action="friendly-edit"]');
+    const input = form.querySelector('[data-field="friendly-input"]');
+    const error = form.querySelector('[data-field="friendly-error"]');
+    const draft = state.inlineLabel?.deviceId === id ? state.inlineLabel : null;
+    form.dataset.deviceId = edit.dataset.deviceId = id;
+    const hostname = plain(device.agentName || device.name, 'this device');
+    edit.setAttribute('aria-label', 'Edit friendly name for ' + hostname);
+    input.setAttribute('aria-label', 'Friendly name for ' + hostname);
+    edit.disabled = !state.me || state.labelBusy;
+    display.hidden = Boolean(draft);
+    form.hidden = !draft;
+    if (!draft) return;
+    input.value = draft.value;
+    input.disabled = state.labelBusy || draft.uncertain;
+    input.setAttribute('aria-invalid', String(Boolean(draft.error && !draft.uncertain)));
+    form.querySelector('[data-action="friendly-save"]').disabled = state.labelBusy || draft.uncertain;
+    form.querySelector('[data-action="friendly-cancel"]').disabled = state.labelBusy;
+    text(error, draft.error);
+    error.hidden = !draft.error;
+  }
   function renderDevices() {
+    // Inventory refreshes replace rows. Preserve the focused editor and caret.
+    const focused = document.activeElement;
+    const focusedForm = focused?.closest?.('[data-friendly-form]');
+    const focusedId = focusedForm?.dataset.deviceId;
+    const focusedSelector = focused?.dataset.field === 'friendly-input' ? '[data-field="friendly-input"]' :
+      focused?.dataset.action === 'friendly-save' ? '[data-action="friendly-save"]' :
+      focused?.dataset.action === 'friendly-cancel' ? '[data-action="friendly-cancel"]' : null;
+    const caret = focused?.dataset.field === 'friendly-input' ? [focused.selectionStart, focused.selectionEnd] : null;
     const all = state.data.devices;
     $('devicesLoading').hidden = !state.loading.devices || all !== null;
     $('deviceTablePanel').hidden = true; $('deviceCards').hidden = true;
@@ -168,6 +205,13 @@
     $('deviceCards').hidden = !selected.length || state.layout !== 'cards';
     setEmpty('devices', !selected.length, all.length ? 'No matching devices' : 'No devices yet', all.length ? 'Try another name, operating system or connection filter.' : 'Add a server to your ABiT account.');
     $('emptyAddDevice').hidden = all.length > 0;
+    if (focusedId && focusedSelector && state.inlineLabel?.deviceId === focusedId && state.layout === 'list') {
+      const replacement = friendlyControl(focusedId, focusedSelector);
+      if (replacement && !replacement.disabled && !replacement.closest('[hidden]')) {
+        replacement.focus({ preventScroll: true });
+        if (caret) replacement.setSelectionRange(...caret);
+      }
+    }
   }
   function renderJobs() {
     const all = state.data.jobs;
@@ -239,6 +283,17 @@
       if (requestId !== state.refreshId || view !== state.view) return;
       if (!Array.isArray(data)) throw new Error('The server returned an unexpected list. Refresh to try again.');
       state.data[view] = data.filter(row => row && typeof row === 'object');
+      if (view === 'devices' && state.inlineLabel?.uncertain) {
+        const draft = state.inlineLabel;
+        const latest = deviceById(draft.deviceId);
+        if (latest && plain(latest.displayName) === draft.value.trim().normalize('NFC')) {
+          state.inlineLabel = null;
+          notice('Friendly name confirmed for your account.', 'success');
+        } else if (latest) {
+          draft.uncertain = false;
+          draft.error = 'The refreshed device has a different friendly name. Review and save again if needed.';
+        }
+      }
       state.error[view] = false; state.loading[view] = false;
       render[view]();
       text($('updateStatus'), 'Updated ' + new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date()));
@@ -280,9 +335,55 @@
     queueMicrotask(() => (focusId ? $(focusId) : dialog.querySelector('button'))?.focus());
   }
   function deviceLabelError(message) { text($('deviceLabelError'), message); $('deviceLabelError').hidden = !message; }
+  function editFriendlyName(id) {
+    const device = deviceById(id);
+    if (!device || !state.me || state.labelBusy) return;
+    state.inlineLabel = { deviceId: id, value: plain(device.displayName), error: '', uncertain: false };
+    renderDevices();
+    friendlyControl(id, '[data-field="friendly-input"]')?.focus();
+  }
+  function cancelFriendlyName(id) {
+    if (state.labelBusy || state.inlineLabel?.deviceId !== id) return;
+    state.inlineLabel = null;
+    renderDevices();
+    friendlyControl(id, '[data-action="friendly-edit"]')?.focus();
+  }
+  async function submitFriendlyName(event, form) {
+    event.preventDefault();
+    const draft = state.inlineLabel;
+    const id = form.dataset.deviceId;
+    if (!state.me || !deviceById(id) || !draft || draft.deviceId !== id || state.labelBusy || draft.uncertain) return;
+    draft.value = form.querySelector('[data-field="friendly-input"]').value;
+    const expected = draft.value.trim().normalize('NFC');
+    draft.error = '';
+    state.labelBusy = true;
+    renderDevices();
+    try {
+      // Omitting alias fields preserves their server-side values in the owner-scoped record.
+      const device = await api('/api/devices/label', { method: 'PUT', json: { device_id: id, display_name: draft.value } });
+      if (device?.deviceId !== id || plain(device.displayName) !== expected) throw new Error('Friendly name could not be confirmed.');
+      if (!state.me) return;
+      state.data.devices = state.data.devices?.map(item => item.deviceId === id ? device : item) || null;
+      state.inlineLabel = null;
+      notice('Friendly name saved for your account.', 'success');
+      await refreshActive();
+    } catch (error) {
+      if (state.me && state.inlineLabel === draft) {
+        draft.uncertain = !error.status || error.status >= 500;
+        draft.error = safeMessage(error) + (draft.uncertain ? ' Refresh to verify the saved value before trying again.' : '');
+      }
+    } finally {
+      state.labelBusy = false;
+      if (state.me && state.view === 'devices') {
+        renderDevices();
+        friendlyControl(id, state.inlineLabel === draft ? (draft.uncertain ? '[data-action="friendly-cancel"]' : '[data-field="friendly-input"]') : '[data-action="friendly-edit"]')?.focus();
+      }
+    }
+  }
   function editDeviceLabel(id) {
     const device = deviceById(id);
     if (!device || !state.me || state.labelBusy) return;
+    if (state.inlineLabel) { state.inlineLabel = null; renderDevices(); }
     state.labelDeviceId = device.deviceId;
     text($('deviceLabelTarget'), 'Device: ' + plain(device.agentName || device.name) + ' (' + device.deviceId + ')');
     $('deviceDisplayName').value = device.displayName || '';
@@ -310,7 +411,7 @@
     } catch (error) {
       if ($('deviceLabelDialog').open) deviceLabelError(safeMessage(error));
       else if (state.me) notice(safeMessage(error));
-    } finally { state.labelBusy = false; $('saveDeviceLabel').disabled = false; }
+    } finally { state.labelBusy = false; $('saveDeviceLabel').disabled = false; if (state.me && state.view === 'devices') renderDevices(); }
   }
   function commandError(message) { text($('commandError'), message); $('commandError').hidden = !message; }
   function setCommandBusy(busy) {
@@ -491,6 +592,10 @@
     if (viewButton) { event.preventDefault(); setView(viewButton.dataset.view); return; }
     const closeButton = target?.closest('[data-close]');
     if (closeButton && ['commandDialog', 'jobDialog', 'deviceLabelDialog'].includes(closeButton.dataset.close)) { $(closeButton.dataset.close).close(); return; }
+    const friendlyEdit = target?.closest('[data-action="friendly-edit"]');
+    if (friendlyEdit && !friendlyEdit.disabled) { editFriendlyName(friendlyEdit.dataset.deviceId); return; }
+    const friendlyCancel = target?.closest('[data-action="friendly-cancel"]');
+    if (friendlyCancel && !friendlyCancel.disabled) { cancelFriendlyName(friendlyCancel.closest('[data-friendly-form]').dataset.deviceId); return; }
     const labelButton = target?.closest('[data-action="device-label"]');
     if (labelButton && !labelButton.disabled) { editDeviceLabel(labelButton.dataset.deviceId); return; }
     const commandButton = target?.closest('[data-action="command"]');
@@ -514,6 +619,18 @@
       if (!document.querySelector('dialog[open]') && previous instanceof HTMLElement && previous.isConnected && previous.getClientRects().length) previous.focus();
     });
   }
+  $('deviceRows').addEventListener('input', event => {
+    const input = event.target;
+    if (input instanceof HTMLInputElement && input.dataset.field === 'friendly-input' && state.inlineLabel?.deviceId === input.closest('[data-friendly-form]')?.dataset.deviceId) state.inlineLabel.value = input.value;
+  });
+  $('deviceRows').addEventListener('submit', event => {
+    const form = event.target;
+    if (form instanceof HTMLFormElement && form.matches('[data-friendly-form]')) submitFriendlyName(event, form);
+  });
+  $('deviceRows').addEventListener('keydown', event => {
+    const form = event.target?.closest?.('[data-friendly-form]');
+    if (event.key === 'Escape' && form) { event.preventDefault(); cancelFriendlyName(form.dataset.deviceId); }
+  });
   $('commandForm').addEventListener('submit', submitCommand);
   $('deviceLabelForm').addEventListener('submit', submitDeviceLabel);
   $('checkJobsButton').addEventListener('click', checkSubmittedJob);

@@ -74,6 +74,31 @@ test('HTTP MCP requires an account, advertises discovery, and executes tools wit
     const groups=await rpc(f,'alice','list_device_groups');assert.equal(groups.result[0].privateField,undefined);
   }finally{await f.close();}
 });
+test('HTTP MCP tool discovery declares the enforced OAuth scope for every remote tool',async()=>{
+  const f=await fixture({enableNativeDesktop:true});try{
+    const response=await fetch(f.publicUrl+'/mcp',{method:'POST',headers:{Authorization:'Bearer alice','Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/list',params:{}})});
+    assert.equal(response.status,200);
+    const body=await response.json();
+    assert.equal(body.error,undefined);
+    const tools=body.result.tools;
+    assert.ok(tools.length>0,'Discovery returns remote tools');
+    for(const tool of tools){
+      assert.deepEqual(tool._meta?.securitySchemes,[{type:'oauth2',scopes:['mcp:tools']}],tool.name+' must advertise the exact enforced scope');
+    }
+    const identity=tools.find(tool=>tool.name==='who_am_i');
+    assert.equal(identity.annotations.readOnlyHint,true);
+    assert.equal(identity.annotations.destructiveHint,false);
+    for(const name of ['run_shell','write_text_file','browser_action','native_desktop_action']){
+      const tool=tools.find(tool=>tool.name===name);
+      assert.ok(tool,name+' is published');
+      assert.equal(tool.annotations.readOnlyHint,false,name+' retains write classification');
+      assert.equal(tool.annotations.destructiveHint,true,name+' retains destructive classification');
+    }
+    const denied=await rpc(f,'bob','read_text_file',{device_id:'node/console/one',path:'C:/fixture/example.txt'});
+    assert.equal(denied.body.result.isError,true);
+    assert.equal(denied.result.error.code,'DEVICE_DENIED','OAuth discovery metadata does not grant device access');
+  }finally{await f.close();}
+});
 test('MCP device actions deny another account and dashboard mutations require CSRF',async()=>{
   const f=await fixture();try{
     const denied=await rpc(f,'bob','read_text_file',{device_id:'node/console/one',path:'C:\\fixture\\example.txt'});assert.equal(denied.body.result.isError,true);assert.equal(denied.result.error.code,'DEVICE_DENIED');

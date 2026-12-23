@@ -171,6 +171,28 @@ test('real HTTP discovery, login, explicit consent and PKCE issue an encrypted d
   }
 });
 
+test('parallel sign-in tabs retain independent one-use forms and cannot switch an already changed session', async t => {
+  const f = await fixture(t), jar = new Map(), other = new Map();
+  const a = await f.call('/login?returnTo=%2Fconsole%2F', { jar });
+  const b = await f.call('/login', { jar });
+  const aFields = { csrf: hidden(a.text, 'csrf'), username: 'alice', password: PASSWORD };
+  const bFields = { csrf: hidden(b.text, 'csrf'), username: 'bob', password: PASSWORD };
+  assert.notEqual(aFields.csrf, bFields.csrf);
+  await f.call('/login', { jar: other });
+  assert.equal((await f.call('/login', { method: 'POST', jar: other, form: aFields })).status, 403);
+  assert.equal(f.calls.length, 0);
+  const signed = await f.call('/login', { method: 'POST', jar, form: aFields });
+  assert.equal(signed.status, 303); assert.equal(signed.location, '/console/');
+  assert.equal((await f.call('/login', { method: 'POST', jar, form: bFields })).status, 403);
+  assert.equal(f.calls.length, 1);
+  const c = await f.call('/login', { jar });
+  const d = await f.call('/login', { jar });
+  const fail = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(c.text, 'csrf'), username: 'alice', password: 'incorrect' } });
+  assert.equal(fail.status, 401);
+  const valid = await f.call('/login', { method: 'POST', jar, form: { csrf: hidden(d.text, 'csrf'), username: 'alice', password: PASSWORD } });
+  assert.equal(valid.status, 303);
+});
+
 test('login and dashboard writes require same-origin CSRF; form replay and open returns fail', async t => {
   const f = await fixture(t), jar = new Map();
   for (const path of ['https://evil.invalid/', '//evil.invalid/', '/\\evil.invalid/']) assert.equal((await f.call('/login?returnTo=' + encodeURIComponent(path))).status, 400);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession, installNativeSocketCoercion } from '../src/abit-native-desktop.mjs';
+import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession, installNativeSocketCoercion, nativeControlEvidence } from '../src/abit-native-desktop.mjs';
 
 const deviceId='node/console/device-a';
 const groupId='mesh/console/group-a';
@@ -307,4 +307,90 @@ test('ending one work identity closes only its native desktop sessions',async t=
   const stillOpen=await bridge.action(bob,{device_id:deviceId,action:'snapshot',session_id:b.sessionId});
   assert.equal(stillOpen.sessionId,b.sessionId);
   assert.equal(await bridge.closeOwner(alice.userId),0);
+});
+
+
+function controlSocketFixture(scenarios) {
+  const sockets=[];
+  class FakeSocket {
+    constructor() {
+      this.scenario=scenarios[sockets.length];
+      this.sent=[];
+      this.closed=false;
+      sockets.push(this);
+      if(!this.scenario)throw Error('unexpected socket');
+      queueMicrotask(()=>this.scenario.open?.(this));
+    }
+    deliver(value){this.onmessage?.({data:JSON.stringify(value)});}
+    send(value){const msg=JSON.parse(value);this.sent.push(msg);this.scenario.send?.(this,msg);}
+    close(){this.closed=true;}
+  }
+  let next=0;
+  const run=(kind,timeoutMs=100)=>nativeControlEvidence({deviceId,userId:ctx.userId,timeoutMs,kind},FakeSocket,'http://127.0.0.1/console/',()=>`tag-${++next}`);
+  return {sockets,run};
+}
+const validIdentity={_id:ctx.userId,links:{}};
+const sessionReply=(socket,msg,data={a:{SessionId:1,Username:'fixture-user'}})=>socket.deliver({action:'msg',type:'userSessions',nodeid:deviceId,tag:msg.tag,data});
+
+test('fresh session read waits for upstream identity before sending requests',async()=>{
+  const {sockets,run}=controlSocketFixture([{
+    open(s){assert.equal(s.sent.length,0);s.deliver({action:'userinfo',userinfo:validIdentity});},
+    send(s,msg){assert.equal(msg.type,'userSessions');sessionReply(s,msg);}
+  }]);
+  const result=await run('sessions');
+  assert.equal(result.ok,true);
+  assert.equal(result.value.a.SessionId,1);
+  assert.equal(sockets.length,1);
+  assert.equal(sockets[0].closed,true);
+});
+
+test('transient transport loss retries only read-only inventory with a fresh identity and tag',async()=>{
+  const {sockets,run}=controlSocketFixture([
+    {open(s){s.deliver({action:'userinfo',userinfo:validIdentity});},send(s){s.onerror();}},
+    {open(s){assert.equal(s.sent.length,0);s.deliver({action:'userinfo',userinfo:validIdentity});},send(s,msg){sessionReply(s,{...msg,tag:'tag-1'});sessionReply(s,msg);}}
+  ]);
+  const result=await run('sessions');
+  assert.equal(result.ok,true);
+  assert.equal(sockets.length,2);
+  assert.notEqual(sockets[0].sent[0].tag,sockets[1].sent[0].tag);
+  assert(sockets.every(s=>s.closed));
+});
+
+test('session identity mismatch never sends requests or retries',async()=>{
+  const {sockets,run}=controlSocketFixture([{open(s){s.deliver({action:'userinfo',userinfo:{_id:'another-user'}});}}]);
+  assert.deepEqual(await run('sessions'),{ok:false,reason:'identity-mismatch'});
+  assert.equal(sockets.length,1);
+  assert.equal(sockets[0].sent.length,0);
+});
+
+test('permission read verifies fresh identity, correlates grants, and preserves device denial',async()=>{
+  const {sockets,run}=controlSocketFixture([{
+    open(s){s.deliver({action:'serverinfo',serverinfo:{manageAllDeviceGroups:false}});assert.equal(s.sent.length,0);s.deliver({action:'userinfo',userinfo:validIdentity});},
+    send(s,msg){
+      if(msg.action==='meshes')s.deliver({responseid:msg.responseid,meshes:[]});
+      if(msg.action==='nodes')s.deliver({responseid:msg.responseid,nodes:{}});
+    }
+  }]);
+  const result=await run('permissions');
+  assert.equal(result.ok,true);
+  assert.equal(result.value.node,null);
+  assert.equal(desktopPermission(result.value).view,false);
+  assert.deepEqual(sockets[0].sent.map(m=>m.action),['meshes','nodes']);
+});
+
+test('correlated malformed permission evidence fails closed without retrying',async()=>{
+  const {sockets,run}=controlSocketFixture([{
+    open(s){s.deliver({action:'userinfo',userinfo:validIdentity});},
+    send(s,msg){if(msg.action==='meshes')s.deliver({responseid:msg.responseid,meshes:'malformed'});}
+  }]);
+  assert.deepEqual(await run('permissions'),{ok:false,reason:'protocol'});
+  assert.equal(sockets.length,1);
+});
+
+test('two unresolved fresh sockets exhaust bounded retry and close both',async()=>{
+  const {sockets,run}=controlSocketFixture([{},{ }]);
+  assert.deepEqual(await run('sessions',40),{ok:false,reason:'timeout'});
+  assert.equal(sockets.length,2);
+  assert(sockets.every(s=>s.closed));
+  assert(sockets.every(s=>s.sent.length===0));
 });

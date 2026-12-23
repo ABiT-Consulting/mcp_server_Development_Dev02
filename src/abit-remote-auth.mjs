@@ -323,8 +323,10 @@ export function createRemoteAuth({
   }
   function showLogin(req, res, returnTo, message = '', status = 200) {
     cleanup();
-    const form = random(), csrf = random(), old = sessionRecord(req);
-    db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha(form), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
+    // Reuse only the browser-bound random nonce; each tab has an independent,
+    // single-use CSRF record. Opening another sign-in tab must not invalidate it.
+    const form = cookie(req, loginCookie) || random(), csrf = random(), old = sessionRecord(req);
+    db.prepare('INSERT INTO auth_login_forms(form_hash,csrf_hash,return_to,previous_sid,expires_at) VALUES (?,?,?,?,?)').run(sha('login-form:' + form + ':' + csrf), sha(csrf), returnTo, old?.sid || null, time() + ttl.request);
     setCookie(res, loginCookie, form, ttl.request);
     if (adConfiguration) {
       const recoveryOpen = req.body?.mode === 'local-recovery' || (returnTo === '/console/' && req.query?.setup === 'complete');
@@ -523,14 +525,17 @@ export function createRemoteAuth({
       '<p>For standalone ABiT Remote access, <a href="/login">open a new sign-in form</a>.</p>'));
   }
   function consumeLoginForm(req, res) {
-    const raw = cookie(req, loginCookie);
-    const form = raw ? db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?').get(sha(raw)) : null;
-    if (!sameOrigin(req) || !form || form.expires_at <= time() || typeof req.body?.csrf !== 'string' || !same(form.csrf_hash, sha(req.body.csrf))) {
+    const raw = cookie(req, loginCookie), csrf = req.body?.csrf;
+    const find = db.prepare('SELECT * FROM auth_login_forms WHERE form_hash=?');
+    // Legacy forms survive a rolling release, but remain single-use and time-bound.
+    const form = raw && typeof csrf === 'string' && /^[A-Za-z0-9_-]{43}$/.test(csrf) ? (find.get(sha('login-form:' + raw + ':' + csrf)) || find.get(sha(raw))) : null;
+    if (!sameOrigin(req) || !form || form.expires_at <= time() || !same(form.csrf_hash, sha(csrf)) || (form.previous_sid || null) !== (sessionRecord(req)?.sid || null)) {
       rejectLoginForm(res, 'This sign-in form could not be verified. It may have expired.'); return null;
     }
     const consumed = db.prepare('DELETE FROM auth_login_forms WHERE form_hash=?').run(form.form_hash);
     if (consumed.changes !== 1) { rejectLoginForm(res, 'This sign-in form was already used.'); return null; }
-    setCookie(res, loginCookie, '', 0);
+    // The nonce is not an authenticated session; another unconsumed form may
+    // still use it until its own expiry. Each database record was deleted above.
     return form;
   }
   async function finishLogin(req, res, result, form) {

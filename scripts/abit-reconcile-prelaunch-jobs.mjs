@@ -9,9 +9,11 @@ import {releaseGuards as g} from './abit-remote-activate.mjs';
 
 const owner='user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117';
 const approval='chat-20261223-reconcile-two-verified-prelaunch-jobs';
+// Explicitly observed Windows LocalSystem target receipt root for the two approved jobs.
+const windowsReceiptRoot=String.raw`C:\Windows\system32\config\systemprofile\.abit-remote\jobs`;
 const targets=[
- {id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',device:'node/console/krQgLLD8SfINQx439mBI5zi4uWL$cExuQwGFYqx466PcjL@1hwG3jqfyfwCXNHgn',kind:'file_write',requestId:'intermarket-gl-sid-20261218-bundle-001-v1',requestHash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756'},
- {id:'b44a9fec-2533-45bc-9c68-7b6b67e9ff21',device:'node/console/mkuXKXSggqQa1G0zZq9yW3NzFWVPfQQM4ULd@23@284gYvbNdkp1wRbN5g3aiiu1',kind:'shell',requestId:'interwood-pra-session-readonly-20261223-01',requestHash:'84f6364e9c786b90c86e2785c52e974a95c5c8b75bb9fc732924e40016f6eefd'}
+ {id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',receiptPath:path.win32.join(windowsReceiptRoot,'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656.json'),device:'node/console/krQgLLD8SfINQx439mBI5zi4uWL$cExuQwGFYqx466PcjL@1hwG3jqfyfwCXNHgn',kind:'file_write',requestId:'intermarket-gl-sid-20261218-bundle-001-v1',requestHash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756'},
+ {id:'b44a9fec-2533-45bc-9c68-7b6b67e9ff21',receiptPath:path.win32.join(windowsReceiptRoot,'b44a9fec-2533-45bc-9c68-7b6b67e9ff21.json'),device:'node/console/mkuXKXSggqQa1G0zZq9yW3NzFWVPfQQM4ULd@23@284gYvbNdkp1wRbN5g3aiiu1',kind:'shell',requestId:'interwood-pra-session-readonly-20261223-01',requestHash:'84f6364e9c786b90c86e2785c52e974a95c5c8b75bb9fc732924e40016f6eefd'}
 ];
 const check=(ok,code)=>{if(!ok)throw Object.assign(new Error(code),{code});};
 const hash=x=>createHash('sha256').update(x).digest('hex');
@@ -25,7 +27,8 @@ export function validatePrelaunchReceipt({row,result,expected,expectedOwner,para
  check(result?.schema===1 && result.jobId===row.id && result.requestHash===envelope.requestHash &&
  result.status==='outcome_unknown' && result.code==='NOT_FOUND' && result.phase==='status' &&
  result.originalCommandDispatchAttempted===false && result.replayed===false && result.exitCode===null &&
- result.startedAt===null && result.finishedAt===null && result.output==='' && result.receiptPath===envelope.receiptPath,
+ result.startedAt===null && result.finishedAt===null && result.output==='' &&
+ result.receiptPath===(expected.receiptPath??envelope.receiptPath),
  'PRELAUNCH_RECEIPT_UNVERIFIED');
  return true;
 }

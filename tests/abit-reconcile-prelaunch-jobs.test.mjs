@@ -34,3 +34,18 @@ test('dispatch evidence mismatch rolls back both and an unrelated unfinished job
  store.create({ownerId:owner,deviceId:'node/other',requestId:'other-request',kind:'shell',parameters:{}});
  assert.throws(()=>reconcileVerifiedJobs(store,scope,owner,now),{code:'OTHER_UNFINISHED_JOBS_OR_CHANGED_SCOPE'});
 });
+
+test('approved explicit Windows LocalSystem receipt path matches only the exact device receipt',t=>{
+ const {store,owner,scope,now}=fixture(t);
+ for(const expected of scope){
+  const j=store.get(owner,expected.id);
+  expected.receiptPath=path.win32.join(String.raw`C:\Windows\system32\config\systemprofile\.abit-remote\jobs`,expected.id+'.json');
+  store.transition(owner,expected.id,'outcome_unknown',{...j.result,receiptPath:expected.receiptPath});
+ }
+ const j=store.get(owner,scope[1].id);
+ store.transition(owner,j.jobId,'outcome_unknown',{...j.result,receiptPath:path.win32.join(String.raw`C:\Other\.abit-remote\jobs`,j.jobId+'.json')});
+ assert.throws(()=>reconcileVerifiedJobs(store,scope,owner,now),{code:'PRELAUNCH_RECEIPT_UNVERIFIED'});
+ for(const x of scope)assert.equal(store.get(owner,x.id).state,'outcome_unknown');
+ store.transition(owner,j.jobId,'outcome_unknown',{...j.result,receiptPath:scope[1].receiptPath});
+ assert.equal(reconcileVerifiedJobs(store,scope,owner,now).length,2);
+});

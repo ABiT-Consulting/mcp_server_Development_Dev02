@@ -8,6 +8,14 @@ parameters:
   displayName: Exact reviewed Git commit (40 lowercase hex characters)
   type: string
   default: ''
+- name: verifyNativeControlCandidate
+  displayName: Test existing checked-out native-control reliability candidate only (no activation)
+  type: boolean
+  default: false
+- name: prelaunchReconcileApproval
+  displayName: Exact approved no-restart reconciliation of two verified never-dispatched jobs
+  type: string
+  default: ''
 - name: deployBranding
   displayName: Activate reviewed AR branding while retaining current Google sign-in
   type: boolean
@@ -78,7 +86,33 @@ pool:
   - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
 
 jobs:
+- ${{ if eq(parameters.verifyNativeControlCandidate, true) }}:
+  - job: VerifyNativeControlCandidate
+    displayName: Verify checked-out AR native-control candidate without gateway activation
+    timeoutInMinutes: 5
+    steps:
+    - checkout: none
+    - bash: |
+        set -euo pipefail
+        cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+        test "${REQUESTED_DEPLOYMENT,,}" = "false"
+        test "$(git branch --show-current)" = "fix/ar-native-control-read-recovery-20261223"
+        test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+        test -z "$(git status --porcelain --untracked-files=no)"
+        test "$(git ls-remote --heads origin refs/heads/fix/ar-native-control-read-recovery-20261223 | cut -f1)" = "$EXPECTED_COMMIT"
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs tests/abit-reconcile-prelaunch-jobs.test.mjs tests/abit-remote-retained-ad-inspect.test.mjs
+        if test -n "$RECONCILE_APPROVAL"; then
+          test "$RECONCILE_APPROVAL" = "chat-20261223-reconcile-two-verified-prelaunch-jobs"
+          /usr/local/bin/node scripts/abit-reconcile-prelaunch-jobs.mjs "$RECONCILE_APPROVAL" "$CI_RUN_ID"
+        fi
+      displayName: Run native-control unit regressions at exact candidate commit
+      env:
+        RECONCILE_APPROVAL: ${{ parameters.prelaunchReconcileApproval }}
+        CI_RUN_ID: $(Build.BuildId)
+        EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+        REQUESTED_DEPLOYMENT: ${{ or(parameters.deployBranding, parameters.activateAd, parameters.rollbackAd, parameters.activateRetainedAdGateway) }}
 - job: VerifyABiTRemote
+  condition: and(succeeded(), eq('${{ parameters.verifyNativeControlCandidate }}', 'False'))
   displayName: Verify exact source and apply only an explicitly selected release
   timeoutInMinutes: 30
   cancelTimeoutInMinutes: 2

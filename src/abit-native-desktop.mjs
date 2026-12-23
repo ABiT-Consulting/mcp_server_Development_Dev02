@@ -128,6 +128,82 @@ export function installNativeSocketCoercion(Socket = globalThis.WebSocket) {
   };
 }
 
+/**
+ * Read-only Mesh control evidence on a fresh authenticated socket.
+ * Retry a transient disconnect/timeout once, within the original 10s budget.
+ * Never retry input, protocol violations, a changed identity or denied access.
+ * This self-contained function is serialized into the isolated browser page.
+ */
+export async function nativeControlEvidence({deviceId,userId,timeoutMs,kind}, Socket=globalThis.WebSocket, href=globalThis.location?.href, randomId=()=>globalThis.crypto.randomUUID()) {
+  const endpoint=new URL('control.ashx',href); endpoint.protocol='ws:'; endpoint.search='';
+  const budget=Math.max(1,Math.min(timeoutMs,10000));
+  const deadline=Date.now()+budget;
+  const attempt=limit=>new Promise(resolve=>{
+    let ws,timer,identity,inventory,groups,node,serverInfo,finished=false,sent=false;
+    const tag=randomId();
+    const done=(reason,value)=>{
+      if(finished)return;
+      finished=true;clearTimeout(timer);
+      try{ws?.close();}catch{}
+      resolve(reason?{ok:false,reason}:{ok:true,value});
+    };
+    const complete=()=>{
+      if(identity!==undefined&&identity?._id!==userId)return done('identity-mismatch');
+      if(!sent||identity?._id!==userId)return;
+      if(kind==='sessions'&&inventory!==undefined)return done(null,inventory);
+      if(kind==='permissions'&&Array.isArray(groups)&&node!==undefined&&serverInfo)return done(null,{identity,groups,node,manageAllDeviceGroups:Boolean(serverInfo.manageAllDeviceGroups)});
+    };
+    try{ws=new Socket(endpoint);}catch{return done('disconnected');}
+    timer=setTimeout(()=>done('timeout'),limit);
+    ws.onerror=()=>done('disconnected');
+    ws.onclose=()=>done('disconnected');
+    ws.onmessage=event=>{
+      if(finished)return;
+      if(typeof event.data!=='string'||event.data.length>4*1024*1024)return done('protocol');
+      let data;try{data=JSON.parse(event.data);}catch{return;}
+      if(!data||typeof data!=='object')return;
+      if(data.action==='userinfo'){
+        identity=data.userinfo??null;
+        if(identity?._id!==userId)return done('identity-mismatch');
+        // The socket opening alone does not attest the operator's identity.
+        // Send only read requests, only after the fresh upstream identity arrives.
+        if(!sent){
+          sent=true;
+          try{
+            if(kind==='sessions')ws.send(JSON.stringify({action:'msg',type:'userSessions',nodeid:deviceId,tag}));
+            else {
+              ws.send(JSON.stringify({action:'meshes',tag:tag+'m',responseid:tag+'m'}));
+              ws.send(JSON.stringify({action:'nodes',id:deviceId,responseid:tag+'n'}));
+            }
+          }catch{return done('disconnected');}
+        }
+      }
+      if(data.action==='serverinfo')serverInfo=data.serverinfo;
+      if(sent&&kind==='sessions'&&data.action==='msg'&&data.type==='userSessions'&&data.nodeid===deviceId&&data.tag===tag)inventory=data.data;
+      if(sent&&kind==='permissions'){
+        if((data.responseid??data.tag)===tag+'m'){
+          if(!Array.isArray(data.meshes))return done('protocol');
+          groups=data.meshes;
+        }
+        if(data.responseid===tag+'n'){
+          node=null;
+          if(!data.nodes||typeof data.nodes!=='object')return done('protocol');
+          for(const [meshid,entries] of Object.entries(data.nodes)){
+            if(!Array.isArray(entries))return done('protocol');
+            for(const item of entries)if(item?._id===deviceId)node={...item,meshid};
+          }
+        }
+      }
+      complete();
+    };
+  });
+  const first=await attempt(Math.max(1,Math.floor(budget/2)));
+  if(first.ok||!['timeout','disconnected'].includes(first.reason))return first;
+  const remaining=deadline-Date.now();
+  if(remaining<=0)return first;
+  return attempt(remaining);
+}
+
 /** Browser implementation is replaceable only by trusted in-process tests. */
 export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, deviceId, osSessionId, listOnly = false, timeoutMs = 20000 }) {
   const baseUrl = transport(meshBaseUrl);
@@ -206,56 +282,19 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
     });
 
     let selectedSession=null;
-    const querySessions=async()=>{
-      const raw=await page.evaluate(({deviceId,userId,timeoutMs})=>new Promise((resolve,reject)=>{
-        const endpoint=new URL('control.ashx',location.href);endpoint.protocol='ws:';endpoint.search='';
-        const ws=new WebSocket(endpoint),tag=crypto.randomUUID();
-        let identity,inventory,finished=false;
-        const done=error=>{if(finished)return;finished=true;clearTimeout(timer);ws.close();error?reject(new Error(error)):resolve(inventory);};
-        const complete=()=>{if(identity!==undefined&&identity!==userId)return done('identity-mismatch');if(identity===userId&&inventory!==undefined)done();};
-        const timer=setTimeout(()=>done('session-timeout'),Math.min(timeoutMs,10000));
-        ws.onopen=()=>ws.send(JSON.stringify({action:'msg',type:'userSessions',nodeid:deviceId,tag}));
-        ws.onerror=()=>done('session-disconnected');
-        ws.onclose=()=>{if(!finished)done('session-disconnected');};
-        ws.onmessage=event=>{
-          if(typeof event.data!=='string'||event.data.length>4*1024*1024)return done('session-protocol');
-          let data;try{data=JSON.parse(event.data);}catch{return;}
-          if(data.action==='userinfo')identity=data.userinfo?._id??null;
-          if(data.action==='msg'&&data.type==='userSessions'&&data.nodeid===deviceId&&data.tag===tag)inventory=data.data;
-          complete();
-        };
-      }),{deviceId,userId:ctx.userId,timeoutMs}).catch(()=>{throw fail('DESKTOP_SESSION_UNAVAILABLE','The authorized native session inventory could not be verified.');});
-      return normalizeNativeSessions(raw);
+    const readEvidence=async(kind)=>{
+      const isSessions=kind==='sessions';
+      const errorCode=isSessions?'DESKTOP_SESSION_UNAVAILABLE':'DESKTOP_AUTH_UNAVAILABLE';
+      const message=isSessions?'The authorized native session inventory could not be verified.':'Current native desktop permission could not be verified.';
+      const result=await page.evaluate(nativeControlEvidence,{deviceId,userId:ctx.userId,timeoutMs,kind}).catch(()=>({ok:false,reason:'evaluation'}));
+      if(result?.reason==='identity-mismatch')throw fail('IDENTITY_MISMATCH','The native console belongs to a different account.');
+      if(!result?.ok)throw fail(errorCode,message,{reason:['timeout','disconnected','protocol','evaluation'].includes(result?.reason)?result.reason:'unknown'});
+      return result.value;
     };
+    const querySessions=async()=>normalizeNativeSessions(await readEvidence('sessions'));
     const permissions = async () => {
-      // A fresh authenticated control socket returns authoritative current user,
-      // full node links and group links. It is never sent to the MCP caller.
-      const value = await page.evaluate(({deviceId,timeoutMs}) => new Promise((resolve,reject) => {
-        const endpoint = new URL('control.ashx',location.href); endpoint.protocol = 'ws:'; endpoint.search = '';
-        const ws = new WebSocket(endpoint), pending = crypto.randomUUID();
-        let identity, groups, node, serverInfo, finished = false;
-        const done = (error) => { if (finished) return; finished=true; clearTimeout(timer); ws.close(); error ? reject(new Error(error)) : resolve({identity,groups,node,manageAllDeviceGroups:Boolean(serverInfo?.manageAllDeviceGroups)}); };
-        const complete = () => { if (identity && groups && node !== undefined && serverInfo) done(); };
-        const timer = setTimeout(() => done('permission-timeout'),Math.min(timeoutMs,10000));
-        ws.onopen = () => {
-          ws.send(JSON.stringify({action:'meshes',tag:pending+'m',responseid:pending+'m'}));
-          ws.send(JSON.stringify({action:'nodes',id:deviceId,responseid:pending+'n'}));
-        };
-        ws.onerror = () => done('permission-disconnected');
-        ws.onclose = () => { if (!finished) done('permission-disconnected'); };
-        ws.onmessage = event => {
-          if (typeof event.data !== 'string' || event.data.length > 4*1024*1024) return done('permission-protocol');
-          let data; try { data=JSON.parse(event.data); } catch { return; }
-          if (data.action === 'userinfo') identity=data.userinfo;
-          if (data.action === 'serverinfo') serverInfo=data.serverinfo;
-          if ((data.responseid??data.tag) === pending+'m') groups=Array.isArray(data.meshes)?data.meshes:[];
-          if (data.responseid === pending+'n') {
-            node=null;
-            for (const [meshid,entries] of Object.entries(data.nodes||{})) for (const item of entries) if(item._id===deviceId) node={...item,meshid};
-          }
-          complete();
-        };
-      }),{deviceId,timeoutMs}).catch(() => { throw fail('DESKTOP_AUTH_UNAVAILABLE','Current native desktop permission could not be verified.'); });
+      // Read current upstream identity and grants on a fresh authenticated socket.
+      const value=await readEvidence('permissions');
       if(value.identity?._id!==ctx.userId) throw fail('IDENTITY_MISMATCH','The native console belongs to a different account.');
       if(!value.node || !(value.node.conn & 1)) throw fail('DEVICE_DENIED','The selected native desktop is unavailable or access was revoked.');
       const permission=desktopPermission(value);

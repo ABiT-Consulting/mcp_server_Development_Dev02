@@ -112,7 +112,8 @@
     for (const value of values) { const chip = document.createElement('span'); chip.className = 'capability'; text(chip, value); node.append(chip); }
   }
   function fillDevice(node, device, card) {
-    text(node.querySelector('[data-field="name"]'), device.name, 'Unnamed device');
+    text(node.querySelector('[data-field="name"]'), device.agentName || device.name, 'Unnamed device');
+    text(node.querySelector('[data-field="friendly-name"]'), card ? 'Friendly name: ' + plain(device.displayName, '—') : plain(device.displayName, '—'));
     const id = node.querySelector('[data-field="id"]');
     text(id, shorten(device.deviceId)); id.title = plain(device.deviceId);
     text(node.querySelector('[data-field="os"]'), device.os, 'Operating system not reported');
@@ -146,7 +147,7 @@
     }
     const query = $('deviceSearch').value.trim().toLowerCase(), filter = $('deviceFilter').value;
     const selected = all.filter(device => {
-      const matchesText = [device.name, device.agentName, device.endpointAlias, ...(device.lookupReferences || []), device.deviceId, device.os].some(value => plain(value).toLowerCase().includes(query));
+      const matchesText = [device.name, device.agentName, device.displayName, device.endpointAlias, ...(device.lookupReferences || []), device.deviceId, device.os].some(value => plain(value).toLowerCase().includes(query));
       return matchesText && (filter === 'all' || (filter === 'online') === online(device));
     });
     text($('metricTotal'), all.length);

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, lstatSync } from 'node:fs';
+import { readFileSync, lstatSync, existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { Script } from 'node:vm';
@@ -11,7 +11,15 @@ export const sources=Object.freeze({
  'rdp/protocol/rdp.js':'afee71f111458ec2e0d336ea85163b5ef65998f2c9b7ed9e9004b23ae3a41d12',
  'rdp/protocol/x224.js':'1a99068ce50b0e3e8992013d446703b7387eb44409d2075c965eda89b1928f39'
 });
+export const patchedHashes=Object.freeze({
+ 'apprelays.js':'9649d1d2fc5c3a381b5bc12991cde7b764f4dff8c2e0f53e27914df5da759685',
+ 'rdp/core/layer.js':'0e8e21bd2af09c2e458f45568c9b5fc027aa2b58b023e64cafa5febee1542f9c',
+ 'rdp/protocol/rdp.js':'a2353c09600850cffb1aa5e833cc805ff55c5d89fe3785a04203d008bedf6229',
+ 'rdp/protocol/x224.js':'1dd15d6af3522e841d90f382d2c9f7ea3432a03931eaddbe7b4ccd248118142c',
+ 'abit-rdp-trust.cjs':'88cc4ef401a026d821a631e93ed79440d28016b7c7a682244ef741e5ed2b1903'
+});
 export function patchSource(name,bytes) {
+ if(Object.hasOwn(sources,name)&&sha(bytes)===patchedHashes[name])return Buffer.from(bytes);
  if(!Object.hasOwn(sources,name)||sha(bytes)!==sources[name])throw new Error('ABIT_RDP_PATCH_SOURCE_MISMATCH');
  let source=Buffer.from(bytes).toString('utf8');
  const nl=source.includes('\r\n')?'\r\n':'\n';
@@ -39,7 +47,9 @@ export function patchSource(name,bytes) {
   break;
  }
  new Script(source,{filename:name});
- return Buffer.from(source);
+ const output=Buffer.from(source);
+ if(sha(output)!==patchedHashes[name])throw new Error('ABIT_RDP_PATCH_OUTPUT_MISMATCH');
+ return output;
 }
 // Read-only candidate builder. The existing native-Mesh deployment lane must
 // install all reviewed outputs as one release before restarting Mesh.
@@ -54,4 +64,21 @@ export function prepareRdpTrustPatch(meshRoot=dirname(require.resolve('meshcentr
  }
  results['abit-rdp-trust.cjs']=readFileSync(new URL('../src/abit-rdp-trust.cjs',import.meta.url));
  return results;
+}
+
+export function verifyInstalledRdpTrust(meshRoot) {
+ for(const [name,expected] of Object.entries(patchedHashes)){
+  const p=resolve(meshRoot,name),st=lstatSync(p);
+  if(!st.isFile()||st.isSymbolicLink()||sha(readFileSync(p))!==expected)throw new Error('ABIT_RDP_TRUST_INSTALLATION_MISMATCH');
+ }
+ return true;
+}
+export function verifyRdpTrustIfMarked(dataPath,meshRoot) {
+ const p=resolve(dataPath,'rdp-dev02-trust.active.json');
+ if(!existsSync(p))return false;
+ const f=lstatSync(p);
+ if(!f.isFile()||f.isSymbolicLink()||(f.mode&0o077)!==0||f.uid!==process.getuid())throw new Error('ABIT_RDP_TRUST_MARKER_INVALID');
+ const m=JSON.parse(readFileSync(p,'utf8'));
+ if(m.schema!==1||m.scope!=='DEV-02'||m.caSha256!=='2641F44094BC7723ECFD6CCFB1AEE34EBC209CA226E1F103919DB0C898E901AD')throw new Error('ABIT_RDP_TRUST_MARKER_INVALID');
+ return verifyInstalledRdpTrust(meshRoot);
 }

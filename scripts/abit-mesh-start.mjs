@@ -20,6 +20,8 @@ import { MESH_AD_PATCH, MeshAdPatchError, verifyAdPatch } from './abit-mesh-ad-p
 import { MESH_DEVICE_ADMISSION_PATCH, verifyDeviceAdmissionPatch } from './abit-mesh-device-admission-patch.mjs';
 import admission from '../src/abit-device-admission.cjs';
 
+import { verifyRdpTrustIfMarked } from './abit-mesh-rdp-trust-patch.mjs';
+
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MESH_VERSION = '1.3.2';
 const WINDOWS_PINS = { 'node-windows': '1.0.0-beta.8', 'loadavg-windows': '1.1.1' };
@@ -349,6 +351,7 @@ export async function preflightMesh({ configPath, root = repository, platform = 
   if (details.adAuth && platform !== 'linux') fail('AD_PLATFORM_REQUIRED', 'The reviewed online Kerberos AD adapter requires the Linux gateway.');
   const dependencies = inspectMeshDependencies({ root, platform, env, lookup, googleOidc: details.googleOidc, entraOidc: details.entraOidc });
   if (!fs.existsSync(dependencies.meshEntry)) fail('DEPENDENCY_MISSING', 'The pinned MeshCentral entry point is unavailable.');
+  verifyRdpTrustIfMarked(dataPath,path.dirname(dependencies.meshEntry));
   const securityPatch = await verifyMeshEntry(dependencies.meshEntry, securityVerifier);
   const adPatch = details.adAuth ? await verifyAdEntry(dependencies.meshEntry, adVerifier) : undefined;
   const adRuntime = details.adAuth ? await verifyAdRuntimeEntry(adRuntimeVerifier) : undefined;
@@ -360,6 +363,7 @@ export async function preflightMesh({ configPath, root = repository, platform = 
 export async function launchMesh(plan, { spawnImpl = spawn, parent = process, platform = process.platform, stopTimeoutMs = 20000, securityVerifier = verifySecurityPatch, oidcVerifier = verifyOidcPatch, entraOidcVerifier = verifyEntraOidcPatch, adVerifier = verifyAdPatch, adRuntimeVerifier = verifyAdRuntime, adLoginBudgetVerifier = assertAdLoginBudget, admissionVerifier = verifyDeviceAdmissionPatch, admissionRegistryVerifier = admission.assertDeviceAdmissionRegistry } = {}) {
   assertHubNodeVersion();
   // Re-read the approved entry immediately before spawning, even when a caller retained an older preflight plan.
+  verifyRdpTrustIfMarked(plan.dataPath,path.dirname(plan.meshEntry));
   await verifyMeshEntry(plan.meshEntry, securityVerifier);
   if (plan.adAuth) { await verifyAdEntry(plan.meshEntry, adVerifier); await verifyAdRuntimeEntry(adRuntimeVerifier); await verifyAdLoginBudgetEntry(plan.adLoginAttemptDatabase, adLoginBudgetVerifier); }
   else if (plan.entraOidc) await verifyEntraOidcEntry(plan.meshEntry, entraOidcVerifier);

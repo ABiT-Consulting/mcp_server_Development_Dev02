@@ -67,6 +67,11 @@ parameters:
   type: string
   default: ''
 
+- name: dev02RdpTrustApproval
+  displayName: Exact approved DEV-02 private RDP CA native Mesh maintenance
+  type: string
+  default: ''
+
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
   demands:
@@ -243,6 +248,9 @@ jobs:
           dev02_access_mode = os.environ.get('DEV02_ACCESS_APPROVAL','')
           if linux_access_mode or dev02_access_mode:
               require(not (linux_access_mode and dev02_access_mode) and (linux_access_mode == 'chat-20261221-linux-ad-grant-restart-approved' or dev02_access_mode == 'chat-20261222-dev02-ad-grant-restart-approved') and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','DIRECT_ACCESS_APPROVAL_REQUIRED')
+          rdp_trust = os.environ.get('DEV02_RDP_TRUST_APPROVAL','')
+          if rdp_trust:
+              require(rdp_trust == 'chat-20261223-dev02-rdp-private-ca-mesh-restart-approved' and not linux_access_mode and not dev02_access_mode and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and not retained_prior_run and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','DEV02_RDP_TRUST_APPROVAL_REQUIRED')
           require(release_retained in ('true','false'), 'GATEWAY_RELEASE_PARAMETER_INVALID')
           if release_retained == 'true':
               require(verify_current_ad == 'true' and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false'
@@ -510,6 +518,20 @@ jobs:
               record['linuxAccessGrant' if linux_access else 'dev02AccessGrant'] = outcome
               atomic_record()
 
+          if rdp_trust:
+              result = subprocess.run(['python3','scripts/abit-dev02-rdp-trust-maintenance.py',expected,run_id,rdp_trust,str(lock_fd)],cwd=repo,capture_output=True,text=True,timeout=900,pass_fds=(lock_fd,))
+              if result.stdout.strip(): print(result.stdout.strip(),flush=True)
+              if result.returncode != 0:
+                  try:
+                      failure = json.loads(result.stderr.strip().splitlines()[-1]).get('code','')
+                  except (ValueError,IndexError,AttributeError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'DEV02_RDP_TRUST_NOT_VERIFIED')
+              outcome = json.loads(result.stdout.strip().splitlines()[-1])
+              require(outcome.get('phase') == 'verified' and outcome.get('candidate') == expected and outcome.get('scope') == 'DEV-02' and outcome.get('servicesRestored') is True,'DEV02_RDP_TRUST_NOT_VERIFIED')
+              record['dev02RdpTrustActivation'] = outcome
+              atomic_record()
+
       except Exception as error:
           code = str(error) if isinstance(error, GateError) else type(error).__name__
           if record is not None:
@@ -539,6 +561,7 @@ jobs:
       AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}
       LINUX_ACCESS_APPROVAL: ${{ parameters.linuxAccessApproval }}
       DEV02_ACCESS_APPROVAL: ${{ parameters.dev02AccessApproval }}
+      DEV02_RDP_TRUST_APPROVAL: ${{ parameters.dev02RdpTrustApproval }}
       ATTENDED_ARTIFACT_PATH: $(Pipeline.Workspace)/attended-$(Build.BuildId)
       CI_RUN_ID: $(Build.BuildId)
       GIT_TERMINAL_PROMPT: '0'

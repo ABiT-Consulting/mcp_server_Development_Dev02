@@ -54,3 +54,21 @@ test('live loopback TLS rejects an untrusted certificate and a wrong hostname be
  await assert.rejects(connect(trustForNode(DEVICE)),/certificate|issuer/i);
  assert.equal(accepted,1);
 });
+
+test('activation marker requires exact installed native bytes and prevents silently losing trust',async t=>{
+ const {mkdtempSync,mkdirSync,writeFileSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join,dirname}=await import('node:path');
+ const {verifyRdpTrustIfMarked,verifyInstalledRdpTrust}=await import('../scripts/abit-mesh-rdp-trust-patch.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'abit-rdp-trust-marker-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const mesh=join(dir,'mesh');mkdirSync(mesh);
+ assert.equal(verifyRdpTrustIfMarked(dir,mesh),false);
+ const marker=join(dir,'rdp-dev02-trust.active.json');
+ writeFileSync(marker,JSON.stringify({schema:1,scope:'DEV-02',caSha256:'2641F44094BC7723ECFD6CCFB1AEE34EBC209CA226E1F103919DB0C898E901AD'}),{mode:0o600});
+ assert.throws(()=>verifyRdpTrustIfMarked(dir,mesh));
+ for(const [name,bytes] of Object.entries(prepareRdpTrustPatch())){const p=join(mesh,name);mkdirSync(dirname(p),{recursive:true});writeFileSync(p,bytes);}
+ assert.equal(verifyInstalledRdpTrust(mesh),true);
+ assert.equal(verifyRdpTrustIfMarked(dir,mesh),true);
+ writeFileSync(join(mesh,'rdp/core/layer.js'),'changed');
+ assert.throws(()=>verifyRdpTrustIfMarked(dir,mesh),/ABIT_RDP_TRUST_INSTALLATION_MISMATCH/);
+});

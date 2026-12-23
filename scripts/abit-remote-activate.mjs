@@ -60,6 +60,7 @@ const OPTIONAL_TEST_FILES = Object.freeze([
   'tests/abit-attended-support.test.mjs',
   'tests/abit-staff-eligibility.test.mjs',
   'tests/abit-erp-staff-auth.test.mjs',
+  'tests/abit-mesh-rdp-trust.test.mjs',
 ]);
 const terminalStates = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'rejected', 'expired']);
 const sha256 = value => createHash('sha256').update(value).digest('hex');

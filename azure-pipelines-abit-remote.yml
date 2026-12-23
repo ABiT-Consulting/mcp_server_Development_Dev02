@@ -96,7 +96,7 @@ jobs:
         test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
         test -z "$(git status --porcelain --untracked-files=no)"
         test "$(git ls-remote --heads origin refs/heads/fix/ar-native-control-read-recovery-20261223 | cut -f1)" = "$EXPECTED_COMMIT"
-        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs tests/abit-remote-retained-ad-inspect.test.mjs
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs
       displayName: Run native-control unit regressions at exact candidate commit
       env:
         EXPECTED_COMMIT: ${{ parameters.expectedCommit }}

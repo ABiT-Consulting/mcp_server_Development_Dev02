@@ -38,14 +38,18 @@ function Replace-Service([string]$From,[string]$Expected) {
   Copy-Item -LiteralPath $From -Destination $tmp
   if((Hash $tmp) -ne $Expected){throw 'STAGED_HASH_MISMATCH'}
   Set-Acl -LiteralPath $tmp -AclObject (Get-Acl -LiteralPath $exe)
-  [IO.File]::Replace($tmp,$exe,$null)
+  $displaced="$exe.ar-issue2-$env:BUILD_BUILDID-$Expected.displaced"
+  if(Test-Path -LiteralPath $displaced){throw 'EXISTING_DISPLACED_FILE'}
+  $previous=Hash $exe
+  [IO.File]::Replace($tmp,$exe,$displaced)
+  if((Hash $displaced) -ne $previous){throw 'DISPLACED_HASH_MISMATCH'}
   if((Hash $exe) -ne $Expected){throw 'INSTALLED_HASH_MISMATCH'}
 }
 Check-Idle
 if($Mode -eq 'Install'){
   $candidate=Join-Path $ArtifactPath 'MeshService64.exe'
-  if((Hash $candidate) -ne $new -or (Hash $exe) -ne $old -or (Test-Path -LiteralPath $backup)){throw 'BASELINE_OR_CANDIDATE_MISMATCH'}
-  Copy-Item -LiteralPath $exe -Destination $backup
+  if((Hash $candidate) -ne $new -or (Hash $exe) -ne $old ){throw 'BASELINE_OR_CANDIDATE_MISMATCH'}
+  if(-not (Test-Path -LiteralPath $backup)){Copy-Item -LiteralPath $exe -Destination $backup}
   if((Hash $backup) -ne $old){throw 'BACKUP_HASH_MISMATCH'}
   Check-Idle
   try {

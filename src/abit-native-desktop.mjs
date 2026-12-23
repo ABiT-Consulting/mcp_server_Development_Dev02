@@ -117,6 +117,18 @@ export function selectNativeSession(sessions,id,expected) {
   return Object.freeze({...session});
 }
 
+/** The pinned Windows agent has returned console pixels for an explicitly
+ * selected RDP session. The browser tsid is a request, not capture evidence.
+ * Do not expose pixels or dispatch input in ambiguous Windows configurations
+ * pending independent agent-side session attestation (issue #2). */
+export function requireNativeCaptureScope(sessions, selected) {
+  if (selected?.kind !== 'windows-session') return selected;
+  if (sessions.length !== 1 || !/^console$/i.test(selected.station)) {
+    throw fail('DESKTOP_CAPTURE_IDENTITY_UNVERIFIED', 'Native Windows capture identity cannot be verified for this session. Use authorized Web-RDP instead.');
+  }
+  return selected;
+}
+
 /** Preserve DOM WebSocket number-to-text coercion through Playwright routing.
  * The pinned Mesh redirect sends its numeric protocol enum. Playwright 1.66
  * would encode that number as zero-filled binary; binary data must stay intact.
@@ -260,7 +272,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       if(!value.node || !(value.node.conn & 1)) throw fail('DEVICE_DENIED','The selected native desktop is unavailable or access was revoked.');
       const permission=desktopPermission(value);
       const globalInputDisabled=await page.evaluate(() => Boolean(window.features2 & 0x2000));
-      if(selectedSession?.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
+      if(selectedSession?.kind==='windows-session'){const current=await querySessions();selectedSession=requireNativeCaptureScope(current,selectNativeSession(current,selectedSession.osSessionId,selectedSession));}
       return {...permission,input:permission.input&&!globalInputDisabled};
     };
     stage='permissions';
@@ -269,7 +281,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
     const windowsTarget=await page.evaluate(()=>Boolean(window.isWindowsNode(window.currentNode)));
     const sessions=windowsTarget?await querySessions():[{kind:'console',osSessionId:null,username:'',domain:'',station:'console',state:'Available'}];
     if(listOnly)return {permissions,sessions,sessionKind:windowsTarget?'windows-session':'console',close};
-    if(windowsTarget)selectedSession=selectNativeSession(sessions,osSessionId);
+    if(windowsTarget)selectedSession=requireNativeCaptureScope(sessions,selectNativeSession(sessions,osSessionId));
     else {if(osSessionId!==undefined)throw fail('INVALID_OS_SESSION','This native target exposes its console, not Windows OS session IDs.');selectedSession=Object.freeze(sessions[0]);}
     stage='connect';
     const button = page.locator('#connectbutton1');
@@ -292,7 +304,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       throw fail(evidence.consoleStatus==='waiting-consent'?'DESKTOP_CONSENT_REQUIRED':'DESKTOP_FRAME_UNAVAILABLE','No native desktop image was received. An available interactive OS desktop and a supported native-agent capture mode are required.',evidence);
     }
     const capture = async () => {
-      if(selectedSession.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
+      if(selectedSession.kind==='windows-session'){const current=await querySessions();selectedSession=requireNativeCaptureScope(current,selectNativeSession(current,selectedSession.osSessionId,selectedSession));}
       const image=await page.evaluate(expectedSessionId => {
         const canvas=document.getElementById('Desk');
         if(expectedSessionId!==null&&window.desktop?.options?.tsid!==expectedSessionId)return null;
@@ -307,7 +319,7 @@ export async function createNativeConsoleDriver({ meshBaseUrl, tlsCa, ctx, devic
       return {width:image.width,height:image.height,mimeType:'image/jpeg',data,sha256:digest(data)};
     };
     const send = async input => {
-      if(selectedSession.kind==='windows-session')selectedSession=selectNativeSession(await querySessions(),selectedSession.osSessionId,selectedSession);
+      if(selectedSession.kind==='windows-session'){const current=await querySessions();selectedSession=requireNativeCaptureScope(current,selectNativeSession(current,selectedSession.osSessionId,selectedSession));}
       const sequence=input.action==='key'?nativeKeySequence(input.key):undefined;
       await page.evaluate(({input,sequence,osSessionId}) => {
         const desktop=window.desktop,canvas=document.getElementById('Desk');

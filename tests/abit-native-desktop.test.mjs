@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession, installNativeSocketCoercion } from '../src/abit-native-desktop.mjs';
+import { NativeDesktopBridge, desktopPermission, nativeKeySequence, normalizeNativeSessions, selectNativeSession, requireNativeCaptureScope, installNativeSocketCoercion } from '../src/abit-native-desktop.mjs';
 
 const deviceId='node/console/device-a';
 const groupId='mesh/console/group-a';
@@ -217,6 +217,13 @@ test('Windows desktop selection requires an observed active session and never re
   assert.equal(selectNativeSession(sessions,1).username,'fixture-user');
   assert.throws(()=>selectNativeSession([{...fixtureSession,username:'new-owner'}],1,fixtureSession),hasCode('DESKTOP_SESSION_CHANGED'));
   assert.throws(()=>selectNativeSession([{...fixtureSession,domain:'OTHER'}],1,fixtureSession),hasCode('DESKTOP_SESSION_CHANGED'));
+});
+test('unattested Windows RDP and ambiguous console sessions fail closed before capture or input',()=>{
+  const consoleSession={...fixtureSession,osSessionId:2,station:'Console',username:'',state:'Connected'};
+  assert.throws(()=>requireNativeCaptureScope([consoleSession,fixtureSession],fixtureSession),hasCode('DESKTOP_CAPTURE_IDENTITY_UNVERIFIED'));
+  assert.throws(()=>requireNativeCaptureScope([consoleSession,fixtureSession],consoleSession),hasCode('DESKTOP_CAPTURE_IDENTITY_UNVERIFIED'));
+  assert.throws(()=>requireNativeCaptureScope([fixtureSession],fixtureSession),hasCode('DESKTOP_CAPTURE_IDENTITY_UNVERIFIED'));
+  assert.equal(requireNativeCaptureScope([consoleSession],consoleSession),consoleSession);
 });
 test('listing native sessions verifies permission and closes its reader without opening an input session',async t=>{
   const {bridge,state}=harness(t);

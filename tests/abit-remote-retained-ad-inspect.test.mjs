@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateRetainedAdPlan,validateAttendedReconciliation,validateGatewayApproval,validateRetainedUnknownJobs,decodePublicCurl} from '../scripts/abit-remote-retained-ad-inspect.mjs';
+import {validateRetainedAdPlan,validateAttendedReconciliation,validateGatewayApproval,validateRetainedUnknownJobs,validateNativeRecoveryJobs,decodePublicCurl} from '../scripts/abit-remote-retained-ad-inspect.mjs';
 const fixture=()=>{
  const ids={candidate:'a'.repeat(40),ciRun:'21',priorCommit:'b'.repeat(40),priorRun:'20'};
  const provider='ad-with-existing-google-migration',testFiles=['tests/example.test.mjs'];
@@ -220,4 +220,41 @@ test('responsive layout release retains the prior verified gateway and exact his
  expires_at:1797541671546,finished_at:null};
  assert.equal(validateRetainedUnknownJobs([row],approval,row.expires_at+1).state,'outcome_unknown');
  assert.throws(()=>validateRetainedUnknownJobs([row,{...row,id:'different'}],approval,row.expires_at+1),{code:'UNFINISHED_REMOTE_JOBS'});
+});
+
+test('native recovery binds the verified maintenance and independent live baseline, rejects drift',()=>{
+ const f=fixture();
+ f.ids.priorRun='11363';
+ f.ids.priorCommit='c93b94449642ab89d8c87a62bd9d57d39f23509e';
+ const liveCommit='3e385ff49efc91a220e33ad1936145f6aef57424';
+ f.ci.retainedGatewayActivationRequested=true;
+ f.ci.retainedGatewayApproval='chat-20261223-native-read-recovery-preserve-expired-jobs';
+ f.prior={phase:'verified',runId:'11363',commit:f.ids.priorCommit,testExitCode:0,testSummary:{fail:0},
+  dev02RdpTrustActivation:{phase:'verified',candidate:f.ids.priorCommit,servicesRestored:true,unrelatedServicesUnchanged:true}};
+ f.baseline.services={gateway:{Id:'gateway',MainPID:'10',ActiveState:'active',SubState:'running'}};
+ f.baseline.protectedHashes={config:'fixture'};
+ f.ci.baseline=structuredClone(f.baseline);
+ f.nativeRecovery={maintenance:{phase:'verified',runId:'11363',candidate:f.ids.priorCommit,after:structuredClone(f.baseline.services)},
+  verified:{phase:'verified',runId:'11372',commit:liveCommit,sourceBefore:liveCommit,verifyCurrentAdRequested:true,
+   retainedGatewayActivationRequested:false,testExitCode:0,testSummary:{pass:582,fail:0},baseline:structuredClone(f.baseline)}};
+ f.candidateInstallerHash=f.priorInstallerHash;
+ assert.equal(validateRetainedAdPlan(f).activationPermitted,false);
+ for(const mutate of [g=>g.nativeRecovery.maintenance.after.gateway.MainPID='11',
+  g=>g.nativeRecovery.verified.baseline.protectedHashes.config='changed',g=>g.nativeRecovery.verified.phase='testing',
+  g=>g.nativeRecovery.verified.retainedGatewayActivationRequested=true,g=>g.prior.dev02RdpTrustActivation.servicesRestored=false,
+  g=>g.priorIsAncestor=false]){
+  const changed=structuredClone(f);mutate(changed);
+  assert.throws(()=>validateRetainedAdPlan(changed),{code:'NATIVE_RECOVERY_PRIOR_RECEIPT_MISMATCH'});
+ }
+ const changed=structuredClone(f);changed.candidateInstallerHash='3'.repeat(64);
+ assert.throws(()=>validateRetainedAdPlan(changed),{code:'PUBLIC_INSTALLER_BASELINE_MISMATCH'});
+});
+test('native recovery rejects wrong approval, extra or missing jobs, running or altered records',()=>{
+ const approval='chat-20261223-native-read-recovery-preserve-expired-jobs';
+ const a={id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',kind:'file_write',state:'outcome_unknown',expires_at:1797541671546,finished_at:null};
+ const b={id:'b44a9fec-2533-45bc-9c68-7b6b67e9ff21',kind:'shell',state:'outcome_unknown',expires_at:1798036741264,finished_at:null};
+ assert.throws(()=>validateNativeRecoveryJobs([a,b],'unapproved'),{code:'EXACT_NATIVE_RECOVERY_APPROVAL_REQUIRED'});
+ for(const rows of [[],[a],[a,b,{id:'extra',state:'running'}],[a,{...b,state:'running'}],[a,b]]){
+  assert.throws(()=>validateNativeRecoveryJobs(rows,approval,1798036741265),{code:'UNFINISHED_REMOTE_JOBS'});
+ }
 });

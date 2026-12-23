@@ -1,55 +1,95 @@
-# Builds a candidate only. No deployment or production connection.
+# Candidate build by default; explicit DEV-02-only maintenance consumes exact tested artifact.
 trigger: none
 pr: none
 parameters:
 - name: meshAgentRoutingCandidate
   type: boolean
   default: false
-pool:
-  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
-  demands:
-  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
-steps:
-- checkout: self
-  clean: false
-  persistCredentials: false
-- bash: |
-    set -euo pipefail
-    /usr/local/bin/node --check src/abit-remote-platform.mjs
-    /usr/local/bin/node --check src/abit-attended-operator.js
-    /usr/local/bin/node --test tests/abit-attended-support.test.mjs
-  displayName: Test attended session protocol
-- bash: |
-    set -euo pipefail
-    shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
-    cmp package-lock.json "$shared/package-lock.json"
-    test -d "$shared/node_modules"
-    if test -e node_modules || test -L node_modules; then
-      test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
-    else
-      ln -s "$shared/node_modules" node_modules
-      trap 'unlink node_modules' EXIT
-    fi
-    /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
-  displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
-- bash: |
-    set -euo pipefail
-    dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
-    "$dotnet_bin" run --project tests/AbitRemoteRetryTests.csproj -c Release
-    "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
-    test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
-    file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
-    (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
-  displayName: Cross-build standalone Win64 client
-- publish: $(Build.ArtifactStagingDirectory)/client
-  artifact: abit-remote-attended-client-candidate
+- name: dev02AgentMode
+  type: string
+  default: None
+  values:
+  - None
+  - Install
+  - Rollback
+- name: dev02AgentApproval
+  type: string
+  default: ''
+jobs:
+- ${{ if eq(parameters.dev02AgentMode, 'None') }}:
+  - job: BuildCandidate
+    pool:
+      name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+      demands:
+      - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+    steps:
+    - checkout: self
+      clean: false
+      persistCredentials: false
+    - bash: |
+        set -euo pipefail
+        /usr/local/bin/node --check src/abit-remote-platform.mjs
+        /usr/local/bin/node --check src/abit-attended-operator.js
+        /usr/local/bin/node --test tests/abit-attended-support.test.mjs
+      displayName: Test attended session protocol
+    - bash: |
+        set -euo pipefail
+        shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+        cmp package-lock.json "$shared/package-lock.json"
+        test -d "$shared/node_modules"
+        if test -e node_modules || test -L node_modules; then
+          test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+        else
+          ln -s "$shared/node_modules" node_modules
+          trap 'unlink node_modules' EXIT
+        fi
+        /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
+      displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
+    - bash: |
+        set -euo pipefail
+        dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
+        "$dotnet_bin" run --project tests/AbitRemoteRetryTests.csproj -c Release
+        "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
+        test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+        file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+        (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
+      displayName: Cross-build standalone Win64 client
+    - publish: $(Build.ArtifactStagingDirectory)/client
+      artifact: abit-remote-attended-client-candidate
 
-- ${{ if eq(parameters.meshAgentRoutingCandidate, true) }}:
-  - bash: |
-      set -euo pipefail
-      output="$(Build.ArtifactStagingDirectory)/mesh-routing-candidate"
-      mkdir -m 700 "$output"
-      gh api repos/Ylianst/MeshAgent/actions/artifacts/13228855132/zip | python3 scripts/abit-mesh-agent-candidate.py "$output"
-    displayName: Verify pinned upstream KVM session routing candidate (no installation)
-  - publish: $(Build.ArtifactStagingDirectory)/mesh-routing-candidate
-    artifact: abit-mesh-agent-routing-candidate
+    - ${{ if eq(parameters.meshAgentRoutingCandidate, true) }}:
+      - bash: |
+          set -euo pipefail
+          output="$(Build.ArtifactStagingDirectory)/mesh-routing-candidate"
+          mkdir -m 700 "$output"
+          gh api repos/Ylianst/MeshAgent/actions/artifacts/13228855132/zip | python3 scripts/abit-mesh-agent-candidate.py "$output"
+        displayName: Verify pinned upstream KVM session routing candidate (no installation)
+      - publish: $(Build.ArtifactStagingDirectory)/mesh-routing-candidate
+        artifact: abit-mesh-agent-routing-candidate
+
+- ${{ if ne(parameters.dev02AgentMode, 'None') }}:
+  - job: DEV02ScopedMeshUpdate
+    pool:
+      name: Default
+      demands:
+      - Agent.Name -equals DEV-02
+      - Agent.OS -equals Windows_NT
+    steps:
+    - checkout: self
+      clean: false
+      persistCredentials: false
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11365'
+        artifactName: abit-mesh-agent-routing-candidate
+        targetPath: '$(Pipeline.Workspace)/mesh-agent-11365'
+    - powershell: |
+        & "$(Build.SourcesDirectory)/scripts/abit-dev02-mesh-agent-candidate.ps1" -Mode $env:DEV02_AGENT_MODE -ArtifactPath "$(Pipeline.Workspace)/mesh-agent-11365" -Approval $env:DEV02_AGENT_APPROVAL
+      env:
+        DEV02_AGENT_MODE: ${{ parameters.dev02AgentMode }}
+        DEV02_AGENT_APPROVAL: ${{ parameters.dev02AgentApproval }}
+      displayName: Scoped DEV-02 candidate maintenance with verified rollback

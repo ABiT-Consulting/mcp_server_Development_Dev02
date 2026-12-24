@@ -88,7 +88,7 @@ pool:
 jobs:
 - ${{ if eq(parameters.verifyNativeControlCandidate, true) }}:
   - job: VerifyNativeControlCandidate
-    displayName: Verify checked-out AR native-control candidate without gateway activation
+    displayName: Verify exact AR native and OAuth candidate without gateway activation
     timeoutInMinutes: 5
     steps:
     - checkout: none
@@ -96,16 +96,37 @@ jobs:
         set -euo pipefail
         cd /srv/abit-dev-linux/mcp_server_Development_Dev02
         test "${REQUESTED_DEPLOYMENT,,}" = "false"
-        test "$(git branch --show-current)" = "fix/ar-native-control-read-recovery-20261223"
-        test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
-        test -z "$(git status --porcelain --untracked-files=no)"
+        [[ "$EXPECTED_COMMIT" =~ ^[a-f0-9]{40}$ ]]
         test "$(git ls-remote --heads origin refs/heads/fix/ar-native-control-read-recovery-20261223 | cut -f1)" = "$EXPECTED_COMMIT"
-        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs tests/abit-reconcile-prelaunch-jobs.test.mjs tests/abit-remote-retained-ad-inspect.test.mjs
+        shared_head=$(git rev-parse HEAD)
+        shared_branch=$(git branch --show-current)
+        shared_state=$(git status --porcelain)
+        test -d "$AGENT_TEMPDIRECTORY"
+        snapshot=$(mktemp -d "$AGENT_TEMPDIRECTORY/abit-remote-verify.XXXXXX")
+        cleanup() {
+          result=$?
+          test "$(git rev-parse HEAD)" = "$shared_head" || result=1
+          test "$(git branch --show-current)" = "$shared_branch" || result=1
+          test "$(git status --porcelain)" = "$shared_state" || result=1
+          [[ "$snapshot" == "$AGENT_TEMPDIRECTORY/abit-remote-verify."* ]] && rm -rf -- "$snapshot"
+          exit "$result"
+        }
+        trap cleanup EXIT
+        git archive "$EXPECTED_COMMIT" | tar -x -C "$snapshot"
+        cmp package-lock.json "$snapshot/package-lock.json"
+        ln -s "$PWD/node_modules" "$snapshot/node_modules"
+        (
+          cd "$snapshot"
+          env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs tests/abit-reconcile-prelaunch-jobs.test.mjs tests/abit-remote-retained-ad-inspect.test.mjs tests/abit-remote-platform.test.mjs
+        )
         if test -n "$RECONCILE_APPROVAL"; then
+          test "$(git branch --show-current)" = "fix/ar-native-control-read-recovery-20261223"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain --untracked-files=no)"
           test "$RECONCILE_APPROVAL" = "chat-20261223-reconcile-two-verified-prelaunch-jobs"
           /usr/local/bin/node scripts/abit-reconcile-prelaunch-jobs.mjs "$RECONCILE_APPROVAL" "$CI_RUN_ID"
         fi
-      displayName: Run native-control unit regressions at exact candidate commit
+      displayName: Test an exact Git snapshot without changing the shared checkout
       env:
         RECONCILE_APPROVAL: ${{ parameters.prelaunchReconcileApproval }}
         CI_RUN_ID: $(Build.BuildId)

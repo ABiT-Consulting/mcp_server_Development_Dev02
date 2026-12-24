@@ -12,7 +12,7 @@ export function createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,native
   const request=z.string().min(8).max(128).describe('Stable unique operation ID; reuse it only for identical parameters');
   const job=z.string().uuid();
   function register(name,description,inputSchema,readOnly,fn){
-    server.registerTool(name,{description,inputSchema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:readOnly,openWorldHint:true}},async args=>{
+    server.registerTool(name,{description,inputSchema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:readOnly,openWorldHint:true},_meta:{securitySchemes:[{type:'oauth2',scopes:['mcp:tools']}]}},async args=>{
       try{await requireWorkIdentity(ctx);if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.requested',{sessionId:args.session_id||null});const result=await fn(args);if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.returned');return result?.__mcpContent?{content:result.__mcpContent}:{content:[{type:'text',text:JSON.stringify(result)}]};}
       catch(error){if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.error',{code:error?.code||'OPERATION_FAILED'});return {isError:true,content:[{type:'text',text:JSON.stringify({error:publicError(error)})}]};}
     });

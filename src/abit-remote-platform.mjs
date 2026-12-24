@@ -1,0 +1,360 @@
+import express from 'express';
+import http from 'node:http';
+import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync,lstatSync,realpathSync,openSync,closeSync,fstatSync,writeSync,constants} from 'node:fs';
+import {createHash} from 'node:crypto';
+import path from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {createRemoteAuth} from './abit-remote-auth.mjs';
+import {createErpStaffProvider,createErpStaffSessions} from './abit-erp-staff-auth.mjs';
+import {MeshClient} from './abit-mesh-client.mjs';
+import {RemoteJobStore} from './abit-remote-jobs.mjs';
+import {RemoteService,publicError} from './abit-remote-service.mjs';
+import {createDeviceMcp,PLATFORM_VERSION} from './abit-remote-mcp.mjs';
+import {createConsoleProxy} from './abit-console-proxy.mjs';
+import {createAgentProxy} from './abit-agent-proxy.mjs';
+import {BrowserBridge} from './abit-browser-bridge.mjs';
+import {NativeDesktopBridge} from './abit-native-desktop.mjs';
+import {AttendedRegistry,installAttended} from './abit-attended-support.mjs';
+import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
+import {renderDeviceConnect} from './abit-remote-connect.mjs';
+import {REMOTE_BRAND} from './abit-remote-brand.mjs';
+import {validateAdConfiguration} from './abit-ad-profile.mjs';
+import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
+
+const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
+function validatePublicUrl(value){
+  const url=new URL(value);
+  if(url.username||url.password||url.search||url.hash||url.pathname!=='/')throw new Error('publicUrl must be a bare origin without credentials');
+  if(url.protocol!=='https:'&&!(url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname)))throw new Error('Public deployments require HTTPS');
+  return url.origin;
+}
+function acquireLock(directory){
+  const lock=path.join(directory,'gateway.lock');
+  if(existsSync(lock)){
+    let pid=0;try{pid=Number(JSON.parse(readFileSync(lock,'utf8')).pid);}catch{throw new Error('Invalid runtime lock; inspect it before starting');}
+    if(pid>0){try{process.kill(pid,0);throw Object.assign(new Error('Another gateway owns this private runtime'),{code:'RUNTIME_BUSY'});}catch(error){if(error.code!=='ESRCH')throw error;}}
+    unlinkSync(lock);
+  }
+  writeFileSync(lock,JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
+  return ()=>{try{const value=JSON.parse(readFileSync(lock,'utf8'));if(value.pid===process.pid)unlinkSync(lock);}catch{}};
+}
+export function adOptionsFromEnvironment(environment={}){
+  const configured=Object.keys(environment).some(name=>name.startsWith('ABIT_AD_')&&environment[name]!==undefined);
+  if(!configured)return {ad:undefined,adGoogleMigration:false};
+  if(environment.ABIT_AD_ENABLED!=='1')throw new Error('AD configuration requires ABIT_AD_ENABLED=1');
+  if(environment.ABIT_AD_GOOGLE_MIGRATION!==undefined&&!['0','1'].includes(environment.ABIT_AD_GOOGLE_MIGRATION))throw new Error('Invalid ABIT_AD_GOOGLE_MIGRATION');
+  const ad=validateAdConfiguration({
+    realm:environment.ABIT_AD_REALM,upnSuffix:environment.ABIT_AD_UPN_SUFFIX,
+    dcHostname:environment.ABIT_AD_DC_HOSTNAME,searchBase:environment.ABIT_AD_SEARCH_BASE,
+    domainSid:environment.ABIT_AD_DOMAIN_SID,netbiosDomain:environment.ABIT_AD_NETBIOS_DOMAIN,
+    requiredGroupSids:(environment.ABIT_AD_REQUIRED_GROUP_SIDS||'').split(',').map(value=>value.trim()).filter(Boolean)
+  });
+  return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
+}
+export function createRemotePlatform(options={}){
+  const publicUrl=validatePublicUrl(options.publicUrl||'http://127.0.0.1:3895');
+  const meshBaseUrl=options.meshBaseUrl||'http://127.0.0.1:3896/console/';
+  const runtimeDirectory=path.resolve(options.runtimeDirectory||path.join(process.cwd(),'.runtime','abit-remote'));
+  const pairingRelease=options.devicePairingRelease;
+  if(pairingRelease&&(!pairingRelease.verified||pairingRelease.publicUrl!==publicUrl||path.resolve(pairingRelease.databasePath)!==path.join(runtimeDirectory,'auth.sqlite')))throw new Error('Device pairing release does not match this gateway');
+  if(pairingRelease?.nodeArchiveBytes!==undefined&&!Buffer.isBuffer(pairingRelease.nodeArchiveBytes))throw new Error('Invalid verified Node archive');
+  const nodeArchiveBytes=pairingRelease?.nodeArchiveBytes?Buffer.from(pairingRelease.nodeArchiveBytes):undefined;
+  const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
+  ensurePrivateDirectory(runtimeDirectory);
+  const releaseLock=acquireLock(runtimeDirectory);
+  let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup,staffSessions;
+  const attendedOperators=new Set();
+  let attendedClientBytes;
+  try{
+    if(options.staffOAuth&&options.enableAttendedSupport!==true)throw new Error('Staff sign-in requires attended support');
+    if(options.enableAttendedSupport===true){
+      if(!Array.isArray(options.attendedOperators))throw new Error('Explicit attended-support operator allowlist required');
+      for(const id of options.attendedOperators)attendedOperators.add(id);
+    }
+    auth=options.auth||createRemoteAuth({
+      dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
+      publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,portalPassword:(...args)=>staffSessions.loginPassword(...args),onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      onWorkIdentityEnded:userId=>nativeBridge?.closeOwner(userId).catch(()=>{}),
+      persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
+      devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
+    });
+    if(options.ad&&typeof auth.requireWorkIdentity!=='function')throw new Error('AD directory status verification is required');
+    const requireWorkIdentity=ctx=>typeof auth.requireWorkIdentity==='function'?auth.requireWorkIdentity(ctx):Promise.resolve(null);
+    const authenticateDashboard=async req=>{
+      const ctx=await auth.authenticateDashboard(req);
+      if(!ctx)return null;
+      const status=await requireWorkIdentity(ctx);
+      return status?.expiresAt===undefined?ctx:{...ctx,expiresAt:Math.min(ctx.expiresAt??Infinity,status.expiresAt)};
+    };
+    jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
+    const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
+    const service=new RemoteService({jobs,meshFactory,journalDirectory:options.remoteJournalDirectory});
+    const browserBridge=options.browserBridgeFactory?options.browserBridgeFactory({service,jobs}):new BrowserBridge({service,jobs,remoteRoot:options.remoteBrowserRoot});
+    if(options.pollIntervalMs)service.pollIntervalMs=options.pollIntervalMs;
+    nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
+    const app=express();app.disable('x-powered-by');app.set('trust proxy',options.trustLoopbackProxy===true?'loopback':false);
+    app.use((req,res,next)=>{
+      res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});
+      if(!req.path.startsWith('/console/'))res.set('Cache-Control','no-store');
+      const hostname=String(req.headers.host||'').toLowerCase();
+      const expected=new URL(publicUrl);
+      const permittedHosts=new Set([expected.host.toLowerCase(),...(options.internalHosts||[])]);
+      if(!permittedHosts.has(hostname))return res.status(421).json({error:{code:'HOST_DENIED'}});
+      const publicBrandAsset=['GET','HEAD'].includes(req.method)&&[REMOTE_BRAND.logoPath,...brandIconAliases].includes(req.path);
+      if(req.headers.origin&&req.headers.origin!==publicUrl&&!publicBrandAsset)return res.status(403).json({error:{code:'ORIGIN_DENIED'}});
+      next();
+    });
+    app.get('/health',(_req,res)=>res.json({status:'ok',service:'abit-remote',version:PLATFORM_VERSION}));
+    // The same public asset identifies the website and MCP connection.
+    app.get(REMOTE_BRAND.logoPath,(_req,res)=>res.set({'Cache-Control':'public, max-age=3600','Access-Control-Allow-Origin':'*'}).type('image/png').sendFile(path.join(sourceDirectory,'abit-remote-ar.png')));
+    app.get(brandIconAliases,(_req,res)=>res.set('Access-Control-Allow-Origin','*').redirect(308,REMOTE_BRAND.logoPath));
+    auth.install(app);
+    proxy=createConsoleProxy({publicUrl,meshBaseUrl,authenticate:req=>authenticateDashboard(req),tlsCa:options.tlsCa,websocketDiagnostic:event=>console.log(JSON.stringify(event))});
+    if(options.meshAgentBaseUrl){
+      agentProxy=createAgentProxy({publicUrl,meshAgentBaseUrl:options.meshAgentBaseUrl,tlsCa:options.tlsCa});
+      app.use(async(req,res,next)=>{
+        if(agentProxy.matchesHttp(req)&&!await authenticateDashboard(req))return agentProxy.middleware(req,res,next);
+        next();
+      });
+    }
+    app.use(proxy.middleware);
+    const parseJson=express.json({limit:'8mb',inflate:false});
+    const api=express.Router();
+    api.use(async(req,res,next)=>{
+      try{
+        const ctx=await authenticateDashboard(req);
+        if(!ctx)return res.status(401).json({error:{code:'AUTH_REQUIRED',message:'Sign in to ABiT Remote'}});
+        if(req.headers['x-abit-session']&&req.headers['x-abit-session']!==ctx.sessionId)return res.status(401).json({error:{code:'SESSION_CHANGED',message:'This browser changed accounts. Reload to continue with the selected account.'}});
+        req.abitPrincipal=ctx;next();
+      }catch(error){next(error);}
+    });
+    api.use(parseJson);
+    api.use((req,_res,next)=>{
+      try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
+      catch(error){next(error);}
+    });
+    api.get('/me',(req,res)=>res.json({attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    api.get('/devices',async(req,res)=>res.json(await service.listDevices(req.abitPrincipal)));
+    api.put('/devices/label',async(req,res)=>res.json(await service.setDeviceLabel(req.abitPrincipal,req.body)));
+    api.get('/jobs',(req,res)=>res.json(jobs.list(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    api.get('/jobs/:id',async(req,res)=>res.json(await service.jobStatus(req.abitPrincipal,req.params.id)));
+    api.post('/jobs',async(req,res)=>res.status(202).json(await service.submitShell(req.abitPrincipal,req.body)));
+    api.post('/jobs/:id/cancel',async(req,res)=>res.json(await service.cancelJob(req.abitPrincipal,req.params.id)));
+    api.post('/jobs/:id/reconcile',async(req,res)=>res.json(await service.reconcileJob(req.abitPrincipal,req.params.id)));
+    api.get('/audit',(req,res)=>res.json(jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
+    if(options.enableAttendedSupport===true){
+      const allowedOperators=attendedOperators;
+      if(!allowedOperators.size||[...allowedOperators].some(id=>typeof id!=='string'||!/^user\/[^/]*\/[^/]+$/.test(id)))throw new Error('Explicit attended-support operator allowlist required');
+      if(options.attendedClientSha256!==undefined){
+        const filename=path.join(runtimeDirectory,'ABiT.Remote.Client.exe');
+        const st=lstatSync(filename);
+        if(!/^[a-f0-9]{64}$/.test(options.attendedClientSha256)||!st.isFile()||st.isSymbolicLink()||realpathSync(filename)!==filename||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size<2||st.size>134217728)throw new Error('Invalid private attended client artifact');
+        const bytes=readFileSync(filename);
+        if(bytes.subarray(0,2).toString()!=='MZ'||createHash('sha256').update(bytes).digest('hex')!==options.attendedClientSha256)throw new Error('Attended client artifact hash mismatch');
+        attendedClientBytes=bytes;
+        // Authenticated download only; neither a static path nor an anonymous URL.
+        app.get('/attended/download',async(req,res)=>{
+          const ctx=await authenticateDashboard(req);
+          if(!ctx)return res.status(401).set('Cache-Control','no-store').end();
+          if(!allowedOperators.has(ctx.userId))return res.status(403).set('Cache-Control','no-store').end();
+          res.set({'Cache-Control':'private, no-store','Content-Disposition':'attachment; filename="ABiT.Remote.Client.exe"','X-Content-Type-Options':'nosniff','Content-Type':'application/octet-stream','X-ABit-SHA256':options.attendedClientSha256}).send(attendedClientBytes);
+        });
+      }
+      const registry=new AttendedRegistry({audit:event=>console.log(JSON.stringify(event))});
+      attendedCleanup=setInterval(()=>registry.reap(),1000);attendedCleanup.unref();
+      const operatorPage=async(req,res)=>{
+        const ctx=await authenticateDashboard(req);
+        if(!ctx)return res.redirect(303,'/login?returnTo=%2Fattended');
+        if(!allowedOperators.has(ctx.userId))return res.sendStatus(403);
+        res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+        res.sendFile(path.join(sourceDirectory,'abit-attended-operator.html'));
+      };
+      app.get('/attended',operatorPage);
+      app.get('/assets/attended-operator.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-attended-operator.js')));
+      installAttended({app,api,registry,parseJson:express.json({limit:'1500kb',inflate:false}),allowedOperators});
+      if(options.staffOAuth){
+        // Bounded operational events only. Never log users, cookies, OAuth codes, or tokens.
+        const diagnostic=(stage,outcome)=>{
+          let fd;
+          try{
+            fd=openSync(path.join(runtimeDirectory,'staff-auth-diagnostics.jsonl'),constants.O_WRONLY|constants.O_APPEND|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+            const st=fstatSync(fd);if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.nlink!==1||st.size>=262144)return;
+            if(!/^[a-z-]{1,40}$/.test(stage)||!/^[a-z-]{1,24}$/.test(outcome))return;
+            writeSync(fd,JSON.stringify({at:new Date().toISOString(),stage,outcome})+'\n');
+          }catch{/* Diagnostics failure must never grant access or block valid login. */}finally{if(fd!==undefined)closeSync(fd);}
+        };
+        const provider=options.staffOAuth.provider||createErpStaffProvider({...options.staffOAuth,publicUrl,diagnostic});
+        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid),diagnostic});
+        const staff=express.Router();
+        staff.use(express.urlencoded({limit:'8kb',extended:false}));
+        staffSessions.install(staff);
+        staff.get('/attended',async(req,res)=>{
+          try{await staffSessions.authenticate(req);}catch(e){
+            const unavailable=e?.status===503;
+            return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
+          }
+          res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
+          return res.type('html').send(html);
+        });
+        const staffApi=express.Router();
+        staffApi.use(async(req,res,next)=>{
+          try{const session=await staffSessions.authenticate(req);if(req.method!=='GET')staffSessions.authorizePost(req,session);req.staffSession=session;next();}
+          catch(e){res.status(e.status||403).json({error:{code:e?.status===503?'STAFF_UNAVAILABLE':'STAFF_DENIED'}});}
+        });
+        staffApi.use(express.json({limit:'1500kb',inflate:false}));
+        staffApi.get('/me',(req,res)=>res.json({sessionId:req.staffSession.ctx.sessionId,email:req.staffSession.ctx.email,csrf:req.staffSession.csrf,attendedSupport:true,attendedDownload:!!attendedClientBytes}));
+        for(const [action,invoke] of Object.entries({
+          request:(ctx,b)=>registry.request(ctx,b.id,b.control),
+          select:(ctx,b)=>registry.select(ctx,b.id,b.requestId,b.monitor),
+          status:(ctx,b)=>registry.status(ctx,b.id,b.requestId),
+          input:(ctx,b)=>registry.input(ctx,b.id,b.requestId,b.seq,b.event),
+          stop:(ctx,b)=>registry.stopOperator(ctx,b.id,b.requestId)
+        }))staffApi.post('/attended/'+action,(req,res)=>{try{res.json(invoke(req.staffSession.ctx,req.body));}catch(e){res.status(e.status||500).json({error:{code:e.status?e.code:'INTERNAL_ERROR'}});}});
+        staff.use('/api',staffApi);
+        staff.get('/attended/download',async(req,res)=>{
+          try{await staffSessions.authenticate(req);}catch{return res.sendStatus(403);}
+          if(!attendedClientBytes)return res.sendStatus(404);
+          return res.set({'Cache-Control':'private, no-store','Content-Disposition':'attachment; filename="ABiT.Remote.Client.exe"','X-Content-Type-Options':'nosniff','Content-Type':'application/octet-stream','X-ABit-SHA256':options.attendedClientSha256}).send(attendedClientBytes);
+        });
+        staff.use((_req,res)=>res.sendStatus(404));
+        app.use('/staff',staff);
+      }
+    }
+    app.use('/api',api);
+    app.post('/mcp',async(req,res,next)=>{
+      try{
+        const ctx=await auth.authenticateBearer(req);
+        if(!ctx){res.set('WWW-Authenticate','Bearer resource_metadata="'+publicUrl+'/.well-known/oauth-protected-resource/mcp"');return res.status(401).json({error:'invalid_token'});}
+        req.abitPrincipal=ctx;next();
+      }catch(error){next(error);}
+    },parseJson,async(req,res,next)=>{
+      let mcp,transport;
+      try{
+        const ctx=req.abitPrincipal;
+        mcp=createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,nativeBridge,requireWorkIdentity});
+        transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
+        res.on('close',()=>{transport.close().catch(()=>{});mcp.close().catch(()=>{});});
+        await mcp.connect(transport);
+        await transport.handleRequest(req,res,req.body);
+      }catch(error){if(!res.headersSent)next(error);else res.destroy();}
+    });
+    app.all('/mcp',(_req,res)=>res.set('Allow','POST').status(405).json({error:{code:'METHOD_NOT_ALLOWED'}}));
+    app.get('/assets/app.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-ui.js')));
+    app.get('/assets/connect.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-connect.js')));
+    app.get('/connect',async(req,res)=>{
+      const principal=await authenticateDashboard(req);
+      res.set({'Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
+      res.type('html').send(renderDeviceConnect({publicUrl,principal,enabled:Boolean(pairingRelease&&auth.devicePairing),linuxEnabled:Boolean(pairingRelease?.linuxInstaller&&auth.devicePairing)}));
+    });
+    for(const [route,filename,key] of [
+      ['/install/windows.ps1','abit-connect-windows.ps1','installer'],
+      ['/install/windows-bootstrap.ps1','abit-device-bootstrap.ps1','bootstrapBytes']
+    ])app.get(route,(_req,res)=>{
+      if(!pairingRelease||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
+      res.set('Content-Disposition','attachment; filename="'+filename+'"').type('text/plain').send(pairingRelease[key]);
+    });
+    app.get('/install/linux.sh',(_req,res)=>{
+      if(!pairingRelease?.linuxInstaller||!auth.devicePairing)return res.status(404).json({error:{code:'DEVICE_PAIRING_UNAVAILABLE'}});
+      res.set('Content-Disposition','attachment; filename="abit-connect-linux.sh"').type('text/plain').send(pairingRelease.linuxInstaller);
+    });
+    app.get(WINDOWS_NODE_ARCHIVE.route,(req,res)=>{
+      if(req.originalUrl!==WINDOWS_NODE_ARCHIVE.route||!pairingRelease||!auth.devicePairing||!nodeArchiveBytes)return res.status(404).json({error:{code:'NODE_ARCHIVE_UNAVAILABLE'}});
+      res.set({'Content-Disposition':'attachment; filename="'+WINDOWS_NODE_ARCHIVE.filename+'"','Content-Length':String(nodeArchiveBytes.length)})
+        .type('application/zip').send(nodeArchiveBytes);
+    });
+    app.get('/',async(req,res)=>{
+      if(!await authenticateDashboard(req))return res.redirect(303,'/login');
+      res.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      res.sendFile(path.join(sourceDirectory,'abit-remote-ui.html'));
+    });
+    app.use((_req,res)=>res.status(404).json({error:{code:'NOT_FOUND'}}));
+    app.use((error,_req,res,_next)=>{
+      const code=error?.code,status=error?.status||(
+        ['DEVICE_DENIED','IDENTITY_MISMATCH','CSRF_INVALID'].includes(code)?403:
+        ['NOT_FOUND'].includes(code)?404:
+        ['REQUEST_CONFLICT','TERMINAL_JOB'].includes(code)?409:
+        error?.name==='ZodError'||['INVALID_ARGUMENT','SHELL_MISMATCH'].includes(code)?400:502
+      );
+      res.status(status).json({error:error?.name==='ZodError'?{code:'INVALID_ARGUMENT',message:'Invalid operation parameters'}:publicError(error)});
+    });
+    const server=http.createServer(app);
+    server.on('upgrade',async(req,socket,head)=>{
+      try{
+        if(agentProxy?.matchesUpgrade(req)&&!await authenticateDashboard(req)){await agentProxy.upgrade(req,socket,head);return;}
+        if(!await proxy.upgrade(req,socket,head))socket.destroy();
+      }catch{socket.destroy();}
+    });
+    let closed=false;
+    async function close(){
+      if(closed)return;closed=true;
+      clearInterval(attendedCleanup);staffSessions?.close();proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
+      await new Promise(resolve=>server.listening?server.close(resolve):resolve());
+      await nativeBridge?.close();
+      await service.waitForIdle();
+      auth.close();jobs.close();releaseLock();
+    }
+    return {app,server,service,jobs,auth,publicUrl,close};
+  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+  const host=process.env.ABIT_BIND_HOST||'127.0.0.1',port=Number(process.env.ABIT_PORT||3895);
+  if(!['127.0.0.1','::1','localhost'].includes(host)&&process.env.ABIT_ALLOW_EXTERNAL_BIND!=='true')throw new Error('Use a loopback reverse proxy or explicitly configure ABIT_ALLOW_EXTERNAL_BIND');
+  if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid ABIT_PORT');
+  const publicUrl=process.env.ABIT_PUBLIC_URL||'http://127.0.0.1:'+port;
+  const entra=(process.env.ABIT_ENTRA_TENANT_ID||process.env.ABIT_ENTRA_CLIENT_ID)?{
+    tenantId:process.env.ABIT_ENTRA_TENANT_ID,clientId:process.env.ABIT_ENTRA_CLIENT_ID,
+    requiredGroupIds:(process.env.ABIT_ENTRA_REQUIRED_GROUP_IDS||'').split(',').map(value=>value.trim()).filter(Boolean),
+    upnDomains:(process.env.ABIT_ENTRA_UPN_DOMAINS||'abitcons.com').split(',').map(value=>value.trim()).filter(Boolean)
+  }:undefined;
+  const {ad,adGoogleMigration}=adOptionsFromEnvironment(process.env);
+  const devicePairingRelease=process.env.ABIT_DEVICE_PAIRING_ENABLED==='1'?await loadDevicePairingRelease({
+    publicUrl,runtimeDirectory:process.env.ABIT_RUNTIME_DIR,meshConfigPath:process.env.ABIT_MESH_CONFIG,
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID,entra,ad,adGoogleMigration,meshBaseUrl:process.env.ABIT_MESH_BASE_URL,meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL
+  }):undefined;
+  // Only release automation may create this private manifest; absent means no attended release.
+  const manifestPath=path.join(process.env.ABIT_RUNTIME_DIR||path.join(process.cwd(),'.runtime','abit-remote'),'attended-release.json');
+  let attendedRelease;
+  if(existsSync(manifestPath)){
+    const st=lstatSync(manifestPath);
+    if(!st.isFile()||st.isSymbolicLink()||realpathSync(manifestPath)!==manifestPath||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size>4096)throw new Error('Invalid private attended release manifest');
+    attendedRelease=JSON.parse(readFileSync(manifestPath,'utf8'));
+    if(attendedRelease?.schema!==1||!Array.isArray(attendedRelease.operators)||!attendedRelease.operators.length||!attendedRelease.operators.every(id=>/^user\/console\/~ad:S-[0-9-]+$/.test(id))||! /^[a-f0-9]{64}$/.test(attendedRelease.sha256))throw new Error('Invalid attended release profile');
+  }
+  let staffOAuth;
+  const staffConfigPath=path.join(process.env.ABIT_RUNTIME_DIR||path.join(process.cwd(),'.runtime','abit-remote'),'staff-oauth.json');
+  if(existsSync(staffConfigPath)){
+    const st=lstatSync(staffConfigPath);
+    if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1||realpathSync(staffConfigPath)!==staffConfigPath||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.size>16384)throw new Error('Invalid private staff OAuth configuration');
+    const config=JSON.parse(readFileSync(staffConfigPath,'utf8'));
+    if(config.schema!==1||Object.keys(config).some(k=>!['schema','clientId','clientSecret','approvedUsers'].includes(k)))throw new Error('Invalid staff OAuth profile');
+    staffOAuth={clientId:config.clientId,clientSecret:config.clientSecret,approvedUsers:config.approvedUsers};
+  }
+  const platform=createRemotePlatform({
+    publicUrl,devicePairingRelease,staffOAuth,
+    meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
+    meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
+    enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',
+    googleClientId:process.env.ABIT_GOOGLE_CLIENT_ID||undefined,entra,ad,adGoogleMigration,
+    runtimeDirectory:process.env.ABIT_RUNTIME_DIR,
+    enableAttendedSupport:!!attendedRelease||process.env.ABIT_ENABLE_ATTENDED_SUPPORT==='1',
+    attendedOperators:attendedRelease?attendedRelease.operators:(process.env.ABIT_ATTENDED_OPERATORS?JSON.parse(process.env.ABIT_ATTENDED_OPERATORS):[]),
+    attendedClientSha256:attendedRelease?.sha256||process.env.ABIT_ATTENDED_CLIENT_SHA256||undefined,
+    allowedRedirectUris:process.env.ABIT_OAUTH_REDIRECT_URIS?JSON.parse(process.env.ABIT_OAUTH_REDIRECT_URIS):undefined,
+    internalHosts:process.env.ABIT_INTERNAL_HOSTS?JSON.parse(process.env.ABIT_INTERNAL_HOSTS):[],
+    trustLoopbackProxy:process.env.ABIT_TRUST_LOOPBACK_PROXY==='true',
+    tlsCa:process.env.ABIT_MESH_CA_FILE?readFileSync(process.env.ABIT_MESH_CA_FILE):undefined
+  });
+  platform.server.listen(port,host,()=>console.log(JSON.stringify({event:'gateway.started',version:PLATFORM_VERSION,bind:host,port,publicUrl:platform.publicUrl})));
+  const shutdown=async()=>{
+    const deadline=setTimeout(()=>process.exit(1),35000);deadline.unref();
+    try{await platform.close();clearTimeout(deadline);process.exit(0);}
+    catch(error){console.error(JSON.stringify({event:'gateway.stop_failed',...publicError(error)}));process.exit(1);}
+  };
+  process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
+  platform.server.on('error',async error=>{console.error(JSON.stringify({event:'gateway.failed',...publicError(error)}));await platform.close();process.exit(1);});
+}

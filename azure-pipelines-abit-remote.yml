@@ -1,0 +1,603 @@
+# Dedicated ABiT Remote pipeline. No checkout, clone, package installation or hosted agent.
+# Source is promoted only to the exact requested remote commit in the existing checkout.
+trigger: none
+pr: none
+
+parameters:
+- name: expectedCommit
+  displayName: Exact reviewed Git commit (40 lowercase hex characters)
+  type: string
+  default: ''
+- name: verifyNativeControlCandidate
+  displayName: Test existing checked-out native-control reliability candidate only (no activation)
+  type: boolean
+  default: false
+- name: prelaunchReconcileApproval
+  displayName: Exact approved no-restart reconciliation of two verified never-dispatched jobs
+  type: string
+  default: ''
+- name: deployBranding
+  displayName: Activate reviewed AR branding while retaining current Google sign-in
+  type: boolean
+  default: false
+
+- name: verifyCurrentAd
+  displayName: Verify only while retaining the currently activated AD profile
+  type: boolean
+  default: false
+
+- name: retainedAdPriorCommit
+  displayName: Optional exact currently running commit for read-only retained-AD release inspection
+  type: string
+  default: ''
+- name: retainedAdPriorRun
+  displayName: Optional original successful activation build ID for the running commit
+  type: string
+  default: ''
+
+- name: activateRetainedAdGateway
+  displayName: Activate verified gateway source while retaining current AD/Mesh configuration
+  type: boolean
+  default: false
+- name: retainedAdGatewayApproval
+  displayName: Explicit approval reference for gateway-only rollout
+  type: string
+  default: ''
+
+- name: activateAd
+  displayName: Activate the explicitly approved direct AD transition
+  type: boolean
+  default: false
+- name: rollbackAd
+  displayName: Restore the reviewed configuration from an AD activation receipt
+  type: boolean
+  default: false
+- name: adApprovalReference
+  displayName: Explicit approval reference for AD activation or rollback
+  type: string
+  default: ''
+- name: adReviewedPlanSha256
+  displayName: SHA256 of the exact previously reviewed private AD plan
+  type: string
+  default: ''
+- name: adActivationRunId
+  displayName: Original AD activation build ID (rollback only)
+  type: string
+  default: ''
+
+- name: linuxAccessApproval
+  displayName: Exact approved Linux direct-device grant and service maintenance reference
+  type: string
+  default: ''
+
+- name: dev02AccessApproval
+  displayName: Exact approved DEV-02 direct-device grant and service maintenance reference
+  type: string
+  default: ''
+
+- name: dev02RdpTrustApproval
+  displayName: Exact approved DEV-02 private RDP CA native Mesh maintenance
+  type: string
+  default: ''
+
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+
+jobs:
+- ${{ if eq(parameters.verifyNativeControlCandidate, true) }}:
+  - job: VerifyNativeControlCandidate
+    displayName: Verify checked-out AR native-control candidate without gateway activation
+    timeoutInMinutes: 5
+    steps:
+    - checkout: none
+    - bash: |
+        set -euo pipefail
+        cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+        test "${REQUESTED_DEPLOYMENT,,}" = "false"
+        test "$(git branch --show-current)" = "fix/ar-native-control-read-recovery-20261223"
+        test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+        test -z "$(git status --porcelain --untracked-files=no)"
+        test "$(git ls-remote --heads origin refs/heads/fix/ar-native-control-read-recovery-20261223 | cut -f1)" = "$EXPECTED_COMMIT"
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test node --test tests/abit-native-desktop.test.mjs tests/abit-reconcile-prelaunch-jobs.test.mjs tests/abit-remote-retained-ad-inspect.test.mjs
+        if test -n "$RECONCILE_APPROVAL"; then
+          test "$RECONCILE_APPROVAL" = "chat-20261223-reconcile-two-verified-prelaunch-jobs"
+          /usr/local/bin/node scripts/abit-reconcile-prelaunch-jobs.mjs "$RECONCILE_APPROVAL" "$CI_RUN_ID"
+        fi
+      displayName: Run native-control unit regressions at exact candidate commit
+      env:
+        RECONCILE_APPROVAL: ${{ parameters.prelaunchReconcileApproval }}
+        CI_RUN_ID: $(Build.BuildId)
+        EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+        REQUESTED_DEPLOYMENT: ${{ or(parameters.deployBranding, parameters.activateAd, parameters.rollbackAd, parameters.activateRetainedAdGateway) }}
+- job: VerifyABiTRemote
+  condition: and(succeeded(), eq('${{ parameters.verifyNativeControlCandidate }}', 'False'))
+  displayName: Verify exact source and apply only an explicitly selected release
+  timeoutInMinutes: 30
+  cancelTimeoutInMinutes: 2
+  steps:
+  - checkout: none
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261221-attended-audited-hold') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested private candidate (11323)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11323'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261221-attended-retry-update') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested private update (11325)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11325'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261221-attended-network-retry') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested network retry update (11327)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11327'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261222-window-layout') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested responsive layout candidate (11350)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11350'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261222-desktop-connect') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested desktop connect candidate (11348)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11348'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - ${{ if eq(parameters.retainedAdGatewayApproval, 'chat-20261221-attended-monitor-update') }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: Retrieve exact tested multi-monitor candidate (11330)
+      inputs:
+        buildType: specific
+        project: Common
+        definition: '210'
+        buildVersionToDownload: specific
+        pipelineId: '11330'
+        artifactName: abit-remote-attended-client-candidate
+        targetPath: '$(Pipeline.Workspace)/attended-$(Build.BuildId)'
+  - bash: |
+      set -euo pipefail
+      python3 - <<'PY'
+      import fcntl, hashlib, json, os, re, stat, subprocess, sys
+      from datetime import datetime, timezone
+      from pathlib import Path
+      from urllib.parse import urlparse
+
+      repo = Path('/srv/abit-dev-linux/mcp_server_Development_Dev02')
+      runtime = repo / '.runtime/abit-remote-release'
+      branch = 'feature/abit-remote-platform'
+      expected = os.environ.get('EXPECTED_COMMIT', '')
+      run_id = os.environ.get('CI_RUN_ID', '')
+      deploy = os.environ.get('DEPLOY_BRANDING', '').lower()
+      activate_ad = os.environ.get('ACTIVATE_AD', '').lower()
+      rollback_ad = os.environ.get('ROLLBACK_AD', '').lower()
+      verify_current_ad = os.environ.get('VERIFY_CURRENT_AD', '').lower()
+      retained_prior_commit = os.environ.get('RETAINED_AD_PRIOR_COMMIT', '')
+      retained_prior_run = os.environ.get('RETAINED_AD_PRIOR_RUN', '')
+      release_retained = os.environ.get('ACTIVATE_RETAINED_AD_GATEWAY', '').lower()
+      gateway_approval = os.environ.get('RETAINED_AD_GATEWAY_APPROVAL', '')
+      ad_approval = os.environ.get('AD_APPROVAL_REFERENCE', '')
+      ad_plan_hash = os.environ.get('AD_REVIEWED_PLAN_SHA256', '')
+      ad_activation_run = os.environ.get('AD_ACTIVATION_RUN_ID', '')
+      node = '/usr/local/bin/node'
+      origin = 'https://github.com/ABiT-Consulting/mcp_server_Development_Dev02.git'
+      record = None
+      record_path = None
+      activated = False
+      ad_activated = False
+
+      class GateError(Exception):
+          pass
+
+      def require(ok, code):
+          if not ok:
+              raise GateError(code)
+
+      def run(args, *, check=True, timeout=30, env=None):
+          result = subprocess.run(args, cwd=repo, env=env, capture_output=True, text=True, timeout=timeout)
+          if check:
+              require(result.returncode == 0, 'COMMAND_FAILED_' + args[0].split('/')[-1])
+          return result
+
+      def git(*args, check=True):
+          return run(['git', *args], check=check).stdout.strip()
+
+      def digest(data):
+          return hashlib.sha256(data).hexdigest()
+
+      def file_hash(filename):
+          info = filename.lstat()
+          require(stat.S_ISREG(info.st_mode) and not filename.is_symlink(), 'REGULAR_FILE_REQUIRED')
+          return digest(filename.read_bytes())
+
+      def atomic_record():
+          temporary = Path(str(record_path) + '.' + str(os.getpid()) + '.tmp')
+          descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'w') as stream:
+              json.dump(record, stream, indent=2)
+              stream.write('\n')
+              stream.flush()
+              os.fsync(stream.fileno())
+          os.replace(temporary, record_path)
+
+      def untracked_fingerprints():
+          names = run(['git', 'ls-files', '--others', '--exclude-standard', '-z']).stdout.split('\0')
+          result = {}
+          for name in filter(None, names):
+              target = repo / name
+              if target.is_symlink():
+                  result[name] = {'symlink': digest(os.readlink(target).encode())}
+              else:
+                  result[name] = {'sha256': file_hash(target)}
+          return result
+
+      def ad_action(mode, *, original_run=None):
+          args = [node, 'scripts/abit-ad-activate.mjs', '--' + mode,
+                  '--expected-commit', expected, '--run-id', run_id]
+          if mode != 'prepare':
+              args += ['--approval-reference', ad_approval, '--reviewed-plan-sha256', ad_plan_hash]
+          if original_run is not None:
+              args += ['--activation-run-id', original_run]
+          result = run(args, check=False, timeout=240)
+          require(result.returncode == 0, 'AD_' + mode.upper() + '_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
+          value = json.loads(result.stdout)
+          expected_phase = {'prepare': 'prepared', 'activate': 'activated', 'rollback': 'rolled_back'}[mode]
+          require(isinstance(value, dict) and value.get('phase') == expected_phase, 'AD_RESULT_NOT_CONFIRMED')
+          public_fields = {'phase', 'receiptPath', 'provider', 'health', 'sourceCommit', 'planPath',
+                           'planSha256', 'administratorCommandPath', 'activationRunId', 'runId'}
+          print(json.dumps({key: item for key, item in value.items() if key in public_fields}), flush=True)
+          return value
+      os.umask(0o077)
+      try:
+          linux_access_mode = os.environ.get('LINUX_ACCESS_APPROVAL','')
+          dev02_access_mode = os.environ.get('DEV02_ACCESS_APPROVAL','')
+          if linux_access_mode or dev02_access_mode:
+              require(not (linux_access_mode and dev02_access_mode) and (linux_access_mode == 'chat-20261221-linux-ad-grant-restart-approved' or dev02_access_mode == 'chat-20261222-dev02-ad-grant-restart-approved') and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','DIRECT_ACCESS_APPROVAL_REQUIRED')
+          rdp_trust = os.environ.get('DEV02_RDP_TRUST_APPROVAL','')
+          if rdp_trust:
+              require(rdp_trust == 'chat-20261223-dev02-rdp-private-ca-mesh-restart-approved' and not linux_access_mode and not dev02_access_mode and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and not retained_prior_run and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','DEV02_RDP_TRUST_APPROVAL_REQUIRED')
+          require(release_retained in ('true','false'), 'GATEWAY_RELEASE_PARAMETER_INVALID')
+          if release_retained == 'true':
+              require(verify_current_ad == 'true' and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false'
+                      and retained_prior_commit and retained_prior_run
+                      and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{5,127}', gateway_approval) is not None,
+                      'RETAINED_GATEWAY_APPROVAL_REQUIRED')
+          else:
+              require(gateway_approval == '', 'UNUSED_GATEWAY_APPROVAL')
+          require(re.fullmatch('[a-f0-9]{40}', expected) is not None, 'EXACT_REVIEWED_COMMIT_REQUIRED')
+          require(re.fullmatch('[0-9]{1,16}', run_id) is not None, 'BUILD_ID_REQUIRED')
+          require(deploy in ('true', 'false'), 'DEPLOY_PARAMETER_INVALID')
+          require(activate_ad in ('true', 'false') and rollback_ad in ('true', 'false') and
+                  verify_current_ad in ('true', 'false'), 'AD_PARAMETER_INVALID')
+          require(sum(value == 'true' for value in (deploy, activate_ad, rollback_ad, verify_current_ad)) <= 1, 'RELEASE_MODES_CONFLICT')
+          if retained_prior_commit or retained_prior_run:
+              require(verify_current_ad == 'true' and
+                      re.fullmatch('[a-f0-9]{40}', retained_prior_commit) is not None and retained_prior_commit != expected and
+                      re.fullmatch('[0-9]{1,16}', retained_prior_run) is not None and retained_prior_run != run_id,
+                      'CURRENT_AD_INSPECTION_REQUIRES_EXACT_PRIOR_RELEASE')
+          if activate_ad == 'true' or rollback_ad == 'true':
+              require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{5,127}', ad_approval) is not None, 'EXPLICIT_AD_APPROVAL_REQUIRED')
+              require(re.fullmatch('[a-f0-9]{64}', ad_plan_hash) is not None, 'REVIEWED_AD_PLAN_HASH_REQUIRED')
+          else:
+              require(ad_approval == '' and ad_plan_hash == '', 'UNUSED_AD_APPROVAL_FIELDS')
+          if rollback_ad == 'true':
+              require(re.fullmatch('[0-9]{1,16}', ad_activation_run) is not None, 'ORIGINAL_ACTIVATION_ID_REQUIRED')
+          else:
+              require(ad_activation_run == '', 'UNUSED_ACTIVATION_ID')
+          require(run(['id', '-un']).stdout.strip() == 'jimran@abitcons.com', 'EXECUTION_IDENTITY_MISMATCH')
+          require(repo.resolve() == repo and runtime.resolve() == runtime, 'CANONICAL_PATH_REQUIRED')
+          info = runtime.lstat()
+          require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0, 'PRIVATE_RUNTIME_REQUIRED')
+
+          lock_fd = os.open(runtime / 'ar-ci.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+          lock_info = os.fstat(lock_fd)
+          require(stat.S_ISREG(lock_info.st_mode) and lock_info.st_uid == os.getuid() and stat.S_IMODE(lock_info.st_mode) & 0o077 == 0, 'CI_LOCK_INVALID')
+          fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+          require(git('rev-parse', '--show-toplevel') == str(repo), 'REPOSITORY_ROOT_MISMATCH')
+          require(git('remote', 'get-url', 'origin') == origin, 'REMOTE_MISMATCH')
+          require(git('branch', '--show-current') == branch, 'BRANCH_MISMATCH')
+          require(git('status', '--porcelain', '--untracked-files=no') == '', 'TRACKED_SOURCE_DIRTY')
+          source_before = git('rev-parse', 'HEAD')
+          if rollback_ad == 'true':
+              require(source_before == expected, 'ROLLBACK_MUST_NOT_PROMOTE_SOURCE')
+          lock_hash = file_hash(repo / 'package-lock.json')
+          unrelated_before = untracked_fingerprints()
+          require(git('ls-files', '--', '.runtime', 'node_modules') == '', 'RUNTIME_OR_DEPENDENCIES_TRACKED')
+
+          # Fetch only this repository/branch. No reset, clean, checkout or package installation.
+          git('fetch', '--no-tags', 'origin', 'refs/heads/' + branch + ':refs/remotes/origin/' + branch)
+          remote_head = git('rev-parse', 'refs/remotes/origin/' + branch)
+          if rollback_ad == 'true':
+              # The original same-commit verified CI and activation receipt are the rollback authority.
+              # A partially changed runtime cannot pass the normal Google-only baseline.
+              require(run(['git', 'merge-base', '--is-ancestor', expected, remote_head], check=False).returncode == 0,
+                      'ROLLBACK_SOURCE_NOT_RETAINED_IN_REMOTE_HISTORY')
+              ad_action('rollback', original_run=ad_activation_run)
+              require(git('rev-parse', 'HEAD') == expected and git('status', '--porcelain', '--untracked-files=no') == '',
+                      'ROLLBACK_SOURCE_CHANGED')
+              require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+              print(json.dumps({'status': 'completed', 'commit': expected, 'adRolledBack': True}), flush=True)
+              sys.exit(0)
+          require(remote_head == expected, 'REQUESTED_COMMIT_IS_NOT_REMOTE_HEAD')
+          require(run(['git', 'merge-base', '--is-ancestor', source_before, expected], check=False).returncode == 0, 'NON_FAST_FORWARD_SOURCE')
+          require(git('ls-tree', '-r', '--name-only', expected, '--', '.runtime', 'node_modules') == '', 'TARGET_TRACKS_PRIVATE_RUNTIME')
+          require(run(['git', 'diff', '--quiet', source_before, expected, '--', 'package-lock.json'], check=False).returncode == 0, 'DEPENDENCY_REINSTALL_NOT_AUTHORIZED')
+          current_package = json.loads((repo / 'package.json').read_text())
+          next_package = json.loads(git('show', expected + ':package.json'))
+          for field in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'engines'):
+              require(current_package.get(field) == next_package.get(field), 'DEPENDENCY_MANIFEST_CHANGED')
+          git('merge', '--ff-only', '--no-edit', expected)
+          require(git('rev-parse', 'HEAD') == expected and git('status', '--porcelain', '--untracked-files=no') == '', 'EXACT_CLEAN_HEAD_REQUIRED')
+          require(file_hash(repo / 'package-lock.json') == lock_hash, 'PACKAGE_LOCK_CHANGED')
+          require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+
+          capture_name = 'captureCurrentAdCIBaseline' if verify_current_ad == 'true' else 'captureCIBaseline'
+          capture = ("import {" + capture_name + "} from './scripts/abit-remote-activate.mjs';"
+                     "process.stdout.write(JSON.stringify(" + capture_name + "(process.env.EXPECTED_COMMIT)));")
+          baseline = json.loads(run([node, '--input-type=module', '-e', capture]).stdout)
+          tests = baseline['testFiles']
+          stem = run_id + '-' + expected[:12]
+          record_path = runtime / ('ar-ci-' + stem + '.json')
+          tap_path = runtime / ('ar-ci-' + stem + '.tap')
+          require(not record_path.exists() and not tap_path.exists(), 'CI_EVIDENCE_ALREADY_EXISTS')
+          record = {
+              'schema': 1, 'phase': 'preparing_browser', 'runId': run_id, 'commit': expected,
+              'sourceBefore': source_before, 'remoteHeadVerified': remote_head,
+              'rollbackCommitRetainedInRemoteHistory': True,
+              'startedAt': datetime.now(timezone.utc).isoformat(),
+              'testFiles': tests, 'baseline': baseline, 'deployBrandingRequested': deploy == 'true',
+              'activateAdRequested': activate_ad == 'true',
+              'verifyCurrentAdRequested': verify_current_ad == 'true',
+              'retainedGatewayActivationRequested': release_retained == 'true', 'retainedGatewayApproval': gateway_approval,
+              'unrelatedUntrackedFilesPreserved': True
+          }
+          if gateway_approval in ('chat-20261221-attended-audited-hold','chat-20261221-attended-retry-update','chat-20261221-attended-network-retry','chat-20261221-attended-monitor-update','chat-20261222-desktop-connect','chat-20261222-window-layout'):
+              artifact = Path(os.environ['ATTENDED_ARTIFACT_PATH'])
+              exe = artifact / 'ABiT.Remote.Client.exe'
+              sha = (artifact / 'SHA256SUMS').read_text().strip()
+              match = re.fullmatch(r'([a-f0-9]{64})  ABiT.Remote.Client.exe', sha)
+              require(match and exe.stat().st_size <= 134217728 and file_hash(exe) == match[1], 'ATTENDED_ARTIFACT_HASH_MISMATCH')
+              record['attendedArtifact'] = {'run':{'chat-20261221-attended-audited-hold':'11323','chat-20261221-attended-retry-update':'11325','chat-20261221-attended-network-retry':'11327','chat-20261221-attended-monitor-update':'11330','chat-20261222-desktop-connect':'11348','chat-20261222-window-layout':'11350'}[gateway_approval],'sha256':match[1],'bytes':exe.stat().st_size}
+          descriptor = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          os.close(descriptor)
+          atomic_record()
+
+          allowed = {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ', 'PLAYWRIGHT_BROWSERS_PATH'}
+          test_environment = {k: v for k, v in os.environ.items() if k in allowed or k.startswith('LC_')}
+          test_environment['ABIT_RUN_NATIVE_INTEGRATION'] = '0'
+          test_environment['NODE_ENV'] = 'test'
+          browser_cache = Path('/srv/abit-dev-linux/.cache/ms-playwright')
+          require(os.environ.get('PLAYWRIGHT_BROWSERS_PATH') == str(browser_cache), 'EXPLICIT_BROWSER_CACHE_REQUIRED')
+          require(browser_cache.resolve() == browser_cache and browser_cache.is_dir(), 'EXISTING_BROWSER_CACHE_REQUIRED')
+          require(os.access(browser_cache, os.W_OK | os.X_OK), 'BROWSER_CACHE_NOT_WRITABLE')
+          capacity = os.statvfs(browser_cache)
+          available_bytes = capacity.f_bavail * capacity.f_frsize
+          require(available_bytes >= 2 * 1024 ** 3, 'BROWSER_DOWNLOAD_CAPACITY_REQUIRED')
+          test_environment['PLAYWRIGHT_BROWSERS_PATH'] = str(browser_cache)
+          install_environment = dict(test_environment)
+          install_environment['PLAYWRIGHT_SKIP_BROWSER_GC'] = '1'
+          browser_metadata = [
+              'node_modules/playwright/package.json', 'node_modules/playwright/cli.js',
+              'node_modules/playwright-core/package.json', 'node_modules/playwright-core/browsers.json'
+          ]
+          browser_metadata_before = {name: file_hash(repo / name) for name in browser_metadata}
+          manifest = json.loads((repo / 'node_modules/playwright-core/browsers.json').read_text())
+          selected_browsers = [entry for entry in manifest['browsers']
+                              if entry['name'] in ('chromium', 'chromium-headless-shell', 'ffmpeg')]
+          require(len(selected_browsers) == 3, 'PINNED_BROWSER_MANIFEST_INVALID')
+          plan = run([node, 'node_modules/playwright/cli.js', 'install', '--dry-run', 'chromium'],
+                     timeout=30, env=install_environment).stdout
+          locations = re.findall(r'^  Install location:\s+(.+)$', plan, re.M)
+          urls = re.findall(r'^  Download (?:url|fallback [0-9]+):\s+(.+)$', plan, re.M)
+          require(len(locations) == 3 and len(set(locations)) == 3, 'BROWSER_INSTALL_PLAN_INVALID')
+          require(all(Path(item).resolve().parent == browser_cache for item in locations), 'BROWSER_INSTALL_PATH_MISMATCH')
+          official_hosts = {'cdn.playwright.dev', 'playwright.download.prss.microsoft.com'}
+          require(len(urls) >= 3 and all(urlparse(item).scheme == 'https' and
+                  urlparse(item).hostname in official_hosts and not urlparse(item).username and
+                  not urlparse(item).password for item in urls), 'OFFICIAL_BROWSER_DOWNLOAD_REQUIRED')
+          browser_log = runtime / ('ar-browser-install-' + stem + '.log')
+          record['browserRuntime'] = {
+              'cache': str(browser_cache), 'availableBytesBefore': available_bytes,
+              'playwrightVersion': json.loads((repo / 'node_modules/playwright/package.json').read_text())['version'],
+              'manifestSHA256': browser_metadata_before['node_modules/playwright-core/browsers.json'],
+              'metadataHashesBefore': browser_metadata_before, 'officialPlanSHA256': digest(plan.encode()),
+              'selectedBrowsers': selected_browsers, 'privateInstallLog': str(browser_log),
+              'garbageCollectionDisabled': True
+          }
+          atomic_record()
+          descriptor = os.open(browser_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'wb') as output:
+              installed = subprocess.run([node, 'node_modules/playwright/cli.js', 'install', 'chromium'],
+                                         cwd=repo, env=install_environment, stdout=output,
+                                         stderr=subprocess.STDOUT, timeout=600)
+              output.flush()
+              os.fsync(output.fileno())
+          record['browserRuntime']['installExitCode'] = installed.returncode
+          record['browserRuntime']['installLogSHA256'] = file_hash(browser_log)
+          atomic_record()
+          require(installed.returncode == 0, 'PINNED_BROWSER_INSTALL_FAILED')
+          require({name: file_hash(repo / name) for name in browser_metadata} == browser_metadata_before, 'BROWSER_PACKAGE_METADATA_CHANGED')
+          require(all(Path(item).is_dir() and not Path(item).is_symlink() for item in locations), 'PINNED_BROWSER_INSTALL_INCOMPLETE')
+          browser_probe = "import{chromium}from'playwright';const browser=await chromium.launch({headless:true});try{process.stdout.write(JSON.stringify({version:browser.version(),executable:chromium.executablePath()}));}finally{await browser.close();}"
+          browser_runtime = json.loads(run([node, '--input-type=module', '-e', browser_probe],
+                                           timeout=30, env=test_environment).stdout)
+          chromium_manifest = next(entry for entry in selected_browsers if entry['name'] == 'chromium')
+          require(browser_runtime['version'] == chromium_manifest['browserVersion'], 'PINNED_BROWSER_VERSION_MISMATCH')
+          require(browser_cache in Path(browser_runtime['executable']).resolve().parents, 'BROWSER_EXECUTABLE_PATH_MISMATCH')
+          record['browserRuntime']['verifiedVersion'] = browser_runtime['version']
+          record['browserRuntime']['executableSHA256'] = file_hash(Path(browser_runtime['executable']))
+          record['browserRuntime']['metadataUnchanged'] = True
+          record['phase'] = 'testing'
+          atomic_record()
+          descriptor = os.open(tap_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(descriptor, 'wb') as output:
+              result = subprocess.run([node, '--test', '--test-concurrency=1', '--test-reporter=tap', *tests],
+                                      cwd=repo, env=test_environment, stdout=output, stderr=subprocess.STDOUT, timeout=900)
+              output.flush()
+              os.fsync(output.fileno())
+          record['testExitCode'] = result.returncode
+          record['tapSHA256'] = file_hash(tap_path)
+          text = tap_path.read_text(errors='replace')
+          summary = {name: int(re.findall(r'^# ' + name + r' ([0-9]+)$', text, re.M)[-1])
+                     for name in ('tests', 'pass', 'fail', 'skipped')
+                     if re.findall(r'^# ' + name + r' ([0-9]+)$', text, re.M)}
+          record['testSummary'] = summary
+          record['phase'] = 'tests_finished'
+          atomic_record()
+          require(result.returncode == 0 and summary.get('tests', 0) > 0 and summary.get('pass', 0) > 0 and summary.get('fail') == 0, 'FOCUSED_TESTS_FAILED')
+          require(json.loads(run([node, '--input-type=module', '-e', capture]).stdout) == baseline, 'PROTECTED_STATE_CHANGED_BY_TESTS')
+          require(untracked_fingerprints() == unrelated_before, 'UNRELATED_SOURCE_CHANGED')
+          record['phase'] = 'verified'
+          record['verifiedAt'] = datetime.now(timezone.utc).isoformat()
+          atomic_record()
+          print(json.dumps({'stage': 'verified', 'commit': expected, 'summary': summary, 'privateEvidence': str(record_path)}), flush=True)
+
+          # Current-AD verification cannot prepare, activate, roll back, or operate services.
+          # The original Google release path retains its existing explicit preparation gates.
+          if retained_prior_commit:
+              inspection = run([node, 'scripts/abit-remote-retained-ad-inspect.mjs', expected, run_id,
+                                retained_prior_commit, retained_prior_run], check=False, timeout=150)
+              if inspection.returncode != 0:
+                  try:
+                      failure = json.loads(inspection.stderr.strip().splitlines()[-1]).get('code', '')
+                  except (ValueError, AttributeError, IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'RETAINED_AD_INSPECTION_FAILED')
+              observed = json.loads(inspection.stdout)
+              require(observed.get('status') == 'read_only_release_preflight_passed' and
+                      observed.get('candidate') == expected and observed.get('ciRun') == run_id and
+                      observed.get('rollbackSource') == retained_prior_commit and observed.get('priorActivationRun') == retained_prior_run and
+                      observed.get('activationPermitted') is False and observed.get('activationAttempted') is False,
+                      'RETAINED_AD_INSPECTION_RESULT_INVALID')
+              record['retainedAdInspection'] = observed
+              atomic_record()
+              print(json.dumps(observed),flush=True)
+          if verify_current_ad != 'true':
+              ad_action('prepare')
+          if activate_ad == 'true':
+              ad_action('activate')
+              ad_activated = True
+          if deploy == 'true':
+              # The helper has its own one-attempt activation receipt and never retries a restart.
+              result = run([node, 'scripts/abit-remote-activate.mjs', '--expected-commit', expected, '--run-id', run_id], check=False, timeout=180)
+              if result.stdout.strip():
+                  print(result.stdout.strip(), flush=True)
+              require(result.returncode == 0, 'ACTIVATION_NOT_VERIFIED_INSPECT_PRIVATE_RECEIPT')
+              activated = True
+          print(json.dumps({'status': 'completed', 'commit': expected, 'brandingActivated': activated,
+                            'adActivated': ad_activated, 'verifyCurrentAd': verify_current_ad == 'true',
+                            'provider': 'ad-with-existing-google-transition' if ad_activated else baseline['provider']}), flush=True)
+          if release_retained == 'true':
+              rollout = run([node, 'scripts/abit-remote-retained-ad-inspect.mjs', expected, run_id,
+                             retained_prior_commit, retained_prior_run, '--activate-gateway', gateway_approval],
+                            check=False, timeout=240)
+              if rollout.stdout.strip():
+                  print(rollout.stdout.strip(), flush=True)
+              if rollout.returncode != 0:
+                  try:
+                      failure = json.loads(rollout.stderr.strip().splitlines()[-1]).get('code', '')
+                  except (ValueError, AttributeError, IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'RETAINED_GATEWAY_ACTIVATION_NOT_VERIFIED')
+              outcome = json.loads(rollout.stdout)
+              require(outcome.get('phase') == 'verified' and outcome.get('candidate') == expected,
+                      'RETAINED_GATEWAY_ACTIVATION_RESULT_INVALID')
+              record['retainedGatewayActivation'] = outcome
+              atomic_record()
+          linux_access = os.environ.get('LINUX_ACCESS_APPROVAL','')
+          dev02_access = os.environ.get('DEV02_ACCESS_APPROVAL','')
+          if linux_access or dev02_access:
+              require(not (linux_access and dev02_access) and (linux_access == 'chat-20261221-linux-ad-grant-restart-approved' or dev02_access == 'chat-20261222-dev02-ad-grant-restart-approved') and verify_current_ad == 'true' and release_retained == 'false' and not retained_prior_commit and deploy == 'false' and activate_ad == 'false' and rollback_ad == 'false','DIRECT_ACCESS_APPROVAL_REQUIRED')
+              result = subprocess.run(['python3','scripts/abit-linux-access-maintenance.py',expected,run_id,linux_access or dev02_access,str(lock_fd)],cwd=repo,capture_output=True,text=True,timeout=900,pass_fds=(lock_fd,))
+              if result.stdout.strip():
+                  print(result.stdout.strip(),flush=True)
+              if result.returncode != 0:
+                  try:
+                      failure = json.loads(result.stderr.strip().splitlines()[-1]).get('code','')
+                  except (ValueError,AttributeError,IndexError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'LINUX_ACCESS_NOT_VERIFIED')
+              outcome = json.loads(result.stdout.strip().splitlines()[-1])
+              require(outcome.get('phase') == 'verified' and outcome.get('servicesRestored') is True,'LINUX_ACCESS_NOT_VERIFIED')
+              record['linuxAccessGrant' if linux_access else 'dev02AccessGrant'] = outcome
+              atomic_record()
+
+          if rdp_trust:
+              result = subprocess.run(['python3','scripts/abit-dev02-rdp-trust-maintenance.py',expected,run_id,rdp_trust,str(lock_fd)],cwd=repo,capture_output=True,text=True,timeout=900,pass_fds=(lock_fd,))
+              if result.stdout.strip(): print(result.stdout.strip(),flush=True)
+              if result.returncode != 0:
+                  try:
+                      failure = json.loads(result.stderr.strip().splitlines()[-1]).get('code','')
+                  except (ValueError,IndexError,AttributeError):
+                      failure = ''
+                  raise GateError(failure if isinstance(failure,str) and re.fullmatch('[A-Z0-9_]{3,100}',failure) else 'DEV02_RDP_TRUST_NOT_VERIFIED')
+              outcome = json.loads(result.stdout.strip().splitlines()[-1])
+              require(outcome.get('phase') == 'verified' and outcome.get('candidate') == expected and outcome.get('scope') == 'DEV-02' and outcome.get('servicesRestored') is True,'DEV02_RDP_TRUST_NOT_VERIFIED')
+              record['dev02RdpTrustActivation'] = outcome
+              atomic_record()
+
+      except Exception as error:
+          code = str(error) if isinstance(error, GateError) else type(error).__name__
+          if record is not None:
+              record['pipelineFailureCode'] = code
+              record['pipelineFailureAt'] = datetime.now(timezone.utc).isoformat()
+              if record.get('phase') != 'verified':
+                  record['phase'] = 'failed'
+              try:
+                  atomic_record()
+              except Exception:
+                  pass
+          print(json.dumps({'status': 'not_verified', 'code': code, 'note': 'Inspect private CI/activation evidence. No source reset or automatic activation retry was performed; inspect the receipt for any attempted runtime changes.'}), file=sys.stderr)
+          sys.exit(1)
+      PY
+    env:
+      EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+      DEPLOY_BRANDING: ${{ parameters.deployBranding }}
+      ACTIVATE_AD: ${{ parameters.activateAd }}
+      ROLLBACK_AD: ${{ parameters.rollbackAd }}
+      VERIFY_CURRENT_AD: ${{ parameters.verifyCurrentAd }}
+      RETAINED_AD_PRIOR_COMMIT: ${{ parameters.retainedAdPriorCommit }}
+      RETAINED_AD_PRIOR_RUN: ${{ parameters.retainedAdPriorRun }}
+      ACTIVATE_RETAINED_AD_GATEWAY: ${{ parameters.activateRetainedAdGateway }}
+      RETAINED_AD_GATEWAY_APPROVAL: ${{ parameters.retainedAdGatewayApproval }}
+      AD_APPROVAL_REFERENCE: ${{ parameters.adApprovalReference }}
+      AD_REVIEWED_PLAN_SHA256: ${{ parameters.adReviewedPlanSha256 }}
+      AD_ACTIVATION_RUN_ID: ${{ parameters.adActivationRunId }}
+      LINUX_ACCESS_APPROVAL: ${{ parameters.linuxAccessApproval }}
+      DEV02_ACCESS_APPROVAL: ${{ parameters.dev02AccessApproval }}
+      DEV02_RDP_TRUST_APPROVAL: ${{ parameters.dev02RdpTrustApproval }}
+      ATTENDED_ARTIFACT_PATH: $(Pipeline.Workspace)/attended-$(Build.BuildId)
+      CI_RUN_ID: $(Build.BuildId)
+      GIT_TERMINAL_PROMPT: '0'
+      PLAYWRIGHT_BROWSERS_PATH: /srv/abit-dev-linux/.cache/ms-playwright
+    displayName: Verify and optionally activate the reviewed commit

@@ -296,3 +296,51 @@ test('only exact approved Linux acceptance job can close on fresh missing receip
  for(const patch of [{jobId:'other'},{kind:'file_write'},{result:{}},{result:{originalCommandDispatchAttempted:true}}])assert.equal(approvedLinuxPrelaunchMissing(ctx,{...job,...patch},parameters,result),false);
  assert.equal(approvedLinuxPrelaunchMissing({userId:'other'},job,parameters,result),false);
 });
+
+function rdpFixture() {
+  const f=fixture({staged:true});
+  f.ctx.userId='user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117';
+  f.devices[0]._id='node/console/mkuXKXSggqQa1G0zZq9yW3NzFWVPfQQM4ULd@23@284gYvbNdkp1wRbN5g3aiiu1';
+  const factory=f.service.envelopeFactory;
+  f.service.envelopeFactory=p=>({...factory(p),requestHash:'a'.repeat(64)});
+  return f;
+}
+function missingReceipt(id) {
+  return {jobId:id,schema:1,requestHash:'a'.repeat(64),status:'outcome_unknown',code:'NOT_FOUND',
+    replayed:false,output:'',outputTruncated:false,exitCode:null,startedAt:null,finishedAt:null,
+    receiptPath:path.win32.join(String.raw`C:\Windows\system32\config\systemprofile\.abit-remote\jobs`,id+'.json')};
+}
+for(const patch of [null,{code:'NO_RESULT'},{startedAt:'date'},{receiptPath:'other'},{jobId:'different'},{requestHash:'b'.repeat(64)},{replayed:true}]) {
+  test('RDP-FBR staging inspection '+JSON.stringify(patch),async()=>{
+    const f=rdpFixture();
+    try {
+      f.onPrepare=(_,id)=>{
+        f.records.set(id,{...missingReceipt(id),...patch});
+        return {status:'outcome_unknown',code:'NO_RESULT'};
+      };
+      const job=await f.submit('rdp-staging-loss');
+      await f.service.waitForIdle();
+      const result=f.jobs.get(f.ctx.userId,job.jobId);
+      assert.equal(result.state,patch?'outcome_unknown':'rejected');
+      if(!patch)assert.equal(result.result.code,'VERIFIED_NEVER_DISPATCHED');
+      assert.deepEqual(f.operations,['prepare:'+job.jobId,'status:'+job.jobId]);
+      assert.equal((await f.submit('rdp-staging-loss')).jobId,job.jobId);
+      f.onPrepare=undefined;
+      f.onLaunch=()=>({status:'completed',code:'OK',exitCode:0,output:''});
+      const next=await f.submit('rdp-fresh-check');
+      await f.service.waitForIdle();
+      assert.deepEqual(f.launches,patch?[]:[next.jobId]);
+      assert.equal(f.jobs.get(f.ctx.userId,next.jobId).result.code,patch?'DEVICE_UNCERTAIN':'OK');
+    } finally {await f.close();}
+  });
+}
+test('RDP-FBR launch uncertainty remains blocked even with matching missing receipt',async()=>{
+  const f=rdpFixture();
+  try {
+    f.onLaunch=(_,id)=>{f.records.set(id,missingReceipt(id));throw Object.assign(new Error('lost'),{code:'OUTCOME_UNKNOWN'});};
+    const j=await f.submit('rdp-launch-loss');
+    await f.service.waitForIdle();
+    assert.equal((await f.service.reconcileJob(f.ctx,j.jobId)).state,'outcome_unknown');
+    assert.deepEqual(f.launches,[j.jobId]);
+  } finally {await f.close();}
+});

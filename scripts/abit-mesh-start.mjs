@@ -369,7 +369,9 @@ export async function launchMesh(plan, { spawnImpl = spawn, parent = process, pl
   else if (plan.entraOidc) await verifyEntraOidcEntry(plan.meshEntry, entraOidcVerifier);
   else if (plan.googleOidc) await verifyGoogleOidcEntry(plan.meshEntry, oidcVerifier);
   if (plan.deviceAdmissionDatabase) await verifyDeviceAdmissionEntry(plan.meshEntry, plan.deviceAdmissionDatabase, admissionVerifier, admissionRegistryVerifier);
-  const args = ['--disable-proto=delete', plan.meshEntry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
+  const entry = plan.adAuth && plan.deviceAdmissionDatabase && plan.publicUrl === 'https://mcp.abit.ai'
+    ? path.join(repository, 'src', 'abit-company-inventory.cjs') : plan.meshEntry;
+  const args = ['--disable-proto=delete', entry, '--datapath', plan.dataPath, '--launch', String(parent.pid)];
   return new Promise((resolve, reject) => {
     let child;
     try { child = spawnImpl(process.execPath, args, { cwd: plan.dataPath, stdio: ['pipe', 'inherit', 'inherit'], windowsHide: true }); }

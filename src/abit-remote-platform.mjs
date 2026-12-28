@@ -19,7 +19,8 @@ import {AttendedRegistry,installAttended} from './abit-attended-support.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
 import {REMOTE_BRAND} from './abit-remote-brand.mjs';
-import {validateAdConfiguration} from './abit-ad-profile.mjs';
+import companyInventory from './abit-company-inventory.cjs';
+import {isAdNativeIdentity,validateAdConfiguration} from './abit-ad-profile.mjs';
 import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
@@ -168,7 +169,13 @@ export function createRemotePlatform(options={}){
       catch(error){next(error);}
     });
     api.get('/me',(req,res)=>res.json({attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
-    api.get('/devices',async(req,res)=>res.json(await service.listDevices(req.abitPrincipal)));
+    api.get('/devices',async(req,res)=>{
+      const ctx=req.abitPrincipal;
+      const own=await service.listDevices(ctx);
+      const shared=options.companyInventory===true && options.ad &&
+        isAdNativeIdentity({_id:ctx.userId,email:ctx.email},options.ad);
+      res.json(shared ? companyInventory.merge(runtimeDirectory,own) : own);
+    });
     api.put('/devices/label',async(req,res)=>res.json(await service.setDeviceLabel(req.abitPrincipal,req.body)));
     api.get('/jobs',(req,res)=>res.json(jobs.list(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     api.get('/jobs/:id',async(req,res)=>res.json(await service.jobStatus(req.abitPrincipal,req.params.id)));
@@ -377,7 +384,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     staffOAuth={clientId:config.clientId,clientSecret:config.clientSecret,approvedUsers:config.approvedUsers};
   }
   const platform=createRemotePlatform({
-    publicUrl,devicePairingRelease,staffOAuth,
+    publicUrl,devicePairingRelease,staffOAuth,companyInventory:publicUrl==='https://mcp.abit.ai' && !!devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',

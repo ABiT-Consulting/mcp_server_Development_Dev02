@@ -340,3 +340,17 @@ test('server onboarding command copies correctly and remains usable on a narrow 
   await assertFits(page);
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
 });
+
+test('shared devices show status without command, edit or console controls in either layout',async t=>{
+  const shared={deviceId:'node/test/shared',name:'Company server',online:true,inventoryOnly:true,capabilities:{commands:false,files:false}};
+  const {page,fixture}=await scenario(t,{devices:[shared,devices[0]]});
+  for(const selector of ['#deviceRows tr','#deviceCards .device-card']){
+    if(selector.includes('Cards'))await page.locator('#cardLayout').click();
+    const card=page.locator(selector).filter({hasText:'Company server'});
+    assert.equal(await card.isVisible(),true);
+    assert.match(await card.innerText(),/View only/);
+    assert.equal(await card.locator('button:visible,a:visible').count(),0);
+    assert.equal(await page.locator(selector).filter({hasText:devices[0].name}).locator('[data-action="command"]').isVisible(),true);
+  }
+  assert.deepEqual(fixture.errors,[]);
+});

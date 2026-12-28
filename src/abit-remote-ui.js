@@ -126,10 +126,16 @@
     alias.title = references.join(', ');
     const labelButton = node.querySelector('[data-action="device-label"]');
     labelButton.dataset.deviceId = plain(device.deviceId);
-    labelButton.disabled = !state.me;
+    labelButton.disabled = !state.me || device.inventoryOnly === true;
+    if (device.inventoryOnly === true) {
+      labelButton.hidden = true;
+      node.querySelector('a[href="/console/"]').hidden = true;
+      text(node.querySelector('[data-field="friendly-name"]'), 'View only');
+    }
     labelButton.setAttribute('aria-label', 'Edit label for ' + plain(device.name, 'this device'));
     const command = node.querySelector('[data-action="command"]');
     command.dataset.deviceId = plain(device.deviceId);
+    command.hidden = device.inventoryOnly === true;
     command.disabled = !state.me || !canCommand(device);
     command.title = !online(device) ? 'Device is offline' : canCommand(device) ? 'Run a command on ' + plain(device.name, 'this device') : 'Command capability is not reported';
     node.querySelector('a[href="/console/"]').title = 'Open the console to check session availability for ' + plain(device.name, 'this device');

@@ -541,3 +541,43 @@ test('private attended client download is opt-in, exact-account scoped and hash 
   try{assert.equal((await fetch(disabled.publicUrl+'/attended/download',{headers:{'x-test-account':'alice'}})).status,404);}
   finally{await disabled.close();}
 });
+
+import company from '../src/abit-company-inventory.cjs';
+test('AD dashboard shares inventory only and retains private actions, names and labels',async()=>{
+  const ad=adOptionsFromEnvironment(adEnvironmentFixture).ad;
+  const f=await fixture({ad,companyInventory:true,requireWorkIdentity:async()=>null,devicesFor:()=>[]});
+  try {
+    const id='node/console/'+'a'.repeat(64), next='node/console/'+'b'.repeat(64);
+    const read=async name=>(await fetch(f.publicUrl+'/api/devices',{headers:{'x-test-account':name}})).json();
+    Object.assign(f.principals.alice,{userId:'user/console/~ad:'+ad.domainSid+'-1101',email:'staff@'+ad.upnSuffix});
+    company.publish(f.runtime,[{deviceId:id,name:'Shared',online:true,secret:'not-visible'}]);
+    const [shared]=await read('alice');
+    assert.equal(shared.inventoryOnly,true);
+    assert.equal(shared.capabilities.commands,false);
+    assert.equal(shared.capabilities.files,false);
+    assert.equal(shared.secret,undefined);
+    assert.deepEqual(await read('bob'),[]);
+    const denied=await rpc(f,'alice','list_directory',{device_id:id,path:'/'});
+    assert.equal(denied.body.result.isError,true);
+    const owner={deviceId:id,name:'Private label',online:true};
+    assert.deepEqual(company.merge(f.runtime,[owner]),[owner]);
+    company.publish(f.runtime,[owner,{deviceId:next,name:'New',online:false}]);
+    assert.equal((await read('alice')).length,2);
+    f.principals.alice.userId='user/console/~ad:S-1-5-21-9-9-9-1234';
+    assert.deepEqual(await read('alice'),[]);
+    writeFileSync(path.join(f.runtime,'company-inventory.json'),JSON.stringify({at:0,devices:[owner]}));
+    assert.deepEqual(company.merge(f.runtime,[]),[]);
+  } finally {await f.close();}
+});
+test('inventory excludes deleted, pending, unregistered pairing, revoked and foreign nodes',()=>{
+  const meshid='mesh/console/'+'a'.repeat(64),_id='node/console/'+'b'.repeat(64);
+  const node={domain:'console',_id,meshid,name:'Server',secret:'never'};
+  const group={domain:'console',mtype:2,desc:'ABIT-PAIRING/v1:test'};
+  const read=(a,n=node,g=group)=>company.project([n],{[meshid]:g},new Map(a?[[meshid,a]]:[]),()=>true);
+  const accepted={node_id:_id,state:'accepted'};
+  assert.deepEqual(read(accepted),[{name:'Server',deviceId:_id,online:true}]);
+  for(const a of [null,{...accepted,state:'pending'},{...accepted,revoked_at:123},{...accepted,node_id:'other'}])assert.deepEqual(read(a),[]);
+  assert.deepEqual(read(accepted,{...node,domain:'other'}),[]);
+  assert.deepEqual(read(accepted,node,{...group,deleted:1}),[]);
+  assert.equal(read(null,node,{...group,desc:''}).length,1);
+});

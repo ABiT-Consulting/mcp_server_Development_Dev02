@@ -1,4 +1,10 @@
 import http from 'node:http';
+import {readFileSync} from 'node:fs';
+const recovery = readFileSync(new URL('./abit-console-recovery.js',import.meta.url),'utf8');
+const controls = new Map(['meshcentral.js','meshcentral-min.js'].map(name => [
+  '/console/scripts/'+name,
+  readFileSync(new URL(import.meta.resolve('meshcentral/public/scripts/'+name)),'utf8')+'\n'+recovery
+]));
 import https from 'node:https';
 
 // Mesh sessions are created on the trusted loopback connection. Outer client
@@ -82,7 +88,12 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa,web
     const output={};
     for(const [key,value]of Object.entries(headers)){
       if(key==='set-cookie'||(!websocket&&HOP_HEADERS.has(key)))continue;
-      if(key==='location'){
+      if(key==='content-security-policy' && typeof value==='string'){
+        // Mesh sees the loopback peer. Advertise the configured browser origin only.
+        const endpoint=publicOrigin.replace(/^http/,'ws');
+        output[key]=value.replace(/(^|;)\s*connect-src\s+[^;]*/gi, directive=>
+          directive.split(/(\s+)/).map(token=>token==='wss://'+upstream.host?endpoint:token).join(''));
+      }else if(key==='location'){
         const target=new URL(value,upstream);
         if(target.origin===upstream.origin)output[key]=publicOrigin+target.pathname+target.search+target.hash;
         else output[key]=value;
@@ -102,6 +113,11 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa,web
       if(!['GET','HEAD','OPTIONS'].includes(req.method)&&req.headers.origin!==publicOrigin)return res.status(403).json({error:{code:'ORIGIN_DENIED'}});
       const target=sessionBoundTarget(req.originalUrl||req.url,upstream);
       if(target.origin!==upstream.origin)return res.status(400).end();
+      if((req.method==='GET'||req.method==='HEAD') && controls.has(target.pathname)){
+        res.writeHead(200,{'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+        res.end(req.method==='GET'?controls.get(target.pathname):undefined);
+        return;
+      }
       const outgoingRequest=transport.request(target,{method:req.method,headers:outgoing(req,ctx),ca:tlsCa,rejectUnauthorized:true},upstreamResponse=>{
         res.writeHead(upstreamResponse.statusCode||502,replyHeaders(upstreamResponse.headers));
         upstreamResponse.pipe(res);
@@ -119,8 +135,10 @@ export function createConsoleProxy({publicUrl,meshBaseUrl,authenticate,tlsCa,web
     // credentials, forwarded headers, or raw upstream exception text.
     const started=Date.now();
     const kind=req.url?.split('?')[0]==='/console/control.ashx'?'control':'other';
-    const report=(stage,status)=>{try{websocketDiagnostic({event:'console.websocket',kind,stage,status,elapsedMs:Math.max(0,Date.now()-started)});}catch{/* diagnostics must not affect access */}};
+    const report=(stage,status)=>{reported=true;try{websocketDiagnostic({event:'console.websocket',kind,stage,status,elapsedMs:Math.max(0,Date.now()-started)});}catch{/* diagnostics must not affect access */}};
     let connection;
+    let reported=false;
+    socket.once('close',()=>{if(!reported)report('closed-before-upgrade',499);});
     // The client can reset while asynchronous directory/session authorization is
     // pending, before a connection object exists.
     socket.on('error',()=>{if(connection)finish(connection);else socket.destroy();});

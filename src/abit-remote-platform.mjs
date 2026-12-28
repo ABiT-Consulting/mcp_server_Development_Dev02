@@ -172,6 +172,15 @@ export function createRemotePlatform(options={}){
       try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
       catch(error){next(error);}
     });
+    api.post('/console/handshake',(req,res)=>{
+      const {stage,attempt}=req.body||{};
+      if(!['initial-close','exhausted'].includes(stage)||!Number.isInteger(attempt)||attempt<0||attempt>2)
+        return res.sendStatus(400);
+      if(req.headers['x-abit-session']!==req.abitPrincipal.sessionId || !req.abitPrincipal.sessionId)
+        return res.sendStatus(401);
+      console.log(JSON.stringify({event:'console.websocket.client',stage,attempt}));
+      res.sendStatus(204);
+    });
     api.get('/me',(req,res)=>res.json({companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
     api.get('/devices',async(req,res)=>{
       const ctx=req.abitPrincipal;

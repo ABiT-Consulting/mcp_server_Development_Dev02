@@ -608,3 +608,52 @@ test('central removal requires dashboard administrator, CSRF and exact confirmat
     assert.equal((await read('audit'))[0].event,'device.removed');
   }finally{await f.close();}
 });
+
+test('native console recovers an interrupted initial handshake without replay or cross-session reconnect',async t=>{
+  const {chromium}=await import('playwright');
+  const {readFileSync}=await import('node:fs');
+  const ws=new WebSocketServer({noServer:true});
+  let attempts=0, failures=0;
+  let script;
+  const upstream=http.createServer((req,res)=>res.writeHead(200,{'Content-Type':'text/html','Content-Security-Policy':"connect-src 'self' wss://127.0.0.1:"+upstream.address().port+"; object-src 'none'"}).end('<script>var urlargs={}</script><script src="/console/scripts/'+script+'"></script>'));
+  upstream.on('upgrade',(req,socket,head)=>{
+    if(++attempts<=failures)return socket.destroy();
+    ws.handleUpgrade(req,socket,head,peer=>peer.send(JSON.stringify({action:'serverinfo'})));
+  });
+  await new Promise(r=>upstream.listen(0,'127.0.0.1',r));
+  t.after(()=>{for(const w of ws.clients)w.terminate();ws.close();upstream.close();});
+  const f=await fixture({meshBaseUrl:'http://127.0.0.1:'+upstream.address().port+'/console/'});
+  t.after(()=>f.close());
+  f.principals.alice.sessionId='synthetic-1';
+  const browser=await chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const endpoint=f.publicUrl+'/console/scripts/meshcentral-min.js';
+  assert.equal((await fetch(endpoint,{redirect:'manual'})).status,303);
+  const post=(sid,csrf='fixture-csrf')=>fetch(f.publicUrl+'/api/console/handshake',{method:'POST',
+    headers:{'x-test-account':'alice','x-csrf-token':csrf,'x-abit-session':sid,Origin:f.publicUrl,'Content-Type':'application/json'},
+    body:JSON.stringify({stage:'initial-close',attempt:0})});
+  assert.equal((await post('another-session')).status,401);
+  assert.equal((await post('synthetic-1','wrong')).status,403);
+  for(const [name,fail,expected,baseline,change] of [
+    ['meshcentral-min.js',1,1,true,false],['meshcentral-min.js',1,2,false,false],
+    ['meshcentral.js',0,1,false,false],['meshcentral.js',5,3,false,false],['meshcentral.js',1,1,false,true]
+  ]){
+    attempts=0;failures=fail;
+    const page=await browser.newPage({extraHTTPHeaders:{'x-test-account':'alice'}});
+    script=name;
+    if(baseline)await page.route(endpoint,r=>r.fulfill({contentType:'text/javascript',body:readFileSync(new URL(import.meta.resolve('meshcentral/public/scripts/'+name)))}));
+    const main=await page.goto(f.publicUrl+'/console/');
+    assert.equal(main.headers()['content-security-policy'],"connect-src 'self' "+f.publicUrl.replace('http:','ws:')+"; object-src 'none'");
+    if(change)page.on('response',r=>{if(r.url().endsWith('/api/console/handshake'))f.principals.alice.sessionId='synthetic-2';});
+    const state=await page.evaluate(()=>{
+      return new Promise(resolve=>{
+        const client=MeshServerCreateControl('/console/');
+        client.onStateChanged=(_,s)=>{if(s!==1)resolve(s);};
+        client.Start();setTimeout(()=>resolve(-1),9000);
+      });
+    });
+    await page.close();
+    assert.equal(attempts,expected,name);
+    assert.equal(state,fail<expected?2:0,name);
+  }
+});

@@ -1,3 +1,4 @@
+import {createConsolePolling} from './abit-console-poll.mjs';
 import express from 'express';
 import http from 'node:http';
 import {mkdirSync,readFileSync,writeFileSync,existsSync,unlinkSync,lstatSync,realpathSync,openSync,closeSync,fstatSync,writeSync,constants} from 'node:fs';
@@ -97,7 +98,7 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,activity,proxy,agentProxy,nativeBridge,attendedCleanup,staffSessions;
+  let auth,jobs,activity,proxy,polling,agentProxy,nativeBridge,attendedCleanup,staffSessions;
   const attendedOperators=new Set();
   let attendedClientBytes;
   try{
@@ -109,7 +110,7 @@ export function createRemotePlatform(options={}){
     auth=options.auth||createRemoteAuth({
       dbPath:path.join(runtimeDirectory,'auth.sqlite'),keyFile:path.join(runtimeDirectory,'auth.key'),
       publicUrl,meshBaseUrl,tlsCa:options.tlsCa,allowedRedirectUris:options.allowedRedirectUris,loginMesh:options.loginMesh,
-      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,portalPassword:(...args)=>staffSessions.loginPassword(...args),onSessionEnded:sessionId=>proxy?.closeSession(sessionId),
+      googleClientId:options.googleClientId,googleMesh:options.googleMesh,entra:options.entra,entraMesh:options.entraMesh,ad:options.ad,adGoogleMigration:options.adGoogleMigration,staffSignInEnabled:!!options.staffOAuth,portalPassword:(...args)=>staffSessions.loginPassword(...args),onSessionEnded:sessionId=>{proxy?.closeSession(sessionId);polling?.closeSession(sessionId);},
       onWorkIdentityEnded:userId=>nativeBridge?.closeOwner(userId).catch(()=>{}),
       persistentAuthorization:options.persistentAuthorization===undefined?true:options.persistentAuthorization,
       devicePairing:pairingRelease?{artifacts:pairingRelease.artifacts,backend:options.devicePairingBackend}:undefined
@@ -172,6 +173,8 @@ export function createRemotePlatform(options={}){
       try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
       catch(error){next(error);}
     });
+    polling=createConsolePolling({meshBaseUrl,tlsCa:options.tlsCa,authenticate:authenticateDashboard});
+    api.post('/console/control',polling.handle);
     api.post('/console/handshake',(req,res)=>{
       const {stage,attempt}=req.body||{};
       if(!['initial-close','exhausted'].includes(stage)||!Number.isInteger(attempt)||attempt<0||attempt>2)
@@ -364,14 +367,14 @@ export function createRemotePlatform(options={}){
     let closed=false;
     async function close(){
       if(closed)return;closed=true;
-      clearInterval(attendedCleanup);staffSessions?.close();proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
+      clearInterval(attendedCleanup);staffSessions?.close();polling.close();proxy.close();agentProxy?.close();service.stopping=true;server.closeIdleConnections();
       await new Promise(resolve=>server.listening?server.close(resolve):resolve());
       await nativeBridge?.close();
       await service.waitForIdle();
       activity?.close();auth.close();jobs.close();releaseLock();
     }
     return {app,server,service,jobs,auth,publicUrl,close};
-  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();proxy?.close();agentProxy?.close();activity?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();polling?.close();proxy?.close();agentProxy?.close();activity?.close();auth?.close();jobs?.close();releaseLock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){

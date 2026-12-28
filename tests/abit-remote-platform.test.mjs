@@ -625,6 +625,7 @@ test('native console recovers an interrupted initial handshake without replay or
   const f=await fixture({meshBaseUrl:'http://127.0.0.1:'+upstream.address().port+'/console/'});
   t.after(()=>f.close());
   f.principals.alice.sessionId='synthetic-1';
+  f.principals.alice.scope='dashboard';
   const browser=await chromium.launch({headless:true});
   t.after(()=>browser.close());
   const endpoint=f.publicUrl+'/console/scripts/meshcentral-min.js';
@@ -636,7 +637,7 @@ test('native console recovers an interrupted initial handshake without replay or
   assert.equal((await post('synthetic-1','wrong')).status,403);
   for(const [name,fail,expected,baseline,change] of [
     ['meshcentral-min.js',1,1,true,false],['meshcentral-min.js',1,2,false,false],
-    ['meshcentral.js',0,1,false,false],['meshcentral.js',5,3,false,false],['meshcentral.js',1,1,false,true]
+    ['meshcentral.js',0,1,false,false],['meshcentral.js',3,4,false,false],['meshcentral-min.js',5,4,false,false],['meshcentral.js',1,1,false,true]
   ]){
     attempts=0;failures=fail;
     const page=await browser.newPage({extraHTTPHeaders:{'x-test-account':'alice'}});
@@ -656,4 +657,36 @@ test('native console recovers an interrupted initial handshake without replay or
     assert.equal(attempts,expected,name);
     assert.equal(state,fail<expected?2:0,name);
   }
+});
+
+test('console HTTPS checks identity and CSRF on every request and never replays a command',async t=>{
+  const upstream=http.createServer(),ws=new WebSocketServer({server:upstream});
+  const received=[];
+  ws.on('connection',(peer,req)=>{
+    assert.equal(req.url,'/console/control.ashx');
+    assert.equal(req.headers.cookie,'private-alice-cookie');
+    peer.on('message',data=>{received.push(data.toString());peer.send('ok');});
+  });
+  await new Promise(r=>upstream.listen(0,'127.0.0.1',r));
+  t.after(()=>{for(const w of ws.clients)w.terminate();ws.close();upstream.close();});
+  const f=await fixture({meshBaseUrl:'http://127.0.0.1:'+upstream.address().port+'/console/'});
+  t.after(()=>f.close());
+  for(const p of Object.values(f.principals))Object.assign(p,{sessionId:p.displayName,scope:'dashboard'});
+  const post=(body,account='alice',csrf='fixture-csrf')=>fetch(f.publicUrl+'/api/console/control',{method:'POST',
+    headers:{'x-test-account':account,'x-csrf-token':csrf,'x-abit-session':f.principals[account].sessionId,Origin:f.publicUrl,'Content-Type':'application/json'},
+    body:JSON.stringify(body)});
+  assert.equal((await post({op:'open'},'alice','bad')).status,403);
+  const {id}=await (await post({op:'open'})).json();
+  assert.ok(id);
+  const send={id,op:'send',seq:0,frames:['{"action":"nodes"}']};
+  for(const op of ['send','read','close'])assert.equal((await post({...send,op},'bob')).status,404);
+  assert.equal((await post(send)).status,204);
+  assert.equal((await post(send)).status,409);
+  assert.deepEqual(await (await post({id,op:'read'})).json(),{frames:['ok']});
+  assert.deepEqual(received,send.frames);
+  f.principals.alice.sessionId='changed';
+  assert.equal((await post({id,op:'read'})).status,404);
+  f.principals.alice.sessionId='Alice';
+  assert.equal((await post({id,op:'close'})).status,204);
+  assert.equal((await post(send)).status,404);
 });

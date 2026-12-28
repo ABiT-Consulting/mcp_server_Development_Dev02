@@ -52,27 +52,36 @@ export function adOptionsFromEnvironment(environment={}){
   });
   return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
 }
-function staffWorkspace(email,download){
+function staffWorkspace(email,download,view,jobs){
   // Share the server dashboard styles without loading the server API client into an ERP session.
   const shell=readFileSync(path.join(sourceDirectory,'abit-remote-ui.html'),'utf8');
   const head=shell.slice(0,shell.indexOf('</head>')).replace('<script src="/assets/app.js" defer></script>','');
   if(!head.includes('</style>')||head.includes('<script'))throw new Error('Invalid workspace template');
   const address=String(email).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  const tabs=['Devices','Jobs','Audit'];
+  const title=tabs.find(t=>t.toLowerCase()===view)||tabs[0];
+  const navigation=tabs.map(t=>`<button name="view" value="${t.toLowerCase()}"${title===t?' aria-current="page"':''}>${t}</button>`).join('');
+  const latest=jobs.map(j=>j.events.at(-1));
+  const metrics=[['Support requests',jobs.length],['Active',latest.filter(e=>e.state==='active').length],['Awaiting consent',latest.filter(e=>e.state==='pending').length]];
+  const rows=jobs.flatMap((j,i)=>(title==='Audit'?j.events:[latest[i]]).map(e=>({
+    ...e,number:jobs.length-i,mode:j.control?'Mouse and keyboard':'View only'
+  }))).filter(e=>title!=='Devices'||e.state==='active').sort((a,b)=>b.at-a.at);
+  const empty=title==='Devices'?'No active attended devices.':title==='Jobs'?'No support requests yet.':'No activity yet.';
   return head+`</head><body>
   <a class="skip" href="#main">Skip to content</a>
   <aside class="sidebar" aria-label="Workspace navigation">
-    <a class="brand" href="/staff/workspace"><img class="brand-mark" src="/assets/ar-logo.png" alt="" width="40" height="40"><span><span class="brand-name">ABiT Remote</span><span class="brand-subtitle">Secure server access</span></span></a>
+    <a class="brand" href="/staff/workspace"><img class="brand-mark" src="/assets/ar-logo.png" alt="" width="40" height="40"><span><span class="brand-name">ABiT Remote</span><span class="brand-subtitle">Device workspace</span></span></a>
     <p class="nav-caption">WORKSPACE</p>
-    <nav class="nav" aria-label="Main navigation"><form action="/staff/workspace"><button aria-current="page">Devices</button></form><form action="/staff/attended"><button>Remote support</button></form></nav>
-    <div class="sidebar-bottom"><div class="account"><div class="account-text"><strong>ERPNext staff</strong><span>${address}</span></div></div><a class="signout" href="/staff/logout">Sign out</a></div>
+    <nav aria-label="Main navigation"><form class="nav" action="/staff/workspace">${navigation}</form></nav>
+    <div class="sidebar-bottom"><div class="account"><div class="account-text"><strong>ERPNext staff</strong><span>${address}</span></div></div><a class="signout" href="/login?returnTo=%2F">Switch / add account</a><a class="signout" href="/staff/logout">Sign out</a></div>
   </aside>
   <main class="main" id="main">
-    <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>Devices</h1><p class="subtitle">${address}</p></div>
-    <div class="header-actions">${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}<a class="button primary" href="/staff/attended">Remote support</a></div></header>
-    <div class="device-grid">
-      <section class="device-card"><h2>Your devices</h2><p>Sign in with your ABiT Windows account to see your assigned servers, jobs and audit history.</p><a class="button" href="/login?returnTo=%2F">Windows sign-in</a></section>
-      <section class="device-card"><h2>Attended support</h2><p>Enter the client ID on the next screen. The client must accept your request before you can connect.</p><a class="button" href="/staff/attended">Connect to a client</a></section>
-    </div>
+    <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>${title}</h1><p class="subtitle">Attended support · Last 50 requests in this session</p></div>
+    <div class="header-actions"><a class="button" href="/staff/workspace?view=${title.toLowerCase()}">Refresh</a>${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}<a class="button primary" href="/staff/attended" target="_blank" rel="noopener">Remote support</a></div></header>
+    <div class="summary">${metrics.map(([label,n])=>`<div class="metric"><div><div class="metric-label">${label}</div><div class="metric-value">${n}</div></div></div>`).join('')}</div>
+    <div class="section-head"><h2>${title==='Devices'?'Your devices':title==='Jobs'?'Support jobs':'Activity record'}</h2></div>
+    ${rows.length?`<div class="panel"><div class="table-wrap"><table><thead><tr><th>Request</th><th>Mode</th><th>Status</th><th>Time (UTC)</th></tr></thead><tbody>${rows.map(e=>`<tr><td>#${e.number}</td><td>${e.mode}</td><td>${e.state}</td><td>${new Date(e.at).toISOString().slice(0,19).replace('T',' ')}</td></tr>`).join('')}</tbody></table></div></div>`:`<div class="empty"><h3>${empty}</h3><p>Open Remote support and enter the client ID to request access.</p></div>`}
+    <p class="subtitle">For assigned servers, command jobs and server audit history, <a href="/login?returnTo=%2F">sign in with your Windows account</a>.</p>
   </main></body></html>`;
 }
 export function createRemotePlatform(options={}){
@@ -218,7 +227,7 @@ export function createRemotePlatform(options={}){
           res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
           try{
             const session=await staffSessions.authenticate(req);
-            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes));
+            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx)));
           }catch(e){
             if(e?.status===401||e?.status===403)return res.redirect(303,'/login');
             return res.status(503).send('Workspace unavailable. Please retry.');

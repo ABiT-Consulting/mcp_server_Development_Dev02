@@ -471,6 +471,9 @@ test('staff signs in directly from the existing gateway login without changing t
     const workspace=await read('/staff/workspace');
     assert.equal(workspace.status,200);assert.match(workspace.headers.get('cache-control'),/no-store/);
     const body=await workspace.text();
+    assert.match(await (await read('/staff/workspace?view=jobs')).text(),/<h1>Jobs<\/h1>/);
+    assert.match(await (await read('/staff/workspace?view=audit')).text(),/<h1>Audit<\/h1>/);
+    assert.match(await (await read('/staff/workspace?view=unknown')).text(),/<h1>Devices<\/h1>/);
     assert.match(body,/Your devices/);assert.match(body,/staff@example.test/);
     assert.ok(body.includes('href="/staff/attended"'));
     assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/connect"|\/console\//);

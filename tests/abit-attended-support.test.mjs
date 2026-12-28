@@ -51,3 +51,16 @@ test('capture pause clears pixels and input; only fresh consent-bound frame rest
  assert.throws(()=>reg.frame(id,t,rid,image),/NOT_ACCEPTED/);
  assert.throws(()=>reg.select(ctx,id,rid,1),/NOT_ACCEPTED/);
 });
+
+test('staff dashboard tracks only this session and omits private client data',()=>{
+ const reg=new AttendedRegistry(), staff={...ctx,scope:'attended-only'};
+ const host=reg.register('local'), req=reg.request(staff,host.id,true);
+ reg.decide(host.id,host.token,req.requestId,true);
+ assert.deepEqual(reg.workspace({...staff,sessionId:'other'}),[]);
+ assert.deepEqual(reg.workspace({...staff,userId:'other'}),[]);
+ reg.stopHost(host.id,host.token,req.requestId);
+ const [job]=reg.workspace(staff);
+ assert.deepEqual(Object.keys(job).sort(),['control','events']);
+ assert.deepEqual(job.events.map(e=>e.state),['pending','active','stopped']);
+ for(const event of job.events)assert.deepEqual(Object.keys(event).sort(),['at','state']);
+});

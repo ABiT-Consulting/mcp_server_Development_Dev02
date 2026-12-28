@@ -12,17 +12,32 @@ const cleanEvent=e=>{
 };
 // Attended session registry. No OS access, permanent device enrollment, or credentials.
 export class AttendedRegistry {
+ // Session-local summaries never retain host tokens, frames, input or client IDs.
+ #history=new WeakMap();
+ #track(ctx,r){
+   if(ctx.scope!=='attended-only')return;
+   const jobs=this.#history.get(ctx)||[];
+   r.summary={control:r.control,events:[]};
+   jobs.unshift(r.summary);
+   this.#history.set(ctx,jobs.slice(0,50));
+   this.#record(r);
+ }
+ #record(r){r.summary?.events.push({state:r.state,at:this.now()});}
+ workspace(ctx){
+   this.reap();
+   return structuredClone(this.#history.get(ctx)||[]);
+ }
  constructor({now=Date.now,limit=24,audit=()=>{}}={}){this.now=now;this.limit=limit;this.audit=audit;this.hosts=new Map();this.rate=new Map();}
  reap(){const t=this.now();for(const [id,h] of this.hosts){const r=h.request;if(r&&(['pending','active'].includes(r.state))&&(r.until<=t||r.operatorSeen<t-12000))this.end(h,'expired');const waitingForLocalConsent=r?.state==='pending'&&r.until>t&&r.operatorSeen>=t-12000;if((h.last<t-15000&&!waitingForLocalConsent)||h.created<t-3600000){this.end(h,'offline');this.hosts.delete(id);continue;}}for(const [key,v] of this.rate)if(v.until<=t)this.rate.delete(key);}
  throttle(key,max,window=60000){this.reap();let v=this.rate.get(key);if(!v){if(this.rate.size>=4096)throw fault('RATE_LIMIT',429);v={count:0,until:this.now()+window};this.rate.set(key,v);}if(++v.count>max)throw fault('RATE_LIMIT',429);}
  register(ip){this.throttle('host:'+ip,6);if(this.hosts.size>=this.limit)throw fault('CAPACITY',503);let id;do{id=String(randomInt(100000000,1000000000));}while(this.hosts.has(id));const token=randomBytes(32).toString('base64url'),t=this.now();this.hosts.set(id,{id,secret:hash(token),created:t,last:t,request:null});return {id,token};}
  host(id,token){this.reap();const h=this.hosts.get(id);if(!h||!matches(token,h.secret))throw fault('HOST_UNAVAILABLE',401);h.last=this.now();return h;}
- end(h,state){const r=h.request;if(!r||!['pending','active'].includes(r.state))return; r.state=state;r.frame=null;r.events=[];this.audit({event:'attended.'+state,requestId:r.id,operator:r.owner});}
+ end(h,state){const r=h.request;if(!r||!['pending','active'].includes(r.state))return; r.state=state;this.#record(r);r.frame=null;r.events=[];this.audit({event:'attended.'+state,requestId:r.id,operator:r.owner});}
  publicRequest(r){return r?{requestId:r.id,state:r.state,operator:r.label,control:r.control,expiresAt:r.until,monitors:r.monitors,monitor:r.monitor,displayRevision:r.displayRevision,capturePaused:r.capturePaused}:null;}
- request(ctx,id,control){this.throttle('operator:'+ctx.userId,12);if(!idValid(id)||typeof control!=='boolean')throw fault('INVALID_REQUEST',400);const h=this.hosts.get(id);if(!h||h.last<this.now()-10000)throw fault('HOST_UNAVAILABLE',404);if(h.request&&['pending','active'].includes(h.request.state))throw fault('HOST_BUSY');const t=this.now();const r={id:randomUUID(),owner:ctx.userId,session:ctx.sessionId,label:String(ctx.email||ctx.displayName||ctx.userId).slice(0,200),control,state:'pending',until:t+90000,operatorSeen:t,frame:null,seq:0,events:[],monitors:1,monitor:0,displayRevision:0,capturePaused:false,minInputSeq:1};h.request=r;this.audit({event:'attended.request',requestId:r.id,operator:r.owner,control});return this.publicRequest(r);}
+ request(ctx,id,control){this.throttle('operator:'+ctx.userId,12);if(!idValid(id)||typeof control!=='boolean')throw fault('INVALID_REQUEST',400);const h=this.hosts.get(id);if(!h||h.last<this.now()-10000)throw fault('HOST_UNAVAILABLE',404);if(h.request&&['pending','active'].includes(h.request.state))throw fault('HOST_BUSY');const t=this.now();const r={id:randomUUID(),owner:ctx.userId,session:ctx.sessionId,label:String(ctx.email||ctx.displayName||ctx.userId).slice(0,200),control,state:'pending',until:t+90000,operatorSeen:t,frame:null,seq:0,events:[],monitors:1,monitor:0,displayRevision:0,capturePaused:false,minInputSeq:1};h.request=r;this.#track(ctx,r);this.audit({event:'attended.request',requestId:r.id,operator:r.owner,control});return this.publicRequest(r);}
  owner(ctx,id,requestId){this.reap();const h=this.hosts.get(id),r=h?.request;if(!r||r.id!==requestId||r.owner!==ctx.userId||r.session!==ctx.sessionId)throw fault('REQUEST_UNAVAILABLE',404);r.operatorSeen=this.now();return [h,r];}
  pollHost(id,token){const h=this.host(id,token),r=h.request;const events=r?.state==='active'&&r.control?r.events.splice(0):[];return {request:this.publicRequest(r),events};}
- decide(id,token,requestId,accept,monitors=1){const h=this.host(id,token),r=h.request;if(!r||r.id!==requestId||r.state!=='pending'||typeof accept!=='boolean')throw fault('REQUEST_UNAVAILABLE');if(!Number.isInteger(monitors)||monitors<1||monitors>16)throw fault('INVALID_MONITORS',400);if(!accept)this.end(h,'rejected');else{r.state='active';r.monitors=monitors;r.until=this.now()+1800000;this.audit({event:'attended.accepted',requestId:r.id,operator:r.owner,control:r.control});}return this.publicRequest(r);}
+ decide(id,token,requestId,accept,monitors=1){const h=this.host(id,token),r=h.request;if(!r||r.id!==requestId||r.state!=='pending'||typeof accept!=='boolean')throw fault('REQUEST_UNAVAILABLE');if(!Number.isInteger(monitors)||monitors<1||monitors>16)throw fault('INVALID_MONITORS',400);if(!accept)this.end(h,'rejected');else{r.state='active';this.#record(r);r.monitors=monitors;r.until=this.now()+1800000;this.audit({event:'attended.accepted',requestId:r.id,operator:r.owner,control:r.control});}return this.publicRequest(r);}
  frame(id,token,requestId,jpeg,monitor=0,displayRevision=0){const h=this.host(id,token),r=h.request;if(!r||r.id!==requestId||r.state!=='active')throw fault('NOT_ACCEPTED',403);if(monitor!==r.monitor||displayRevision!==r.displayRevision)throw fault('DISPLAY_CHANGED');if(typeof jpeg!=='string'||jpeg.length>1400000||!/^\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(jpeg))throw fault('INVALID_FRAME',400);const b=Buffer.from(jpeg,'base64');if(b.length<4||b.at(-2)!==255||b.at(-1)!==217)throw fault('INVALID_FRAME',400);if(r.frame&&r.frame.at>this.now()-100)throw fault('RATE_LIMIT',429);r.capturePaused=false;r.frame={seq:++r.seq,jpeg,at:this.now(),monitor,displayRevision};return {seq:r.seq};}
  pause(id,token,requestId,monitor,displayRevision){const h=this.host(id,token),r=h.request;if(!r||r.id!==requestId||r.state!=='active')throw fault('NOT_ACCEPTED',403);if(monitor!==r.monitor||displayRevision!==r.displayRevision)throw fault('DISPLAY_CHANGED');r.capturePaused=true;r.minInputSeq=r.seq+1;r.frame=null;r.events=[];return {paused:true};}
  select(ctx,id,requestId,monitor){const [,r]=this.owner(ctx,id,requestId);if(r.state!=='active')throw fault('NOT_ACCEPTED',403);if(!Number.isInteger(monitor)||monitor<0||monitor>=r.monitors)throw fault('INVALID_MONITOR',400);if(r.monitor!==monitor){r.monitor=monitor;r.displayRevision++;r.minInputSeq=r.seq+1;r.frame=null;r.events=[];r.capturePaused=false;}return this.publicRequest(r);}

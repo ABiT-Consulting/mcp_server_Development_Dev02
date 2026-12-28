@@ -25,6 +25,8 @@
     @media(max-width:820px){.sidebar{position:static;width:auto;display:block;padding:15px 20px 0;border-right:0;border-bottom:1px solid var(--line)}.brand{margin:0;padding:0;display:inline-flex}.brand-mark{width:34px;height:34px;border-radius:9px}.brand-name{font-size:17px}.nav-caption,.ownership{display:none}.nav{flex-direction:row;margin:15px 0 0;gap:7px}.nav button{width:auto;flex:1;justify-content:center;padding:10px 12px;border-radius:7px 7px 0 0;font-size:12px}.sidebar-bottom{position:absolute;right:18px;top:16px;display:flex;gap:9px;align-items:center}.account{border:0;padding:0;gap:7px}.avatar{display:none}.account-text strong{font-size:10px;text-align:right}.account-text span{max-width:160px;font-size:10px}.signout{font-size:10px;padding:4px}.main{margin:0;padding:23px 20px 15px}.page-header{align-items:flex-start;gap:15px;margin-bottom:22px}h1{font-size:25px}.header-actions{gap:7px}.header-actions .button{padding:8px 10px}.summary{gap:10px}.metric{padding:15px}.metric-icon{display:none}.metric-value{font-size:25px}.section-head{gap:12px}.filters{width:100%}.search{flex:1}.search input{width:100%;min-width:80px}.hide-small{display:none}.table-note{font-size:10px}.dialog-header,.dialog-body{padding-left:20px;padding-right:20px}.dialog-footer{padding-left:20px;padding-right:20px}}
     @media(max-width:480px){.main{padding:20px 14px}.sidebar{padding-left:14px;padding-right:14px;display:flex;flex-direction:column}.brand{align-self:flex-start}.brand-subtitle{font-size:8px}.account-text strong{display:block;text-align:left}.account-text span{max-width:calc(100vw - 105px)}.signout{padding:4px}.sidebar-bottom{position:static;order:1;margin-top:10px;justify-content:space-between;gap:10px}.nav{order:2;margin-top:12px}.header-actions .refresh-label{display:none}.header-actions{gap:6px}.page-header{flex-wrap:wrap}.header-actions{width:100%;justify-content:flex-start}.header-actions .primary{margin-left:auto}.metric{padding:12px}.metric-label{font-size:10px}.metric-value{font-size:23px}.metric-note{font-size:9px}.summary{gap:7px;margin-bottom:23px}.device-grid{grid-template-columns:1fr}h1{font-size:24px}.job-meta{grid-template-columns:1fr}.form-meta{flex-wrap:wrap}.row-actions{gap:5px}.button.small{padding:5px 7px}.dialog-footer .button{flex:1}.notice{flex-wrap:wrap}.footer{font-size:9px}}
     @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+      .button.danger{background:#b72b3a;color:#fff;border-color:#b72b3a}
+    #removeTarget,#auditRows td{overflow-wrap:anywhere}#auditPager{margin-top:12px}
   </style>
   <script src="/assets/app.js" defer></script>
 </head>
@@ -84,14 +86,25 @@
     <div class="empty" id="jobsEmpty" hidden><div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h10M5 18h7"/></svg></div><h3 data-empty-title>No jobs yet</h3><p data-empty-description>Run a command from an available device to see its progress here.</p><button class="button" type="button" data-view="devices">View devices</button></div>
   </section>
   <section id="auditView" aria-labelledby="auditHeading" hidden>
-    <div class="section-head"><div class="section-title"><h2 id="auditHeading">Activity record</h2><span class="count" id="auditCount">—</span></div><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M16 16l4 4"/></svg><span class="sr-only">Search audit events</span><input id="auditSearch" type="search" placeholder="Search activity" autocomplete="off"></label></div>
+    <div class="section-head"><div class="section-title"><h2 id="auditHeading">Activity record</h2><span class="count" id="auditCount">—</span></div><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M16 16l4 4"/></svg><span class="sr-only">Search audit events</span><input id="auditSearch" type="search" placeholder="User, device or event" autocomplete="off"></label></div>
     <div class="loading" id="auditLoading" role="status"><span class="spinner" aria-hidden="true"></span>Loading audit events…</div>
-    <div class="panel" id="auditPanel" hidden><div class="table-wrap"><table><thead><tr><th scope="col">Event</th><th scope="col">Details</th><th scope="col" class="hide-small">Device / job</th><th scope="col">Recorded</th></tr></thead><tbody id="auditRows"></tbody></table></div><div class="table-note"><span>Events returned for your authorized workspace.</span><span id="auditLatest"></span></div></div>
+    <div class="panel" id="auditPanel" hidden><div class="table-wrap"><table><thead><tr><th scope="col">Event</th><th scope="col">User / details</th><th scope="col" class="hide-small">Device / job</th><th scope="col">Recorded</th></tr></thead><tbody id="auditRows"></tbody></table></div><div class="table-note"><span>Events returned for your authorized workspace.</span><span id="auditLatest"></span></div></div>
+    <div class="header-actions" id="auditPager" hidden><button class="button" id="auditPrev">Newer</button><button class="button" id="auditNext">Older</button></div>
     <div class="empty" id="auditEmpty" hidden><div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6z"/></svg></div><h3 data-empty-title>No events yet</h3><p data-empty-description>Recorded operations will appear here when available.</p></div>
   </section>
   <footer class="footer"><span id="limitLabel">Checking account information…</span><span id="versionLabel">ABiT Remote</span></footer>
 </main>
 
+<dialog id="removeDialog" aria-labelledby="removeTitle">
+<form id="removeForm">
+<div class="dialog-header"><div><h2 id="removeTitle">Remove device from ABiT Remote?</h2><p id="removeTarget"></p></div></div>
+<div class="dialog-body">
+<p>This disconnects the agent and blocks this device ID for everyone. The machine, its files and audit history stay intact. Reconnecting requires administrator recovery.</p>
+<label class="field"><span id="removePhrase"></span><input required autocomplete="off" spellcheck="false" id="removeConfirmation"></label>
+<div class="inline-error" role="alert" id="removeError" hidden></div>
+</div>
+<div class="dialog-footer"><button type="button" class="button quiet" data-close="removeDialog">Cancel</button><button type="submit" id="removeSubmit" class="button danger" disabled>Remove device</button></div>
+</form></dialog>
 <dialog id="deviceLabelDialog" aria-labelledby="deviceLabelTitle">
 <form id="deviceLabelForm">
 <div class="dialog-header"><div><h2 id="deviceLabelTitle">Edit device label</h2><p id="deviceLabelTarget"></p></div></div>

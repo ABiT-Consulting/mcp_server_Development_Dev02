@@ -57,7 +57,7 @@ async function scenario(t, options = {}) {
   const page = await context.newPage();
   const fixture = {
     devices: clone(options.devices ?? devices), jobs: clone(options.jobs ?? []), audit: clone(options.audit ?? []),
-    me: clone(me), overrides: new Map(), requests: [], errors: []
+    me: {...clone(me),...options.me}, overrides: new Map(), requests: [], errors: []
   };
   page.on('pageerror', error => fixture.errors.push(error.message));
   await context.route('**/*', async route => {
@@ -353,4 +353,20 @@ test('shared devices show status without command, edit or console controls in ei
     assert.equal(await page.locator(selector).filter({hasText:devices[0].name}).locator('[data-action="command"]').isVisible(),true);
   }
   assert.deepEqual(fixture.errors,[]);
+});
+
+test('only central dashboard exposes removal and requires exact device confirmation',async t=>{
+ const {page,fixture}=await scenario(t,{me:{canRemove:true}});
+ fixture.overrides.set('POST /api/devices/remove',entry=>({body:{deviceId:entry.body.device_id,removed:true}}));
+ await page.locator('#deviceRows [data-action="remove"]').first().click();
+ await page.locator('#removeConfirmation').fill('wrong');
+ assert.equal(await page.locator('#removeSubmit').isDisabled(),true);
+ await page.locator('#removeConfirmation').fill('REMOVE '+devices[0].deviceId.slice(-8));
+ await page.locator('#removeSubmit').click();
+ await page.locator('#removeDialog').waitFor({state:'hidden'});
+ const [entry]=fixture.requests.filter(r=>r.path==='/api/devices/remove');
+ assert.equal(entry.headers['x-csrf-token'],me.csrf);
+ assert.equal(entry.body.device_id,devices[0].deviceId);
+ const plain=await scenario(t);
+ assert.equal(await plain.page.locator('[data-action="remove"]').count(),0);
 });

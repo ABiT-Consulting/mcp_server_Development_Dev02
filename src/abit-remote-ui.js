@@ -58,7 +58,7 @@
     if (state.me === null && state.noticeKind === 'auth') return;
     state.me = null; clearTimeout(state.timer);
     state.data = { devices: null, jobs: null, audit: null };
-    for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog']) if ($(name).open) $(name).close();
+    for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog', 'removeDialog']) if ($(name).open) $(name).close();
     $('signoutButton').disabled = true;
     text($('accountName'), 'Sign-in required'); text($('accountEmail'), 'Session unavailable');
     text($('updateStatus'), 'Sign-in required');
@@ -139,6 +139,14 @@
     command.disabled = !state.me || !canCommand(device);
     command.title = !online(device) ? 'Device is offline' : canCommand(device) ? 'Run a command on ' + plain(device.name, 'this device') : 'Command capability is not reported';
     node.querySelector('a[href="/console/"]').title = 'Open the console to check session availability for ' + plain(device.name, 'this device');
+    if (state.me?.canRemove === true && !device.inventoryOnly) {
+      const remove=document.createElement('button');
+      remove.type='button'; remove.className='button small quiet';
+      remove.dataset.action='remove'; remove.dataset.deviceId=device.deviceId;
+      remove.textContent='Remove';
+      remove.setAttribute('aria-label','Remove '+plain(device.name,'device'));
+      command.parentElement.append(remove);
+    }
     if (card) capabilityChips(node.querySelector('[data-field="capabilities"]'), device);
   }
   function renderDevices() {
@@ -206,22 +214,26 @@
     if (!detail || typeof detail !== 'object') return '—';
     return ['label', 'state', 'reason', 'message', 'kind', 'from', 'to'].map(key => plain(detail[key])).filter(Boolean).join(' · ').slice(0, 1000) || 'Recorded';
   }
+  let auditOffset=0, searchTimer;
   function renderAudit() {
     const all = state.data.audit;
     $('auditLoading').hidden = !state.loading.audit || all !== null;
     $('auditPanel').hidden = true;
     if (all === null) { text($('auditCount'), '—'); setEmpty('audit', !state.loading.audit, 'Audit history unavailable', 'Refresh to load the workspace activity record.'); return; }
     const query = $('auditSearch').value.trim().toLowerCase();
-    const events = all.filter(event => [event.event, event.deviceId, event.jobId, auditDetail(event)].some(value => plain(value).toLowerCase().includes(query)));
+    $('auditPager').hidden=!state.me?.companyAudit || (!auditOffset && all.length<100);
+    $('auditPrev').disabled=auditOffset===0;
+    $('auditNext').disabled=all.length<100;
+    const events = state.me?.companyAudit ? all : all.filter(event => [event.actor,event.deviceName,event.event, event.deviceId, event.jobId, auditDetail(event)].some(value => plain(value).toLowerCase().includes(query)));
     const rows = document.createDocumentFragment();
     for (const event of events) {
       const row = $('auditRowTemplate').content.cloneNode(true);
       text(row.querySelector('[data-field="event"]'), titleCase(event.event) || 'Event');
       text(row.querySelector('[data-field="sequence"]'), event.seq === undefined ? '' : 'Event ' + plain(event.seq));
-      text(row.querySelector('[data-field="detail"]'), auditDetail(event));
-      const target = [event.deviceId && deviceName(event.deviceId), event.jobId && ('Job ' + shorten(event.jobId))].filter(Boolean).join(' · ');
+      text(row.querySelector('[data-field="detail"]'), [event.actor,auditDetail(event)].filter(Boolean).join(' · '));
+      const target = [event.deviceName || (event.deviceId && deviceName(event.deviceId)), event.jobId && ('Job ' + shorten(event.jobId))].filter(Boolean).join(' · ');
       text(row.querySelector('[data-field="target"]'), target || '—');
-      text(row.querySelector('[data-field="at"]'), formatTime(event.at)); rows.append(row);
+      text(row.querySelector('[data-field="at"]'), event.at ? new Date(event.at).toLocaleString() : 'Unknown'); rows.append(row);
     }
     $('auditRows').replaceChildren(rows); text($('auditCount'), all.length); $('auditPanel').hidden = !events.length;
     text($('auditLatest'), all[0]?.at ? 'Most recent: ' + formatTime(all[0].at) : '');
@@ -241,7 +253,8 @@
     $(view + 'View').setAttribute('aria-busy', 'true'); $('refreshButton').disabled = true;
     render[view]();
     try {
-      const data = await api(views[view][2], { signal: controller.signal });
+      const params=view==='audit' && state.me.companyAudit ? '?'+new URLSearchParams({offset:String(auditOffset),q:$('auditSearch').value.trim()}) : '';
+      const data = await api(views[view][2]+params, { signal: controller.signal });
       if (requestId !== state.refreshId || view !== state.view) return;
       if (!Array.isArray(data)) throw new Error('The server returned an unexpected list. Refresh to try again.');
       state.data[view] = data.filter(row => row && typeof row === 'object');
@@ -496,7 +509,18 @@
     const viewButton = target?.closest('[data-view]');
     if (viewButton) { event.preventDefault(); setView(viewButton.dataset.view); return; }
     const closeButton = target?.closest('[data-close]');
-    if (closeButton && ['commandDialog', 'jobDialog', 'deviceLabelDialog'].includes(closeButton.dataset.close)) { $(closeButton.dataset.close).close(); return; }
+    if (closeButton && ['commandDialog', 'jobDialog', 'deviceLabelDialog', 'removeDialog'].includes(closeButton.dataset.close)) { $(closeButton.dataset.close).close(); return; }
+    const remove=target?.closest('[data-action="remove"]');
+    if (remove && state.me?.canRemove) {
+      const d=deviceById(remove.dataset.deviceId);
+      if (!d || d.inventoryOnly) return;
+      $('removeForm').dataset.id=d.deviceId;
+      $('removeConfirmation').value='';
+      $('removeSubmit').disabled=true; $('removeError').hidden=true;
+      text($('removeTarget'),[d.agentName||d.name,d.deviceId].join(' · '));
+      text($('removePhrase'),'Type REMOVE '+d.deviceId.slice(-8)+' to confirm');
+      $('removeDialog').showModal(); return;
+    }
     const labelButton = target?.closest('[data-action="device-label"]');
     if (labelButton && !labelButton.disabled) { editDeviceLabel(labelButton.dataset.deviceId); return; }
     const commandButton = target?.closest('[data-action="command"]');
@@ -504,7 +528,7 @@
     const jobButton = target?.closest('[data-action="job"]');
     if (jobButton) openJob(jobButton.dataset.jobId);
   });
-  for (const id of ['commandDialog', 'jobDialog', 'deviceLabelDialog']) {
+  for (const id of ['commandDialog', 'jobDialog', 'deviceLabelDialog', 'removeDialog']) {
     $(id).addEventListener('keydown', event => {
       if (event.key !== 'Tab') return;
       const dialog = $(id);
@@ -536,7 +560,30 @@
   $('signoutButton').addEventListener('click', signOut);
   for (const id of ['deviceSearch', 'deviceFilter']) $(id).addEventListener(id.endsWith('Search') ? 'input' : 'change', renderDevices);
   for (const id of ['jobSearch', 'jobFilter']) $(id).addEventListener(id.endsWith('Search') ? 'input' : 'change', renderJobs);
-  $('auditSearch').addEventListener('input', renderAudit);
+  $('auditSearch').addEventListener('input',()=>{
+    if(!state.me?.companyAudit)return renderAudit();
+    auditOffset=0; clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>{if(state.view==='audit')refreshActive();},250);
+  });
+  $('auditPrev').onclick=()=>{auditOffset=Math.max(0,auditOffset-100);refreshActive();};
+  $('auditNext').onclick=()=>{auditOffset+=100;refreshActive();};
+  let removing=false;
+  $('removeConfirmation').oninput=()=>{
+    $('removeSubmit').disabled=removing||$('removeConfirmation').value!=='REMOVE '+$('removeForm').dataset.id.slice(-8);
+  };
+  $('removeForm').onsubmit=async event=>{
+    event.preventDefault();
+    if(removing||!state.me?.canRemove||$('removeSubmit').disabled)return;
+    const device_id=$('removeForm').dataset.id, confirmation=$('removeConfirmation').value;
+    removing=true; $('removeSubmit').disabled=true;
+    try{
+      const result=await api('/api/devices/remove',{method:'POST',json:{device_id,confirmation}});
+      if(!result.removed||result.deviceId!==device_id)throw new Error('Removal was not confirmed. Check Audit.');
+      $('removeDialog').close(); await refreshActive();
+      notice('Device removed. The audit record has been saved.','success');
+    }catch(error){text($('removeError'),safeMessage(error));$('removeError').hidden=false;}
+    finally{removing=false;$('removeConfirmation').oninput();}
+  };
   $('listLayout').addEventListener('click', () => { state.layout = 'list'; storage.set('layout', 'list'); renderDevices(); });
   $('cardLayout').addEventListener('click', () => { state.layout = 'cards'; storage.set('layout', 'cards'); renderDevices(); });
   $('themeButton').addEventListener('click', () => {

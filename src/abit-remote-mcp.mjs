@@ -13,8 +13,13 @@ export function createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,native
   const job=z.string().uuid();
   function register(name,description,inputSchema,readOnly,fn){
     server.registerTool(name,{description,inputSchema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:readOnly,openWorldHint:true}},async args=>{
-      try{await requireWorkIdentity(ctx);if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.requested',{sessionId:args.session_id||null});const result=await fn(args);if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.returned');return result?.__mcpContent?{content:result.__mcpContent}:{content:[{type:'text',text:JSON.stringify(result)}]};}
-      catch(error){if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.error',{code:error?.code||'OPERATION_FAILED'});return {isError:true,content:[{type:'text',text:JSON.stringify({error:publicError(error)})}]};}
+      const auditDevice=typeof args.device_id==='string' && /^node\/console\/[A-Za-z0-9@$]{64}$/.test(args.device_id) && name!=='native_desktop_action';
+      try{await requireWorkIdentity(ctx);
+        if(auditDevice)jobs.audit(ctx.userId,args.device_id,null,'mcp.'+name+'.requested');
+        if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.requested',{sessionId:args.session_id||null});const result=await fn(args);
+        if(auditDevice)jobs.audit(ctx.userId,args.device_id,null,'mcp.'+name+'.returned');
+        if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.returned');return result?.__mcpContent?{content:result.__mcpContent}:{content:[{type:'text',text:JSON.stringify(result)}]};}
+      catch(error){if(auditDevice)jobs.audit(ctx.userId,args.device_id,null,'mcp.'+name+'.error');if(name==='native_desktop_action')jobs.audit(ctx.userId,args.device_id,null,'desktop.'+args.action+'.error',{code:error?.code||'OPERATION_FAILED'});return {isError:true,content:[{type:'text',text:JSON.stringify({error:publicError(error)})}]};}
     });
   }
   register('who_am_i','Show the connected ABiT account and platform identity. Device grants are enforced by the device service.',{},true,async()=>({

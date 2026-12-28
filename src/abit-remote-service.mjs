@@ -64,7 +64,7 @@ export function safeDevice(device) {
   };
 }
 export class RemoteService {
-  constructor({ jobs, meshFactory, envelopeFactory = buildCommandEnvelope, journalDirectory = '~/.abit-remote/jobs' }) { this.journalDirectory=journalDirectory; this.jobs = jobs; this.meshFactory = meshFactory; this.envelopeFactory = envelopeFactory; this.queues = new Map(); this.active = new Set(); this.executingJobs = new Set(); }
+  constructor({ jobs, meshFactory, activity, envelopeFactory = buildCommandEnvelope, journalDirectory = '~/.abit-remote/jobs' }) { this.journalDirectory=journalDirectory; this.activity=activity; this.jobs = jobs; this.meshFactory = meshFactory; this.envelopeFactory = envelopeFactory; this.queues = new Map(); this.active = new Set(); this.executingJobs = new Set(); }
   async withMesh(ctx, operation) {
     const client = this.meshFactory(ctx);
     try {
@@ -77,7 +77,7 @@ export class RemoteService {
     if (typeof deviceId !== 'string' || !deviceId.startsWith('node/')) throw Object.assign(new Error('Select an explicit deviceId from list_devices'), { code: 'INVALID_DEVICE' });
     return this.withMesh(ctx, async client => {
       const device = (await client.listDevices()).find(d => d._id === deviceId);
-      if (!device) throw Object.assign(new Error('Device was not found or access was revoked'), { code: 'DEVICE_DENIED' });
+      if (!device || this.activity?.blocked(deviceId)) throw Object.assign(new Error('Device was not found or access was revoked'), { code: 'DEVICE_DENIED' });
       return operation(client, device);
     });
   }
@@ -88,7 +88,7 @@ export class RemoteService {
       displayName: label.displayName || null, endpointAlias: label.endpointAlias || null, lookupReferences: label.lookupReferences };
   }
   async listDevices(ctx) {
-    return this.withMesh(ctx, async client => (await client.listDevices()).map(device => this.displayDevice(ctx, device)));
+    return this.withMesh(ctx, async client => (await client.listDevices()).filter(d=>!this.activity?.blocked(d._id)).map(device => this.displayDevice(ctx, device)));
   }
   async resolveDevice(ctx, reference) {
     return resolveDeviceReference(await this.listDevices(ctx), reference);

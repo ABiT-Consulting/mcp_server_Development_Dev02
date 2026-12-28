@@ -19,6 +19,7 @@ import {AttendedRegistry,installAttended} from './abit-attended-support.mjs';
 import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
 import {REMOTE_BRAND} from './abit-remote-brand.mjs';
+import activityStore from './abit-company-activity.cjs';
 import companyInventory from './abit-company-inventory.cjs';
 import {isAdNativeIdentity,validateAdConfiguration} from './abit-ad-profile.mjs';
 import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
@@ -96,7 +97,7 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,proxy,agentProxy,nativeBridge,attendedCleanup,staffSessions;
+  let auth,jobs,activity,proxy,agentProxy,nativeBridge,attendedCleanup,staffSessions;
   const attendedOperators=new Set();
   let attendedClientBytes;
   try{
@@ -123,7 +124,10 @@ export function createRemotePlatform(options={}){
     };
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
     const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
-    const service=new RemoteService({jobs,meshFactory,journalDirectory:options.remoteJournalDirectory});
+    if(options.companyInventory && options.ad && auth.devicePairing){
+      activity=activityStore.open(runtimeDirectory,{gateway:true});
+    }
+    const service=new RemoteService({jobs,meshFactory,activity,journalDirectory:options.remoteJournalDirectory});
     const browserBridge=options.browserBridgeFactory?options.browserBridgeFactory({service,jobs}):new BrowserBridge({service,jobs,remoteRoot:options.remoteBrowserRoot});
     if(options.pollIntervalMs)service.pollIntervalMs=options.pollIntervalMs;
     nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
@@ -168,13 +172,24 @@ export function createRemotePlatform(options={}){
       try{if(!['GET','HEAD','OPTIONS'].includes(req.method))auth.requireDashboardCsrf(req);next();}
       catch(error){next(error);}
     });
-    api.get('/me',(req,res)=>res.json({attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    api.get('/me',(req,res)=>res.json({companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
     api.get('/devices',async(req,res)=>{
       const ctx=req.abitPrincipal;
       const own=await service.listDevices(ctx);
       const shared=options.companyInventory===true && options.ad &&
         isAdNativeIdentity({_id:ctx.userId,email:ctx.email},options.ad);
-      res.json(shared ? companyInventory.merge(runtimeDirectory,own) : own);
+      const devices=shared ? companyInventory.merge(runtimeDirectory,own) : own;
+      res.json(activity?devices.filter(d=>!activity.blocked(d.deviceId)):devices);
+    });
+    api.post('/devices/remove',async(req,res)=>{
+      const ctx=req.abitPrincipal;
+      if(!activity || !activityStore.isAdmin(ctx))return res.status(403).json({error:{code:'ADMIN_REQUIRED'}});
+      const {device_id,confirmation}=req.body||{};
+      const result=await service.permittedDevice(ctx,device_id,async(_client,device)=>{
+        await requireWorkIdentity(ctx);
+        return activity.remove(ctx,device,confirmation);
+      });
+      res.json(result);
     });
     api.put('/devices/label',async(req,res)=>res.json(await service.setDeviceLabel(req.abitPrincipal,req.body)));
     api.get('/jobs',(req,res)=>res.json(jobs.list(req.abitPrincipal.userId,Number(req.query.limit)||50)));
@@ -182,7 +197,7 @@ export function createRemotePlatform(options={}){
     api.post('/jobs',async(req,res)=>res.status(202).json(await service.submitShell(req.abitPrincipal,req.body)));
     api.post('/jobs/:id/cancel',async(req,res)=>res.json(await service.cancelJob(req.abitPrincipal,req.params.id)));
     api.post('/jobs/:id/reconcile',async(req,res)=>res.json(await service.reconcileJob(req.abitPrincipal,req.params.id)));
-    api.get('/audit',(req,res)=>res.json(jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    api.get('/audit',(req,res)=>res.json(activity?activity.list(req.abitPrincipal,req.query.limit,req.query.offset,req.query.q):jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
     if(options.enableAttendedSupport===true){
       const allowedOperators=attendedOperators;
@@ -344,10 +359,10 @@ export function createRemotePlatform(options={}){
       await new Promise(resolve=>server.listening?server.close(resolve):resolve());
       await nativeBridge?.close();
       await service.waitForIdle();
-      auth.close();jobs.close();releaseLock();
+      activity?.close();auth.close();jobs.close();releaseLock();
     }
     return {app,server,service,jobs,auth,publicUrl,close};
-  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();proxy?.close();agentProxy?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();proxy?.close();agentProxy?.close();activity?.close();auth?.close();jobs?.close();releaseLock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){

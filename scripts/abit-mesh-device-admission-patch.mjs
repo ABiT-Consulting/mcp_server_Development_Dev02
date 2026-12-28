@@ -11,7 +11,8 @@ export const MESH_DEVICE_ADMISSION_PATCH = Object.freeze({
   patchId: 'abit-meshcentral-1.3.2-device-admission-1', meshVersion: '1.3.2',
   originalSha256: '5671c74da342f9f09bce24240d3a9320b7cab3f0a9f94d9f52bb40f8db25aba4',
   patchedSha256: '797a7d2bcd09ef17d6ea1e57a36eece866b9e1509f6f8539fb77b9223ea62c7c',
-  guardSha256: '6659431e16d4a5ad6e9e98e8bbe29215acc7694ce9eacf57623af6745b0d1229'
+  previousGuardSha256: '6659431e16d4a5ad6e9e98e8bbe29215acc7694ce9eacf57623af6745b0d1229',
+  guardSha256: 'd8df58bd559b5714cebba6a5f9f2564d6771c7c974b75d36b5c0b086ef7ad266'
 });
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const fault = code => Object.assign(new Error(code), { code });
@@ -117,7 +118,12 @@ export async function verifyDeviceAdmissionPatch({ meshRoot } = {}) {
 }
 export async function applyDeviceAdmissionPatch({ meshRoot } = {}) {
   const data = await snapshot(meshRoot), destination = path.join(data.root, 'abit-device-admission.cjs');
-  if (data.hash === MESH_DEVICE_ADMISSION_PATCH.patchedSha256) return { ...await verifyDeviceAdmissionPatch({ meshRoot: data.root }), changed: false };
+  const existingPatch = data.hash === MESH_DEVICE_ADMISSION_PATCH.patchedSha256;
+  if (existingPatch) {
+    const current = sha((await regular(destination,128*1024)).bytes);
+    if (current === MESH_DEVICE_ADMISSION_PATCH.guardSha256) return { ...await verifyDeviceAdmissionPatch({meshRoot:data.root}), changed:false };
+    if (current !== MESH_DEVICE_ADMISSION_PATCH.previousGuardSha256) throw fault('MESH_ADMISSION_GUARD_HASH');
+  }
   const patched = patchMeshDeviceAdmissionSource(data.source.bytes);
   const temporary = [], suffix = '.abit-admission-' + randomBytes(12).toString('hex') + '.tmp';
   async function staged(filename, bytes, mode) {
@@ -128,14 +134,14 @@ export async function applyDeviceAdmissionPatch({ meshRoot } = {}) {
   }
   try {
     // Refuse to overwrite any unrelated adjacent helper.
-    try { const prior = await regular(destination, 128 * 1024); if (sha(prior.bytes) !== MESH_DEVICE_ADMISSION_PATCH.guardSha256) throw fault('MESH_ADMISSION_GUARD_HASH'); }
+    try { const prior = await regular(destination, 128 * 1024); if (sha(prior.bytes) !== (existingPatch ? MESH_DEVICE_ADMISSION_PATCH.previousGuardSha256 : MESH_DEVICE_ADMISSION_PATCH.guardSha256)) throw fault('MESH_ADMISSION_GUARD_HASH'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     const guardTemp = await staged(destination, data.guard.bytes, 0o600);
     const sourceTemp = await staged(data.sourcePath, patched, data.source.stat.mode & 0o777);
     const fresh = await snapshot(data.root);
     if (fresh.hash !== data.hash || fresh.source.stat.ino !== data.source.stat.ino) throw fault('MESH_ADMISSION_PATCH_CHANGED');
     await rename(guardTemp, destination);
-    await rename(sourceTemp, data.sourcePath);
+    if (!existingPatch) await rename(sourceTemp, data.sourcePath);
     return { ...await verifyDeviceAdmissionPatch({ meshRoot: data.root }), changed: true };
   } finally { await Promise.all(temporary.map(filename => rm(filename, { force: true }))); }
 }

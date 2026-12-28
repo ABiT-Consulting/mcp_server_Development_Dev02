@@ -7,7 +7,8 @@ const groupPattern = /^mesh\/[^/]*\/[A-Za-z0-9@$]{64}$/;
 const nodePattern = /^node\/[^/]*\/[A-Za-z0-9@$]{64}$/;
 
 function prepareDeviceAdmissionRegistry(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS abit_device_admissions (
+  db.exec(`CREATE TABLE IF NOT EXISTS ar_removed_nodes(node_id TEXT PRIMARY KEY,actor TEXT NOT NULL,name TEXT NOT NULL,at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS abit_device_admissions (
     group_id TEXT PRIMARY KEY, pairing_id TEXT NOT NULL UNIQUE, owner_user_id TEXT NOT NULL,
     node_id TEXT UNIQUE, state TEXT NOT NULL CHECK(state IN ('pending','bound','accepted','revoked')),
     first_admit_until INTEGER NOT NULL, accepted_at INTEGER, revoked_at INTEGER
@@ -44,6 +45,7 @@ function createDeviceAdmissionGuard({ databasePath, now = () => Math.floor(Date.
       let current;
       try { current = fs.lstatSync(databasePath, { bigint: true }); } catch { fenced = true; return { allowed: false, managed: true, reason: 'registry_unavailable' }; }
       if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino || (process.platform !== 'win32' && ((Number(current.mode) & 0o077) !== 0 || current.uid !== stat.uid))) { fenced = true; return { allowed: false, managed: true, reason: 'registry_replaced' }; }
+      if (db.prepare('SELECT 1 FROM ar_removed_nodes WHERE node_id=?').get(nodeId)) return { allowed:false, managed:true, reason:'admin_removed' };
       const rows = db.prepare('SELECT * FROM abit_device_admissions WHERE group_id=? OR node_id=?').all(groupId, nodeId);
       const group = rows.find(value => value.group_id === groupId);
       // A public certificate ID is not proof of possession. An unadmitted bind

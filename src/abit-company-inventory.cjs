@@ -50,6 +50,10 @@ function merge(directory, own) {
 }
 function observe(parent, db, web, directory) {
   const registry = new DatabaseSync(path.join(directory,'auth.sqlite'),{readOnly:true});
+  const activity = require('./abit-company-activity.cjs').open(directory);
+  parent.AddEventDispatch(['*'],{HandleEvent(_source,event){
+    try { activity.record(event); } catch { console.error('Company activity write failed'); }
+  }});
   const admitted = registry.prepare('SELECT group_id,node_id,state,revoked_at FROM abit_device_admissions');
   let busy = false, failed = false;
   const warn = () => {
@@ -65,7 +69,12 @@ function observe(parent, db, web, directory) {
           if (err || !Array.isArray(nodes)) return warn();
           const entries = new Map(admitted.all().map(a=>[a.group_id,a]));
           const devices = project(nodes,web.meshes,entries,id=>(parent.GetConnectivityState(id)?.connectivity & 1)!==0);
-          publish(directory,devices);
+          const visible=devices.filter(d=>!activity.blocked(d.deviceId));
+          activity.sync(web.users,visible);
+          for(const id of Object.keys(web.wsagents||{})){
+            if(activity.blocked(id))web.wsagents[id]?.close(1);
+          }
+          publish(directory,visible);
           failed = false; busy = false;
         } catch { warn(); }
       });

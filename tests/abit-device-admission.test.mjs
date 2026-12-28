@@ -202,3 +202,12 @@ test('guard source tolerates checkout line endings but rejects any code change',
   assert.deepEqual(reviewedAdmissionGuardSource(lf.toString().replace(/\n/g, '\r\n')), lf);
   assert.throws(() => reviewedAdmissionGuardSource(Buffer.concat([lf, Buffer.from('// changed')])), { code: 'MESH_ADMISSION_GUARD_HASH' });
 });
+
+test('removed legacy node cannot rejoin through a different group',t=>{
+ const f=fixture(t), g=f.guard();
+ assert.equal(g.check({nodeId,groupId}).allowed,true);
+ f.db.prepare('INSERT INTO ar_removed_nodes VALUES (?,?,?,?)').run(nodeId,'admin','test',1);
+ assert.equal(g.check({nodeId,groupId}).reason,'admin_removed');
+ assert.equal(g.check({nodeId,groupId:'mesh/console/'+'T'.repeat(64)}).allowed,false);
+ assert.equal(g.check({nodeId:'node/console/'+'F'.repeat(64),groupId}).allowed,true);
+});

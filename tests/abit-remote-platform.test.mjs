@@ -45,6 +45,12 @@ async function fixture(options={}){
     verified:true,publicUrl,databasePath:path.join(runtime,'auth.sqlite'),nodeArchiveBytes:options.nodeArchiveFixture
   };
   if(options.nodeArchiveFixture!==undefined)auth.devicePairing={};
+  if(options.activityFixture){
+    const {DatabaseSync}=await import("node:sqlite");
+    const {prepareDevicePairingRegistry}=await import("../src/abit-device-pairing.mjs");
+    const db=new DatabaseSync(path.join(runtime,"auth.sqlite"));
+    prepareDevicePairingRegistry(db);db.close();auth.devicePairing={};
+  }
   const platform=createRemotePlatform({...options,devicePairingRelease,publicUrl,runtimeDirectory:runtime,auth,meshFactory,pollIntervalMs:10});
   await new Promise(resolve=>platform.server.listen(port,'127.0.0.1',resolve));
   return {platform,publicUrl,runtime,principals,observedIps,async close(){await platform.close();rmSync(runtime,{recursive:true,force:true});}};
@@ -580,4 +586,25 @@ test('inventory excludes deleted, pending, unregistered pairing, revoked and for
   assert.deepEqual(read(accepted,{...node,domain:'other'}),[]);
   assert.deepEqual(read(accepted,node,{...group,deleted:1}),[]);
   assert.equal(read(null,node,{...group,desc:''}).length,1);
+});
+
+test('central removal requires dashboard administrator, CSRF and exact confirmation, retaining audit',async()=>{
+  const ad=adOptionsFromEnvironment(adEnvironmentFixture).ad;
+  const id='node/console/'+'T'.repeat(64);
+  const f=await fixture({ad,companyInventory:true,activityFixture:true,requireWorkIdentity:async()=>null,
+    devicesFor:()=>[{_id:id,meshid:'mesh/console/'+'X'.repeat(64),name:'Fixture'}]});
+  try{
+    Object.assign(f.principals.alice,{userId:'user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-37112',email:'jimran@abitcons.com',scope:'dashboard'});
+    const read=async path=>(await fetch(f.publicUrl+'/api/'+path,{headers:{'x-test-account':'alice'}})).json();
+    const remove=(account,confirmation='REMOVE TTTTTTTT',csrf='fixture-csrf')=>fetch(f.publicUrl+'/api/devices/remove',{method:'POST',
+      headers:{'x-test-account':account,'x-csrf-token':csrf,Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify({device_id:id,confirmation})});
+    assert.equal((await read('me')).canRemove,true);
+    assert.equal((await remove('bob')).status,403);
+    assert.equal((await remove('alice',undefined,'wrong')).status,403);
+    assert.equal((await remove('alice','wrong')).status,400);
+    assert.equal((await read('devices')).length,1);
+    assert.equal((await remove('alice')).status,200);
+    assert.deepEqual(await read('devices'),[]);
+    assert.equal((await read('audit'))[0].event,'device.removed');
+  }finally{await f.close();}
 });

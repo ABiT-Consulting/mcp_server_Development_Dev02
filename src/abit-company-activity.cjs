@@ -1,8 +1,12 @@
 'use strict';
 const {DatabaseSync}=require('node:sqlite');
 const path=require('node:path');
-const adminId='user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-37112';
-const isAdmin=ctx=>ctx?.userId===adminId && ctx.email?.toLowerCase()==='jimran@abitcons.com' && ctx.scope==='dashboard';
+const admins=new Map([
+  ['user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-37112','jimran@abitcons.com'],
+  ['user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117','jam.kamran@abitcons.com']
+]);
+const isAdmin=ctx=>ctx?.scope==='dashboard' && admins.has(ctx.userId) &&
+  typeof ctx.email==='string' && admins.get(ctx.userId)===ctx.email.toLowerCase();
 const nodePattern=/^node\/console\/[A-Za-z0-9@$]{64}$/;
 const fault=(status,message)=>Object.assign(new Error(message),{status,code:'DEVICE_REMOVAL_DENIED'});
 const relay={9:'relay.end',10:'terminal.end',11:'desktop.end',12:'files.end',13:'relay.start',14:'terminal.start',15:'desktop.start',16:'files.start',120:'local.start',121:'local.end'};

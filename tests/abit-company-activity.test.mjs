@@ -53,3 +53,16 @@ test('busy device and audit insertion failure both prevent removal',t=>{
  assert.equal(log.blocked(id),false);
  assert.equal(db.prepare('SELECT state FROM abit_device_admissions').get().state,'accepted');
 });
+test('Kamran and Jimran share admin audit and removal only as matching dashboard identities',t=>{
+ const {log,jobs}=fixture(t,true);
+ const kamran={...admin,userId:admin.userId.replace(/37112$/,'34117'),email:'Jam.Kamran@abitcons.com'};
+ for(const bad of [{...kamran,email:admin.email},{...admin,email:kamran.email},{...kamran,scope:'grant'},{scope:'dashboard'}]){
+   assert.equal(activity.isAdmin(bad),false);
+   assert.throws(()=>log.remove(bad,device,confirm),/administrator/);
+ }
+ jobs.audit(other.userId,id,null,'job.completed',{});
+ assert.equal(log.list(kamran)[0].event,'job.completed');
+ assert.throws(()=>log.remove(kamran,device,'wrong'),/Confirm/);
+ assert.equal(log.remove(kamran,device,confirm).removed,true);
+ assert.equal(log.list(admin,100,0,'device.removed')[0].actor,kamran.userId);
+});

@@ -193,7 +193,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   if(!sessions.has(s.key)||s.until<=now())throw deny(401);
   return s;
  }
- async function loginPassword(req,res,username,password){
+ async function loginPassword(req,res,username,password,returnTo){
   reap();
   if(closed||!sameOrigin(req)||sessions.size>=MAX_SESSIONS)throw deny(503);
   let result;
@@ -205,11 +205,11 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
    sessions.set(key,{key,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
    res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});
    diagnostic('password-login','verified');
-   return res.redirect(303,'/staff/attended');
+   return res.redirect(303,returnTo==='/attended'?'/staff/attended':'/staff/workspace');
   }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('password-login',e.status===503?'unavailable':'denied');throw e;}
  }
  function install(router){
-  router.get('/login',(req,res)=>res.redirect(303,getSession(req)?'/staff/attended':'/login'));
+  router.get('/login',(req,res)=>res.redirect(303,getSession(req)?'/staff/workspace':'/login'));
   router.post('/login',(req,res)=>{
    if(!sameOrigin(req)||closed)return page(res,'Request denied.',403);
    reap();if(flows.size>=MAX_FLOWS)return page(res,'Please retry shortly.',429);
@@ -231,7 +231,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
     const old=getSession(req);if(old)end(old);
     const raw=rand(),sessionKey=hash(raw),sid=rand(),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
     sessions.set(sessionKey,{key:sessionKey,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:sid,scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
-    diagnostic('session-created','verified');res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});return res.redirect(303,'/staff/attended');
+    diagnostic('session-created','verified');res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});return res.redirect(303,'/staff/workspace');
    }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('oauth-callback',e?.status===503?'unavailable':'denied');return page(res,e?.status===503?'Identity verification temporarily unavailable. <a href="/login">Retry sign-in</a>.':'Staff sign-in could not be verified. <a href="/login">Try again</a>.',e?.status===503?503:403);}
   });
   router.get('/logout',(req,res)=>{const s=getSession(req);return s?page(res,'<form method="post" action="/staff/logout"><input type="hidden" name="csrf" value="'+s.csrf+'"><button>Sign out</button></form>'):res.redirect(303,'/login');});

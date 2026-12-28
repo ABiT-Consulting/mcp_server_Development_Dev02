@@ -52,6 +52,29 @@ export function adOptionsFromEnvironment(environment={}){
   });
   return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
 }
+function staffWorkspace(email,download){
+  // Share the server dashboard styles without loading the server API client into an ERP session.
+  const shell=readFileSync(path.join(sourceDirectory,'abit-remote-ui.html'),'utf8');
+  const head=shell.slice(0,shell.indexOf('</head>')).replace('<script src="/assets/app.js" defer></script>','');
+  if(!head.includes('</style>')||head.includes('<script'))throw new Error('Invalid workspace template');
+  const address=String(email).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  return head+`</head><body>
+  <a class="skip" href="#main">Skip to content</a>
+  <aside class="sidebar" aria-label="Workspace navigation">
+    <a class="brand" href="/staff/workspace"><img class="brand-mark" src="/assets/ar-logo.png" alt="" width="40" height="40"><span><span class="brand-name">ABiT Remote</span><span class="brand-subtitle">Secure server access</span></span></a>
+    <p class="nav-caption">WORKSPACE</p>
+    <nav class="nav" aria-label="Main navigation"><form action="/staff/workspace"><button aria-current="page">Devices</button></form><form action="/staff/attended"><button>Remote support</button></form></nav>
+    <div class="sidebar-bottom"><div class="account"><div class="account-text"><strong>ERPNext staff</strong><span>${address}</span></div></div><a class="signout" href="/staff/logout">Sign out</a></div>
+  </aside>
+  <main class="main" id="main">
+    <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>Devices</h1><p class="subtitle">${address}</p></div>
+    <div class="header-actions">${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}<a class="button primary" href="/staff/attended">Remote support</a></div></header>
+    <div class="device-grid">
+      <section class="device-card"><h2>Your devices</h2><p>Sign in with your ABiT Windows account to see your assigned servers, jobs and audit history.</p><a class="button" href="/login?returnTo=%2F">Windows sign-in</a></section>
+      <section class="device-card"><h2>Attended support</h2><p>Enter the client ID on the next screen. The client must accept your request before you can connect.</p><a class="button" href="/staff/attended">Connect to a client</a></section>
+    </div>
+  </main></body></html>`;
+}
 export function createRemotePlatform(options={}){
   const publicUrl=validatePublicUrl(options.publicUrl||'http://127.0.0.1:3895');
   const meshBaseUrl=options.meshBaseUrl||'http://127.0.0.1:3896/console/';
@@ -191,13 +214,23 @@ export function createRemotePlatform(options={}){
         const staff=express.Router();
         staff.use(express.urlencoded({limit:'8kb',extended:false}));
         staffSessions.install(staff);
+        staff.get('/workspace',async(req,res)=>{
+          res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
+          try{
+            const session=await staffSessions.authenticate(req);
+            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes));
+          }catch(e){
+            if(e?.status===401||e?.status===403)return res.redirect(303,'/login');
+            return res.status(503).send('Workspace unavailable. Please retry.');
+          }
+        });
         staff.get('/attended',async(req,res)=>{
           try{await staffSessions.authenticate(req);}catch(e){
             const unavailable=e?.status===503;
             return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
           }
           res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
+          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/workspace">Device workspace</a> · <a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
           return res.type('html').send(html);
         });
         const staffApi=express.Router();

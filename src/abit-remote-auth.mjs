@@ -682,7 +682,7 @@ export function createRemoteAuth({
           /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username.trim())) {
         delete req.body.password; delete req.body.token;
         if(form.previous_sid||sessionRecord(req))return showLogin(req,res,form.return_to,'Sign out of the current server account before switching accounts.',409);
-        try{return await portalPassword(req,res,username.trim().toLowerCase(),password);}
+        try{return await portalPassword(req,res,username.trim().toLowerCase(),password,form.return_to);}
         catch(error){return showLogin(req,res,form.return_to,error.status===503?'Portal verification temporarily unavailable. Please try again.':'Sign-in failed. Check your approved email and ERP password.',error.status===503?503:401);}
       }
       if (adConfiguration && !recovery && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {

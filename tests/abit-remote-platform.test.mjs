@@ -453,18 +453,27 @@ test('staff signs in directly from the existing gateway login without changing t
     assert.equal(old.status,303);assert.equal(old.headers.get('location'),'/login');
     const start=await req('/staff/login',{method:'POST',headers:{Origin:publicUrl},redirect:'manual'});
     assert.equal(start.status,303);assert.equal(start.headers.get('location'),'https://erp.abit.ai/login');
-    async function login(username,password){
-      const form=await req('/login'),csrf=(await form.text()).match(/name="csrf" value="([^"]+)"/)[1];
+    async function login(username,password,path='/login'){
+      const form=await req(path),csrf=(await form.text()).match(/name="csrf" value="([^"]+)"/)[1];
       const Cookie=form.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
       return req('/login',{method:'POST',redirect:'manual',headers:{Origin:publicUrl,Cookie},body:new URLSearchParams({csrf,username,password})});
     }
     assert.equal((await login('staff@example.test','wrong')).status,401);
     const operator=await login('  Staff@Example.Test  ','fixture-success');
-    assert.equal(operator.status,303);assert.equal(operator.headers.get('location'),'/staff/attended');
+    assert.equal(operator.status,303);assert.equal(operator.headers.get('location'),'/staff/workspace');
+    const direct=await login('staff@example.test','fixture-success','/login?returnTo=%2Fattended');
+    assert.equal(direct.headers.get('location'),'/staff/attended');
     const customer=await login('customer@example.test','fixture-success');
     assert.equal(customer.status,401);
     const Cookie=operator.headers.getSetCookie().find(c=>c.startsWith('__Secure-abit_staff_session=')).split(';')[0];
     const read=route=>req(route,{headers:{Cookie},redirect:'manual'});
+    assert.equal((await req('/staff/workspace',{redirect:'manual'})).status,303);
+    const workspace=await read('/staff/workspace');
+    assert.equal(workspace.status,200);assert.match(workspace.headers.get('cache-control'),/no-store/);
+    const body=await workspace.text();
+    assert.match(body,/Your devices/);assert.match(body,/staff@example.test/);
+    assert.ok(body.includes('href="/staff/attended"'));
+    assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/connect"|\/console\//);
     assert.equal((await read('/staff/attended')).status,200);
     assert.equal((await (await read('/staff/api/me')).json()).email,'staff@example.test');
     assert.equal((await read('/api/devices')).status,401);

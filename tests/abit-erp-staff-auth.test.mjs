@@ -63,7 +63,7 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
   assert.equal((await req('/staff/callback?state=wrong&code=invalid',{headers:{Cookie:flowCookie}})).status,403);
   assert.equal(completed,0);
   const done=await req('/staff/callback?state='+state+'&code=valid',{headers:{Cookie:flowCookie}});
-  assert.equal(done.status,303);assert.equal(completed,1);
+  assert.equal(done.status,303);assert.equal(done.headers.get("location"),"/staff/workspace");assert.equal(completed,1);
   const sessionCookie=cookie(done,'session');
   const me=await req('/staff/api/me',{headers:{Cookie:sessionCookie}}).then(r=>r.json());
   assert.equal(me.email,staff);assert.equal(me.meshCookie,undefined);
@@ -97,8 +97,9 @@ test('staff-only browser flow binds state, isolates native routes, requires CSRF
   verified='unavailable';await new Promise(resolve=>setTimeout(resolve,5100));
   assert.equal((await req('/staff/attended',{headers:{Cookie:cookie2}})).status,503);
   assert.equal(revokeCount,1);
+  assert.equal((await req('/staff/workspace',{headers:{Cookie:cookie2}})).status,503);
   verified=true;assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,200);
-  const landing=await req('/staff/login',{headers:{Cookie:cookie2}});assert.equal(landing.status,303);assert.equal(landing.headers.get('location'),'/staff/attended');
+  const landing=await req('/staff/login',{headers:{Cookie:cookie2}});assert.equal(landing.status,303);assert.equal(landing.headers.get('location'),'/staff/workspace');
   verified=false;await new Promise(resolve=>setTimeout(resolve,5100));
   assert.equal((await req('/staff/api/me',{headers:{Cookie:cookie2}})).status,403);assert.equal(revokeCount,2);
  }finally{await platform.close();rmSync(runtime,{recursive:true,force:true});}

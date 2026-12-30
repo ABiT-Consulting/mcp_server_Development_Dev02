@@ -73,11 +73,16 @@ export class RemoteService {
       return await operation(client);
     } finally { client.close(); }
   }
+  visibleDevice(ctx,device) {
+    if(!device?._id)return false;
+    if(this.activity?.owns)return this.activity.owns(ctx.userId,device.meshid,device._id);
+    return !this.activity?.blocked(device._id);
+  }
   async permittedDevice(ctx, deviceId, operation) {
     if (typeof deviceId !== 'string' || !deviceId.startsWith('node/')) throw Object.assign(new Error('Select an explicit deviceId from list_devices'), { code: 'INVALID_DEVICE' });
     return this.withMesh(ctx, async client => {
       const device = (await client.listDevices()).find(d => d._id === deviceId);
-      if (!device || this.activity?.blocked(deviceId)) throw Object.assign(new Error('Device was not found or access was revoked'), { code: 'DEVICE_DENIED' });
+      if (!this.visibleDevice(ctx,device)) throw Object.assign(new Error('Device was not found or access was revoked'), { code: 'DEVICE_DENIED' });
       return operation(client, device);
     });
   }
@@ -88,7 +93,7 @@ export class RemoteService {
       displayName: label.displayName || null, endpointAlias: label.endpointAlias || null, lookupReferences: label.lookupReferences };
   }
   async listDevices(ctx) {
-    return this.withMesh(ctx, async client => (await client.listDevices()).filter(d=>!this.activity?.blocked(d._id)).map(device => this.displayDevice(ctx, device)));
+    return this.withMesh(ctx, async client => (await client.listDevices()).filter(d=>this.visibleDevice(ctx,d)).map(device => this.displayDevice(ctx, device)));
   }
   async resolveDevice(ctx, reference) {
     return resolveDeviceReference(await this.listDevices(ctx), reference);
@@ -100,7 +105,10 @@ export class RemoteService {
       return this.displayDevice(ctx, device);
     });
   }
-  async listGroups(ctx) { return this.withMesh(ctx, client => client.listGroups()); }
+  async listGroups(ctx) {
+    return this.withMesh(ctx, async client => (await client.listGroups())
+      .filter(group=>!this.activity?.owns || this.activity.owns(ctx.userId,group._id)));
+  }
   enqueue(deviceId, task) {
     const prior = this.queues.get(deviceId) || Promise.resolve();
     const promise = prior.catch(() => {}).then(task);

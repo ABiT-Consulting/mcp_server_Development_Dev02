@@ -21,8 +21,7 @@ import {ensurePrivateDirectory} from './abit-private-runtime.mjs';
 import {renderDeviceConnect} from './abit-remote-connect.mjs';
 import {REMOTE_BRAND} from './abit-remote-brand.mjs';
 import activityStore from './abit-company-activity.cjs';
-import companyInventory from './abit-company-inventory.cjs';
-import {isAdNativeIdentity,validateAdConfiguration} from './abit-ad-profile.mjs';
+import {validateAdConfiguration} from './abit-ad-profile.mjs';
 import {loadDevicePairingRelease,WINDOWS_NODE_ARCHIVE} from './abit-device-pairing-release.mjs';
 
 const sourceDirectory=path.dirname(fileURLToPath(import.meta.url));
@@ -226,14 +225,7 @@ export function createRemotePlatform(options={}){
       res.sendStatus(204);
     });
     api.get('/me',(req,res)=>res.json({companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
-    api.get('/devices',async(req,res)=>{
-      const ctx=req.abitPrincipal;
-      const own=await service.listDevices(ctx);
-      const shared=options.companyInventory===true && options.ad &&
-        isAdNativeIdentity({_id:ctx.userId,email:ctx.email},options.ad);
-      const devices=shared ? companyInventory.merge(runtimeDirectory,own) : own;
-      res.json(activity?devices.filter(d=>!activity.blocked(d.deviceId)):devices);
-    });
+    api.get('/devices',async(req,res)=>res.json(await service.listDevices(req.abitPrincipal)));
     api.post('/devices/remove',async(req,res)=>{
       const ctx=req.abitPrincipal;
       if(!activity || !activityStore.isAdmin(ctx))return res.status(403).json({error:{code:'ADMIN_REQUIRED'}});
@@ -250,7 +242,7 @@ export function createRemotePlatform(options={}){
     api.post('/jobs',async(req,res)=>res.status(202).json(await service.submitShell(req.abitPrincipal,req.body)));
     api.post('/jobs/:id/cancel',async(req,res)=>res.json(await service.cancelJob(req.abitPrincipal,req.params.id)));
     api.post('/jobs/:id/reconcile',async(req,res)=>res.json(await service.reconcileJob(req.abitPrincipal,req.params.id)));
-    api.get('/audit',(req,res)=>res.json(activity?activity.list(req.abitPrincipal,req.query.limit,req.query.offset,req.query.q):jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    api.get('/audit',(req,res)=>res.json(activity?activity.list(req.abitPrincipal,req.query.limit,req.query.offset,req.query.q,{ownOnly:true}):jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
     if(options.enableAttendedSupport===true){
       const allowedOperators=attendedOperators;

@@ -23,6 +23,14 @@ function open(directory,{gateway=false}={}){
     CREATE UNIQUE INDEX IF NOT EXISTS ar_first_added ON ar_activity(node) WHERE event='device.added';`);
   if(gateway)db.prepare('ATTACH DATABASE ? AS history').run(path.join(directory,'jobs.sqlite'));
   const removed=db.prepare('SELECT 1 FROM ar_removed_nodes WHERE node_id=?');
+  // A native group grant alone does not prove permanent pairing ownership.
+  const paired=db.prepare(`SELECT node_id FROM abit_device_admissions
+    WHERE group_id=? AND owner_user_id=? AND state='accepted' AND revoked_at IS NULL`);
+  function owns(userId,groupId,nodeId){
+    if(!userId||!groupId)return false;
+    const row=paired.get(groupId,userId);
+    return !!row?.node_id && (nodeId===undefined||row.node_id===nodeId) && !blocked(row.node_id);
+  }
   const blocked=id=>!!removed.get(id);
   const insert=db.prepare('INSERT INTO ar_activity(at,actor,node,event,name,duration) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING');
   const actorName=db.prepare('INSERT INTO ar_actor_names VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name WHERE name!=excluded.name');
@@ -63,8 +71,8 @@ function open(directory,{gateway=false}={}){
       return {removed:true,deviceId:id};
     }catch(error){db.exec('ROLLBACK');throw error;}
   }
-  function list(ctx,limit=100,offset=0,search=''){
-    const filter=isAdmin(ctx)?'':' AND actor=?';
+  function list(ctx,limit=100,offset=0,search='',{ownOnly=false}={}){
+    const filter=!ownOnly&&isAdmin(ctx)?'':' AND actor=?';
     const queryText=String(search).trim().toLowerCase().slice(0,120);
     const query=`WITH all_events AS (
       SELECT 'A'||seq AS ref,at,actor,node,event,name,duration,NULL AS job FROM ar_activity
@@ -77,6 +85,6 @@ function open(directory,{gateway=false}={}){
       .map(r=>({seq:r.ref,at:new Date(r.at).toISOString(),event:r.event,actor:r.account,deviceId:r.node,deviceName:r.device,jobId:r.job,
         detail:{message:r.duration==null?'':r.duration+' s'}}));
   }
-  return {blocked,sync,record,remove,list,close:()=>db.close()};
+  return {owns,blocked,sync,record,remove,list,close:()=>db.close()};
 }
 module.exports={open,isAdmin};

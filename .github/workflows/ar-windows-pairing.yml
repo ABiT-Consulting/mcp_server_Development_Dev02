@@ -1,0 +1,24 @@
+name: AR Windows pairing tests
+on:
+  push:
+    branches: [fix/permanent-device-flow-1230]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .runtime | Out-Null
+          node --test --test-reporter=tap tests/abit-connect-windows.test.mjs | Tee-Object -FilePath windows.tap
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path windows.tap -Pattern '^# skipped 0$')) { exit 1 }

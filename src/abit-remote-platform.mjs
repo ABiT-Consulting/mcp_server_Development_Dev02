@@ -325,8 +325,9 @@ export function createRemotePlatform(options={}){
         staff.get('/attended',async(req,res)=>{
           let session;
           try{session=await staffSessions.authenticate(req);}catch(e){
-            const unavailable=e?.status===503;
-            return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
+            if(e?.status===401||e?.status===403)return res.redirect(303,'/login?returnTo=%2Fattended');
+            return res.status(503).set('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+              .type('html').send('<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>');
           }
           res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
           const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/workspace">Device workspace</a> · <a href="/staff/attended/download">Download client EXE</a> · '+staffLogoutForm(session.csrf)+'</div>');
@@ -345,7 +346,11 @@ export function createRemotePlatform(options={}){
           status:(ctx,b)=>registry.status(ctx,b.id,b.requestId),
           input:(ctx,b)=>registry.input(ctx,b.id,b.requestId,b.seq,b.event),
           stop:(ctx,b)=>registry.stopOperator(ctx,b.id,b.requestId)
-        }))staffApi.post('/attended/'+action,(req,res)=>{try{res.json(invoke(req.staffSession.ctx,req.body));}catch(e){res.status(e.status||500).json({error:{code:e.status?e.code:'INTERNAL_ERROR'}});}});
+        }))staffApi.post('/attended/'+action,(req,res)=>{try{
+          const result=invoke(req.staffSession.ctx,req.body);
+          if(action==='status'&&result.state==='active')staffSessions.renewActiveSupport(req,res,req.staffSession);
+          res.json(result);
+        }catch(e){res.status(e.status||500).json({error:{code:e.status?e.code:'INTERNAL_ERROR'}});}});
         staff.use('/api',staffApi);
         staff.get('/attended/download',async(req,res)=>{
           try{await staffSessions.authenticate(req);}catch{return res.sendStatus(403);}

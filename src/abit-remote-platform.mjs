@@ -311,6 +311,7 @@ export function createRemotePlatform(options={}){
           res.set({'Referrer-Policy':'same-origin','Cache-Control':'private, no-store'});
           next();
         });
+        staff.post('/logout',(req,res,next)=>{if(req.headers.origin===publicUrl)auth.clearPairing?.(req,res);next();});
         staffSessions.install(staff);
         staff.get('/workspace',async(req,res)=>{
           res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});

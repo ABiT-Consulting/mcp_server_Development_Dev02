@@ -1272,3 +1272,63 @@ test('device pairing uses the real auth session and rejects approval after accou
   assert.equal(expiredOwner.status,409,expiredOwner.text);
   assert.equal(expiredOwner.data.error.code,'PAIRING_APPROVAL_SESSION_EXPIRED');
 });
+
+test('ERPNext credentials authorize only one pairing, without dashboard or command privileges', async t => {
+  const assets=mkdtempSync(join(tmpdir(),'abit-auth-pairing-')), agent=Buffer.alloc(1024,4);
+  const nativePath=join(assets,'agent.exe');writeFileSync(nativePath,agent);
+  t.after(()=>rmSync(assets,{recursive:true,force:true}));
+  let groupCount=0;
+  const f=await fixture(t,{
+    publicUrl:'https://mcp.example.test',
+    ad:{realm:'ABITCONS.COM',upnSuffix:'abitcons.com',dcHostname:'devserver16.abitcons.com',searchBase:'DC=abitcons,DC=com',domainSid:'S-1-5-21-111-222-333',netbiosDomain:'ABITCONSULTING',requiredGroupSids:['S-1-5-21-111-222-333-513']},
+    staffSignInEnabled:true,
+    loginMesh:async({username,password})=>{
+      assert.equal(username,'erp-pair:operator@example.test');
+      assert.equal(password,PASSWORD);
+      return {cookie:'synthetic-private-session',identity:{_id:'user/console/~erp:'+'a'.repeat(64),email:'operator@example.test'}};
+    },
+    devicePairing:{
+      artifacts:{
+        nativeAgent:{path:nativePath,size:agent.length,sha384:createHash('sha384').update(agent).digest('hex')},
+        bootstrap:{url:'https://mcp.example.test/install/windows-bootstrap.ps1',sha256:'a'.repeat(64)},
+        nodeRuntime:{version:'24.24.0',url:'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip',sha256:'97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'}
+      },
+      backend:{
+        async provision(input){
+          groupCount++;
+          const groupId='mesh/console/'+Buffer.alloc(48,groupCount).toString('base64');
+          input.onGroupCreated(groupId);
+          const settings=Buffer.from('synthetic native package '+groupCount);
+          return {groupId,ownerUserId:input.userId,settingsBase64:settings.toString('base64'),settingsSha384:createHash('sha384').update(settings).digest('hex')};
+        },
+        async checkOnline(){return {online:false};}
+      }
+    }
+  });
+  const jar=new Map();
+
+  async function challenge(){
+    const response=await f.call('/pair/device/start',{method:'POST',headers:{Origin:''},json:{hostname:'TEST-SERVER',platform:'win32',architecture:'x64'}});
+    assert.equal(response.status,201,response.text);return response.data;
+  }
+  const first=await challenge(),target='/pair/approve?code='+first.userCode;
+  await login(f,jar,'operator@example.test',target);
+  assert.equal((await f.call('/session',{jar})).status,401);
+  assert.equal((await f.call('/api/device-pairings',{jar})).status,401);
+  const view=await f.call(target,{jar});
+  assert.equal(view.status,200,view.text);
+  assert.match(view.text,/operator@example.test/);
+  const form={csrf:hidden(view.text,'csrf'),sessionId:hidden(view.text,'sessionId'),userCode:first.userCode,decision:'approve'};
+  assert.equal((await f.call('/pair/approve',{method:'POST',jar,form:{...form,csrf:'bad'}})).status,403);
+  const approval=await f.call('/pair/approve',{method:'POST',jar,form});
+  assert.equal(approval.status,200,approval.text);
+  const reply=await f.call('/pair/device/package',{method:'POST',headers:{Origin:'',Authorization:'Bearer '+first.deviceToken},json:{pairingId:first.pairingId}});
+  assert.equal(reply.status,200,reply.text);
+  assert.equal(reply.data.ownerUserId,'user/console/~erp:'+'a'.repeat(64));
+  assert.doesNotMatch(reply.text,/synthetic-private-session/);
+  assert.equal((await f.call('/pair/approve',{method:'POST',jar,form})).status,401);
+  const next=await challenge();
+  await login(f,jar,'operator@example.test','/pair/approve');
+  f.advance(181);
+  assert.equal((await f.call('/pair/approve?code='+next.userCode,{jar})).status,303);
+});

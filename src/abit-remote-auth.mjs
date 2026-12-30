@@ -1,3 +1,4 @@
+import {createPairingSessions} from './abit-erp-pairing-session.mjs';
 import express from 'express';
 import { createGoogleSignIn, GOOGLE_CALLBACK, validateGoogleClientId } from './abit-google-signin.mjs';
 import { createEntraSignIn, validateEntraConfiguration } from './abit-entra-signin.mjs';
@@ -330,7 +331,7 @@ export function createRemoteAuth({
       const recoveryOpen = req.body?.mode === 'local-recovery' || (returnTo === '/console/' && req.query?.setup === 'complete');
       const recovery = adGoogleMigration ? '<details' + (recoveryOpen ? ' open' : '') + '><summary>Administrator recovery</summary><p>Use the existing imran administrator account for the management console. Its password and authenticator remain required; this account cannot connect an AI client.</p><form method="post" action="/login"><input type="hidden" name="csrf" value="' + csrf + '"><input type="hidden" name="mode" value="local-recovery"><label for="recovery-username">Administrator username</label><input id="recovery-username" name="username" value="imran" autocomplete="username" required maxlength="256"><label for="recovery-password">Administrator password</label><input id="recovery-password" name="password" type="password" autocomplete="current-password" required maxlength="4096"><label for="recovery-token">Authenticator code</label><input id="recovery-token" name="token" autocomplete="one-time-code" maxlength="512"><small>If an authenticator has not been configured, the verified administrator account can finish its existing setup before signing in again.</small><button type="submit">Open administrator recovery</button></form></details>' : '';
       const legacy = adGoogleMigration ? '<details><summary>Existing Google sign-in during migration</summary><p>Use this only for an existing ABiT Google account while its server access is being transferred.</p><form method="post" action="/login/google"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with existing Google account</button></form></details>' : '';
-      const shared = staffSignInEnabled && (returnTo === '/' || returnTo === '/attended');
+      const shared = staffSignInEnabled && (returnTo === '/' || returnTo === '/attended' || erpApproval(returnTo));
       return res.status(status).type('html').send(page('Sign in to ABiT Remote',
         (message ? '<p class="error" role="alert">' + escapeHtml(message) + '</p>' : '') +
         (shared ? '<p>Use your ABiT Windows account or approved staff email.</p>' : '<p>Use your own ABiT Windows Active Directory account.</p>') +
@@ -588,13 +589,24 @@ export function createRemoteAuth({
     return { userId, reason, revokedGrants, endedSessions: ended.length };
   }
 
+  const erpPair=secure && adConfiguration && staffSignInEnabled && devicePairing ?
+    createPairingSessions({time,cookie,setCookie,same,sameOrigin}):null;
+  function erpApproval(target){
+    return !!erpPair && /^\/pair\/approve(?:\?code=[A-Z2-9]{4}-?[A-Z2-9]{4})?$/i.test(target);
+  }
   let pairing = null;
   try {
     pairing = devicePairing ? createDevicePairing({
     db, dbPath: databasePath, encrypt, decrypt, time,
     publicUrl: origin, meshBaseUrl, tlsCa,
-    authenticateDashboard, dashboardCsrf, requireDashboardCsrf,
+    authenticateDashboard:req=>authenticateDashboard(req)||erpPair?.current(req),
+    dashboardCsrf:req=>dashboardCsrf(req)||erpPair?.current(req)?.csrf,
+    requireDashboardCsrf(req){
+      if(!sessionRecord(req)&&erpPair)return erpPair.confirm(req);
+      return requireDashboardCsrf(req);
+    },
     resolveDashboardSession(sid, userId) {
+      if(userId.startsWith('user/console/~erp:')&&sid.startsWith('erp-'))return erpPair?.resolve(sid,userId);
       const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=?').get(sid, userId);
       return row && row.expires_at > time() && !disabledAdIdentity(row.user_id) ? principal(row, 'session', 'dashboard') : null;
     },
@@ -672,10 +684,24 @@ export function createRemoteAuth({
       if (!withinRate(req, 'login', 15)) return safeError(res, 429, 'Too many sign-in attempts. Please wait.');
       const { username, password, token, mode } = req.body;
       if (typeof username !== 'string' || !username.trim() || username.length > 256 || typeof password !== 'string' || !password || password.length > 4096 || (token !== undefined && (typeof token !== 'string' || token.length > 512))) return showLogin(req, res, form.return_to, 'Enter a valid username, password and optional verification code.', 400);
+      erpPair?.clear(req,res);
       const recovery = !!adConfiguration && adGoogleMigration && mode === 'local-recovery' && username.trim().toLowerCase() === 'imran';
       if (mode !== undefined && !recovery) {
         delete req.body.password; delete req.body.token;
         return showLogin(req,res,form.return_to,'Sign in could not be completed with these account details.',400);
+      }
+      if(erpApproval(form.return_to)&&!isAdUpn(username.trim(),adConfiguration)&&!recovery&&!token){
+        const email=username.trim().toLowerCase();
+        delete req.body.password;
+        if(form.previous_sid||sessionRecord(req))return showLogin(req,res,form.return_to,'Sign out of your Windows account before pairing with ERPNext.',409);
+        if(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&!email.endsWith('@'+adConfiguration.upnSuffix.toLowerCase())){
+          try{
+            meshLogin ||= (await import('./abit-mesh-client.mjs')).loginMesh;
+            const result=await meshLogin({baseUrl:meshBaseUrl,username:'erp-pair:'+email,password,tlsCa});
+            if(erpPair.issue(req,res,result,email))return res.redirect(303,form.return_to);
+          }catch{ /* Provider failures must never fall back to a Windows account. */ }
+        }
+        return showLogin(req,res,form.return_to,'Pairing sign-in failed. Verify your approved ERPNext email and password.',401);
       }
       if (adConfiguration && staffSignInEnabled && portalPassword && !recovery && !token &&
           !isAdUpn(username.trim(),adConfiguration) && ['/', '/attended'].includes(form.return_to) &&
@@ -777,6 +803,7 @@ export function createRemoteAuth({
       const session = sessionRecord(req);
       if (session) { db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid); onSessionEnded?.(session.sid); }
       google?.clear(req, res); entraSignIn?.clear(req, res);
+      erpPair?.clear(req,res);
       setCookie(res, sessionCookie, '', 0);
       res.redirect(303, '/login');
     });
@@ -792,7 +819,8 @@ export function createRemoteAuth({
   }
   cleanup();
   return {
+    clearPairing:(req,res)=>erpPair?.clear(req,res),
     install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing, revokeWorkIdentity, requireWorkIdentity,
-    close() { if (!closed) { closed = true; adAuthorization?.close(); registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
+    close() { if (!closed) { closed = true; erpPair?.close(); adAuthorization?.close(); registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
   };
 }

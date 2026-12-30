@@ -26,7 +26,7 @@ const patched=patchMeshAdSource(google),text=patched.toString('utf8');
 const currentUser=await readFile(path.join(meshRoot,'meshuser.js')),installedUserHash=sha(currentUser);
 const installedUser=restoreMeshAdUserSource(currentUser),patchedUser=patchMeshAdUserSource(installedUser);
 const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k.toLowerCase(),normalize(v)])):value;
-function nativeFixture(adapterResult=result()) {
+function nativeFixture(adapterResult=result(),erpProvider=null) {
   const log=[],saved=[],users={},adapterCalls=[],adapter={validateAdConfiguration,authenticateAd:async input=>{
     adapterCalls.push(input.username);
     assert.equal(input.username,'jam.kamran@abitcons.com'); assert.equal(input.password,'synthetic-AD-password');
@@ -42,9 +42,10 @@ function nativeFixture(adapterResult=result()) {
   assert.ok(start>0&&end>start);
   // Only the fixed adapter import is substituted. All native provisioning,
   // SID mapping, privileges, errors and callback behavior execute from pinned bytes.
-  const native=text.slice(start,end).replace('import(adapterUrl)','Promise.resolve(adapter)');
+  const native=text.slice(start,end).replace('import(adapterUrl)','Promise.resolve(adapter)')
+    .replace("import(new URL('abit-erp-pairing.mjs', adapterUrl).href)","Promise.resolve(erpProvider)");
   assert.notEqual(native,text.slice(start,end));
-  vm.runInNewContext(AD_IDENTITY_SOURCE+'\n'+native,{obj,parent,db,adapter,require:name=>name==='./pass'?require(path.join(meshRoot,'pass.js')):require(name),__dirname:meshRoot,Buffer,console:{log:()=>assert.fail('Unexpected native console output')},syncExternalUserGroups(){syncCalls++;return false;}});
+  vm.runInNewContext(AD_IDENTITY_SOURCE+'\n'+native,{obj,parent,db,adapter,erpProvider,require:name=>name==='./pass'?require(path.join(meshRoot,'pass.js')):require(name),__dirname:meshRoot,Buffer,console:{log:()=>assert.fail('Unexpected native console output')},syncExternalUserGroups(){syncCalls++;return false;}});
   const domain={id:'console',auth:'abit-ad',abitad:adNativeConfiguration(config),ldapuserkey:'abitImmutableId',ldapusername:'samAccountName',ldapuseremail:'userPrincipalName',ldapuserrealname:'displayName',newaccounts:false,newaccountsrights:[]};
   return {users,saved,log,domain,parent,obj,adapterCalls,syncCalls:()=>syncCalls,login:(username='jam.kamran@abitcons.com',password='synthetic-AD-password')=>new Promise(resolve=>obj.authenticate(username,password,domain,(error,userId)=>resolve({error,userId})))};
 }
@@ -210,4 +211,28 @@ test('native recovery retains pending MFA and requires a factor after setup with
   const otp=s=>s.slice(s.indexOf('    function checkUserOneTimePassword(req,'),s.indexOf('    // Return a U2F hardware key challenge'));
   assert.equal(otp(text),otp(google.toString('utf8')));
   assert.equal(obj.force2factorPending(domain,{_id:'user/console/~ad:'+USER_SID,domain:'console'},req),false);
+});
+
+test('ERP pairing provisions a separate unprivileged native owner and never calls AD',async()=>{
+  const {verifyPairingUser}=await import('../src/abit-erp-pairing.mjs');
+  const email='operator@example.test';
+  const f=nativeFixture(null,{authenticateErpPairing:async input=>{
+    assert.equal(input.email,email);
+    return verifyPairingUser({
+      async passwordLogin(name,pwd){
+        if(pwd!=='test-only')throw Error('denied');
+        return {tokens:{},proof:{user:name,attended:true,created:'2026-12-30 01:02:03',expiresAt:Date.now()+5000}};
+      },async revoke(){}
+    },input.email,input.password);
+  }});
+  assert.ok((await f.login('erp-pair:'+email,'bad')).error);
+  const login=await f.login('erp-pair:'+email,'test-only');
+  assert.equal(login.error,null);
+  assert.match(login.userId,/^user\/console\/~erp:[a-f0-9]{64}$/);
+  const owner=f.users[login.userId];
+  assert.equal(owner.email,email);
+  assert.equal(owner.siteadmin,undefined);
+  assert.equal(owner.links,undefined);
+  assert.equal(f.adapterCalls.length,0);
+  assert.equal((await f.login('erp-pair:'+email,'test-only')).userId,login.userId);
 });

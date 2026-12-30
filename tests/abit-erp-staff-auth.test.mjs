@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
-import {createErpStaffProvider,erpTransport} from '../src/abit-erp-staff-auth.mjs';
+import {createErpStaffProvider,createErpStaffSessions,erpTransport} from '../src/abit-erp-staff-auth.mjs';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 const staff='staff@example.test',publicUrl='https://remote.example.test',clientId='fixture-client-id',clientSecret='fixture-only-not-live-secret',token='test-token-long-enough-for-validation';
 const now=Date.now();
@@ -179,4 +179,33 @@ test('approved portal identity must match the submitted address and remain enabl
  assert.equal(result.proof.attended,true);
  active=0;await assert.rejects(provider.verify(result.tokens));
  active=1;principal=another;await assert.rejects(provider.passwordLogin(staff,'fixture'));
+});
+
+test('verified active support crosses 15 minutes but respects inactivity and absolute expiry',async t=>{
+ for(const activeMinutes of [0,20,59]){
+  let time=0,ended=0;
+  const proof={user:staff,attended:true,expiresAt:7200000};
+  const sessions=createErpStaffSessions({publicUrl,now:()=>time,onEnded:()=>ended++,provider:{
+   async passwordLogin(){return {tokens:{sid:'fixture'},proof};},
+   async verify(){return proof;},async revoke(){}
+  }});
+  t.after(()=>sessions.close());
+  const req={headers:{origin:publicUrl}};
+  let expiry;
+  const res={cookie(name,value,opts){
+   assert.equal(opts.secure,true);assert.equal(opts.httpOnly,true);
+   req.headers.cookie=name+'='+value;expiry=time+opts.maxAge;
+  },redirect(){}};
+  await sessions.loginPassword(req,res,staff,'fixture','/attended');
+  assert.equal(expiry,900000);
+  for(let minute=1;minute<=activeMinutes;minute++){
+   time=minute*60000;
+   const s=await sessions.authenticate(req);
+   sessions.renewActiveSupport(req,res,s);
+   assert.equal(expiry,Math.min(time+900000,3600000));
+  }
+  time=expiry;
+  await assert.rejects(sessions.authenticate(req),e=>e.status===401);
+  assert.equal(ended,1);
+ }
 });

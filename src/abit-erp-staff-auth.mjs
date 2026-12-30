@@ -108,7 +108,7 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   if(cookies.length!==1)rejectPassword('password-cookie-count');
   const sid=cookies[0];
   if(!/^[-A-Za-z0-9._~]{16,256}$/.test(sid))rejectPassword('password-cookie-format');
-  const tokens={sid,expiresAt:now()+SESSION_TTL};
+  const tokens={sid,expiresAt:now()+PASSWORD_MAX_TTL};
   try{
    const proof=await verify(tokens);
    if(username.toLowerCase()!==proof.user)rejectPassword('password-user-mismatch');
@@ -163,7 +163,7 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   },verify,revoke,passwordLogin
  });
 }
-const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,CHECK_TTL=5000;
+const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,PASSWORD_MAX_TTL=3600000,CHECK_TTL=5000;
 const cookieOptions={httpOnly:true,secure:true,sameSite:'lax',path:'/staff'};
 function readCookie(req,name){
  const pairs=String(req.headers.cookie||'').split(';').map(x=>x.trim()).filter(x=>x.startsWith(name+'='));
@@ -184,7 +184,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   reap();const s=getSession(req);if(!s||closed){diagnostic('session-cookie',readCookie(req,sessionName)?'unknown':'missing');throw deny(401);}
   if(s.checkedUntil<=now()){
    if(!s.checking)s.checking=(async()=>{
-    try{const proof=await provider.verify(s.tokens);if(proof.user!==s.ctx.email||proof.expiresAt<=now())throw deny();s.until=Math.min(s.until,proof.expiresAt);s.checkedUntil=Math.min(now()+CHECK_TTL,s.until);}
+    try{const proof=await provider.verify(s.tokens);if(proof.user!==s.ctx.email||proof.expiresAt<=now())throw deny();s.limit=Math.min(s.limit,proof.expiresAt);s.until=Math.min(s.until,s.limit);s.checkedUntil=Math.min(now()+CHECK_TTL,s.until);}
     catch(e){if(e?.status===503){onEnded(s.ctx.sessionId);diagnostic('session-recheck','unavailable');throw deny(503);}end(s);diagnostic('session-recheck','denied');throw deny(403);}
     finally{s.checking=null;}
    })();
@@ -202,7 +202,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
    const {proof,tokens}=result;
    if(closed||proof?.attended!==true||!proof.user||!(proof.expiresAt>now())||sessions.size>=MAX_SESSIONS)throw deny();
    const raw=rand(),key=hash(raw),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
-   sessions.set(key,{key,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
+   sessions.set(key,{key,limit:Math.min(now()+PASSWORD_MAX_TTL,proof.expiresAt),ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
    res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});
    diagnostic('password-login','verified');
    return res.redirect(303,returnTo==='/attended'?'/staff/attended':'/staff/workspace');
@@ -230,7 +230,7 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
     if(closed||flow.until<=now()||!proof?.user||proof.expiresAt<=now()||sessions.size>=MAX_SESSIONS||(getSession(req)?.key||null)!==flow.previousSession)throw deny();
     const old=getSession(req);if(old)end(old);
     const raw=rand(),sessionKey=hash(raw),sid=rand(),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
-    sessions.set(sessionKey,{key:sessionKey,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:sid,scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
+    sessions.set(sessionKey,{key:sessionKey,limit:until,ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:sid,scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
     diagnostic('session-created','verified');res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});return res.redirect(303,'/staff/workspace');
    }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('oauth-callback',e?.status===503?'unavailable':'denied');return page(res,e?.status===503?'Identity verification temporarily unavailable. <a href="/login">Retry sign-in</a>.':'Staff sign-in could not be verified. <a href="/login">Try again</a>.',e?.status===503?503:403);}
   });
@@ -238,5 +238,16 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
   router.post('/logout',(req,res)=>{const s=getSession(req);if(!s||!sameOrigin(req)||!equal(req.body?.csrf,s.csrf))return page(res,'Request denied.',403);end(s);clear(res,sessionName);return res.redirect(303,'/login');});
  }
  function authorizePost(req,s){if(!sameOrigin(req)||!equal(req.headers['x-csrf-token'],s.csrf)||!equal(req.headers['x-abit-session'],s.ctx.sessionId))throw deny();}
- return {install,authenticate,authorizePost,loginPassword,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
+ // Only successful, consented screen polls count as support activity.
+ // OAuth sessions retain their original deadline. Never revive expired sessions.
+ function renewActiveSupport(req,res,s){
+  const time=now();
+  if(sessions.get(s.key)!==s||s.until<=time||s.checkedUntil<=time||
+     s.until-time>SESSION_TTL-60000||s.until>=s.limit)return;
+  const raw=readCookie(req,sessionName);
+  if(!raw||hash(raw)!==s.key)return;
+  s.until=Math.min(time+SESSION_TTL,s.limit);
+  res.cookie(sessionName,raw,{...cookieOptions,maxAge:s.until-time});
+ }
+ return {install,authenticate,authorizePost,loginPassword,renewActiveSupport,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
 }

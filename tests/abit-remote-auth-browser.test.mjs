@@ -470,4 +470,16 @@ test('staff sign out and switch return directly to login and invalidate the prev
     await page.goto(origin+'/staff/workspace');
     assert.equal(page.url(),origin+'/login');
   }
+  await page.goto(origin+'/staff/attended');
+  await page.waitForURL(origin+'/login?returnTo=%2Fattended');
+  await page.fill('#username','again@example.test');
+  await page.fill('#password',PASSWORD);
+  await page.click('form[action="/login"] button[type="submit"]');
+  await page.waitForURL(origin+'/staff/attended');
+  await page.waitForSelector('#request[data-ready="yes"]');
+  await page.context().clearCookies();
+  await page.fill('#id','123456789');
+  await page.click('#send');
+  await page.waitForURL(origin+'/login?returnTo=%2Fattended');
+  assert.ok(await page.isVisible('#username'));
 });

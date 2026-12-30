@@ -483,11 +483,11 @@ test('staff signs in directly from the existing gateway login without changing t
     assert.match(workspace.headers.get('content-security-policy'),/script-src 'self'/);
     assert.equal((await read('/assets/staff-ui.js')).status,200);
     assert.match(body,/id="addDeviceButton"/);
-    assert.match(body,/href="\/login\?returnTo=%2Fconnect"/);
+    assert.doesNotMatch(body,/id="addDialog"/);
     assert.match(await (await read('/login?returnTo=%2Fconnect')).text(),/Windows account password/);
     assert.match(body,/Your devices/);assert.match(body,/staff@example.test/);
     assert.ok(body.includes('href="/staff/attended"'));
-    assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/connect"|\/console\//);
+    assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/console\//);
     assert.equal((await read('/staff/attended')).status,200);
     assert.equal((await (await read('/staff/api/me')).json()).email,'staff@example.test');
     assert.equal((await read('/api/devices')).status,401);

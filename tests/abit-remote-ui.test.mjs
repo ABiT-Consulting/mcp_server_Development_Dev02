@@ -397,11 +397,14 @@ test('staff dashboard uses the shared controls with session-scoped requests', as
   assert.equal(await page.locator('.device-card:visible').count(),1);
   await page.fill('#deviceSearch','missing');
   assert.ok(await page.isVisible('#noMatches'));
+  assert.equal(await page.locator('#addDeviceButton').getAttribute('href'),'/connect');
+  assert.ok(await page.isVisible('a[href="/staff/attended"]'));
   await page.click('#addDeviceButton');
-  assert.ok(await page.isVisible('#addDialog'));
-  assert.deepEqual(await page.locator('#addDialog a').evaluateAll(nodes => nodes.map(n=>n.getAttribute('href'))),
-    ['/staff/attended','/login?returnTo=%2Fconnect']);
-  await page.keyboard.press('Escape');
+  await page.waitForURL(base+'/connect');
+  assert.ok(await page.isVisible('#copyCommand'));
+  assert.match(await page.locator('main').innerText(),/Mesh Agent service starts automatically/);
+  assert.doesNotMatch(await page.locator('main').innerText(),/ChatGPT/);
+  await page.goto(base+'/staff/workspace');
   await page.setViewportSize({width:390,height:844});
   for (const view of ['devices','jobs','audit']) {
     await page.click('button[value="'+view+'"]');

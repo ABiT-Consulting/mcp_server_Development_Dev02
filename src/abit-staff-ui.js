@@ -18,7 +18,6 @@
     theme.setAttribute('aria-label', theme.title);
   });
   theme.onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-  byId('addDeviceButton').onclick = () => byId('addDialog').showModal();
   const search = byId('deviceSearch');
   if (!search) return;
   const filter = byId('deviceFilter');

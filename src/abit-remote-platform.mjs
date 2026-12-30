@@ -109,7 +109,7 @@ export function staffWorkspace(email,download,view,jobs,csrf){
       <a class="button" href="/staff/workspace?view=${title.toLowerCase()}">${icon('id="refreshButton"')}Refresh</a>
       <a class="button" href="/staff/attended" target="_blank" rel="noopener">Remote support</a>
       ${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}
-      <button class="button primary" id="addDeviceButton" aria-haspopup="dialog">${icon('id="addDeviceButton"')}Add device</button>
+      <a class="button primary" id="addDeviceButton" href="/connect">${icon('id="addDeviceButton"')}Add device</a>
     </div></header>
     <div class="summary">${metrics.map(([label,n],i)=>`<div class="metric"><div><div class="metric-label">${label}</div><div class="metric-value">${n}</div>
       <div class="metric-note">${['In this staff session','Connected with consent','Waiting for approval'][i]}</div></div>
@@ -126,15 +126,6 @@ export function staffWorkspace(email,download,view,jobs,csrf){
       <div class="empty" id="noMatches" hidden>No matching devices. Try another request or status.</div>`:''}
     ${rows.length?'':`<div class="empty"><h3>${empty}</h3><p>Open Remote support and enter the client ID to request access.</p></div>`}
     <p class="subtitle">For assigned servers, command jobs and server audit history, <a href="/login?returnTo=%2F">sign in with your Windows account</a>.</p>
-    <dialog id="addDialog" aria-labelledby="addTitle">
-      <form method="dialog" class="dialog-header"><h2 id="addTitle">Add device</h2><button class="close-button" aria-label="Close">×</button></form>
-      <div class="dialog-body">
-        <h3>One-time support</h3><p>Enter the client ID and wait for the device owner to approve access.</p>
-        <a class="button primary" href="/staff/attended" target="_blank" rel="noopener">Request access</a>
-        <h3>Permanent device</h3><p>Sign in with your Windows account to pair a device with that account and manage it in Devices.</p>
-        <a class="button" href="/login?returnTo=%2Fconnect">Sign in to add device</a>
-      </div>
-    </dialog>
   </main></body></html>`;
 }
 export function createRemotePlatform(options={}){

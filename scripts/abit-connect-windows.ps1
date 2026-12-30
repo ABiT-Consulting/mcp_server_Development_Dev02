@@ -1,7 +1,7 @@
 <#
 ABiT Remote Windows connection installer.
 Run the delivered script from an elevated Windows PowerShell session.
-The browser approval uses the same ABiT account as the ChatGPT connector.
+The approving ABiT Remote account owns the device.
 No project checkout, MCP server setup, machine PATH change or reboot is performed.
 #>
 [CmdletBinding()]
@@ -674,7 +674,7 @@ function Invoke-AbitConnect {
       expiresAt=$started.expiresAt; createdAt=[DateTimeOffset]::UtcNow.ToString('o')
     }
     Write-AbitPrivateJson $pendingPath $transaction
-    Write-Host ('Open '+$started.verificationUri+' and sign in with the ABiT account you will use in ChatGPT.')
+    Write-Host ('Open '+$started.verificationUri+' and sign in with the ABiT Remote account that will own this device.')
     Write-Host ('Approval code: '+$started.userCode)
     Write-Host ('Approve this server: '+$env:COMPUTERNAME)
     try { Start-Process -FilePath $started.verificationUri | Out-Null } catch { Write-Host 'Open the approval address on another browser if this server has no browser.' }

@@ -59,7 +59,7 @@
     state.me = null; clearTimeout(state.timer);
     state.data = { devices: null, jobs: null, audit: null };
     for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog', 'removeDialog']) if ($(name).open) $(name).close();
-    $('signoutButton').disabled = true;
+    $('switchAccountButton').disabled = $('signoutButton').disabled = true;
     text($('accountName'), 'Sign-in required'); text($('accountEmail'), 'Session unavailable');
     text($('updateStatus'), 'Sign-in required');
     notice('Your session is unavailable or has expired. Sign in again to continue.', 'error', 'auth');
@@ -491,7 +491,7 @@
   }
   async function signOut() {
     if (!state.me?.csrf) return location.assign('/login');
-    $('signoutButton').disabled = true;
+    $('switchAccountButton').disabled = $('signoutButton').disabled = true;
     try {
       const response = await fetch('/logout', {
         method: 'POST', credentials: 'same-origin',
@@ -501,7 +501,7 @@
       if (!response.ok) throw new Error('Sign out was not confirmed. Please try again.');
       location.assign('/login');
     } catch (error) {
-      notice(safeMessage(error), 'error'); $('signoutButton').disabled = false;
+      notice(safeMessage(error), 'error'); $('switchAccountButton').disabled = $('signoutButton').disabled = false;
     }
   }
   document.addEventListener('click', event => {
@@ -557,6 +557,7 @@
   });
   $('refreshButton').addEventListener('click', () => refreshActive({ manual: true }));
   $('noticeDismiss').addEventListener('click', () => clearNotice());
+  $('switchAccountButton').addEventListener('click', signOut);
   $('signoutButton').addEventListener('click', signOut);
   for (const id of ['deviceSearch', 'deviceFilter']) $(id).addEventListener(id.endsWith('Search') ? 'input' : 'change', renderDevices);
   for (const id of ['jobSearch', 'jobFilter']) $(id).addEventListener(id.endsWith('Search') ? 'input' : 'change', renderJobs);
@@ -613,7 +614,7 @@
       const name = plain(me.displayName || me.userId).trim();
       const initials = name.split(/\s+/).map(word => word[0] || '').slice(0, 2).join('').toUpperCase();
       text($('accountInitials'), initials || 'A');
-      $('signoutButton').disabled = false;
+      $('switchAccountButton').disabled = $('signoutButton').disabled = false;
       text($('versionLabel'), me.version ? 'ABiT Remote · ' + me.version : 'ABiT Remote');
       text($('limitLabel'), me.monthlyToolCallLimit === null ? 'No monthly call cap · Server resource controls apply' : typeof me.monthlyToolCallLimit === 'number' ? 'Monthly tool-call limit: ' + me.monthlyToolCallLimit : 'Usage follows your workspace resource controls.');
       const requested = location.hash.slice(1);

@@ -370,3 +370,44 @@ test('only central dashboard exposes removal and requires exact device confirmat
  const plain=await scenario(t);
  assert.equal(await plain.page.locator('[data-action="remove"]').count(),0);
 });
+
+test('staff dashboard uses the shared controls with session-scoped requests', async t => {
+  const { staffWorkspace } = await import('../src/abit-remote-platform.mjs');
+  const page = await browser.newPage({viewport:{width:1366,height:720}});
+  t.after(() => page.close());
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const jobs = ['active','pending','expired'].map((state,i) =>
+    ({control:i===0,events:[{state,at:Date.now()}]}));
+  await page.route('**/assets/staff-ui.js', route =>
+    route.fulfill({path:path.join(root,'src/abit-staff-ui.js'),contentType:'text/javascript'}));
+  await page.route('**/staff/workspace*', route => route.fulfill({
+    contentType:'text/html',headers:{'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'"},
+    body:staffWorkspace('operator@example.test',true,new URL(route.request().url()).searchParams.get('view'),jobs)
+  }));
+  page.setDefaultTimeout(4000);
+  await page.goto(base+'/staff/workspace');
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+  await page.click('#themeButton');
+  await page.reload();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'light');
+  assert.equal(await page.locator('#deviceRows tr:visible').count(),2);
+  await page.selectOption('#deviceFilter','pending');
+  await page.click('#cardLayout');
+  assert.equal(await page.locator('.device-card:visible').count(),1);
+  await page.fill('#deviceSearch','missing');
+  assert.ok(await page.isVisible('#noMatches'));
+  await page.click('#addDeviceButton');
+  assert.ok(await page.isVisible('#addDialog'));
+  assert.deepEqual(await page.locator('#addDialog a').evaluateAll(nodes => nodes.map(n=>n.getAttribute('href'))),
+    ['/staff/attended','/login?returnTo=%2Fconnect']);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:390,height:844});
+  for (const view of ['devices','jobs','audit']) {
+    await page.click('button[value="'+view+'"]');
+    await page.waitForURL('**/workspace?view='+view);
+    assert.ok(await page.isVisible('#addDeviceButton'));
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  }
+  assert.deepEqual(errors,[]);
+});

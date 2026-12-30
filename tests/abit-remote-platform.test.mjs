@@ -437,7 +437,7 @@ test('staff signs in directly from the existing gateway login without changing t
   const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-staff-login-'));
   let platform;
   try{
-    platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,ad,enableAttendedSupport:true,attendedOperators:['user/console/native'],
+    platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,ad,companyInventory:true,enableAttendedSupport:true,attendedOperators:['user/console/native'],
       staffOAuth:{provider:{begin(){return 'https://erp.abit.ai/login';},async revoke(){},async passwordLogin(user,pwd){
         if(pwd!=='fixture-success')throw Error('invalid');
         return {proof:{user,expiresAt:Date.now()+60000,attended:user==='staff@example.test'},tokens:{sid:'fixture'}};
@@ -474,6 +474,7 @@ test('staff signs in directly from the existing gateway login without changing t
     const Cookie=operator.headers.getSetCookie().find(c=>c.startsWith('__Secure-abit_staff_session=')).split(';')[0];
     const read=route=>req(route,{headers:{Cookie},redirect:'manual'});
     assert.equal((await req('/staff/workspace',{redirect:'manual'})).status,303);
+    company.publish(runtime,[{deviceId:'node/console/'+'D'.repeat(64),name:'Team <PC>',online:true,secret:'never-expose'}]);
     const workspace=await read('/staff/workspace');
     assert.equal(workspace.status,200);assert.match(workspace.headers.get('cache-control'),/no-store/);
     const body=await workspace.text();
@@ -485,7 +486,9 @@ test('staff signs in directly from the existing gateway login without changing t
     assert.match(body,/id="addDeviceButton"/);
     assert.doesNotMatch(body,/id="addDialog"/);
     assert.match(await (await read('/login?returnTo=%2Fconnect')).text(),/Windows account password/);
-    assert.match(body,/Your devices/);assert.match(body,/staff@example.test/);
+    assert.match(body,/Company devices/);assert.match(body,/staff@example.test/);
+    assert.match(body,/Team &lt;PC&gt;/);
+    assert.doesNotMatch(body,/never-expose|node\/console|Run command|Open remote console/);
     assert.ok(body.includes('href="/staff/attended"'));
     assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/console\//);
     assert.equal((await read('/staff/attended')).status,200);
@@ -562,7 +565,7 @@ async function pairFixture(f,account,device,key){
       .run(device.meshid,key,f.principals[account].userId,device._id);
   }finally{db.close();}
 }
-test('each dashboard returns only its own pairings even with overlapping native grants',async()=>{
+test('all accounts see shared devices, while actions require ownership even with overlapping native grants',async()=>{
   const ad=adOptionsFromEnvironment(adEnvironmentFixture).ad;
   const devices=['a','b','c'].map(key=>({_id:'node/console/'+key.repeat(64),
     meshid:'mesh/console/'+key.repeat(64),name:key,conn:key==='a'?1:0}));
@@ -576,7 +579,10 @@ test('each dashboard returns only its own pairings even with overlapping native 
     company.publish(f.runtime,devices.map(d=>({deviceId:d._id,name:d.name,online:!!d.conn})));
     for(const [i,account] of ['alice','bob'].entries()){
       const list=await read(account);
-      assert.deepEqual(list.map(d=>d.deviceId),[devices[i]._id]);
+      assert.deepEqual(list.map(d=>d.deviceId).sort(),devices.map(d=>d._id).sort());
+      assert.equal(list.filter(d=>d.inventoryOnly===true).length,2);
+      assert.ok(list.filter(d=>d.inventoryOnly).every(d=>!d.capabilities.commands&&!d.capabilities.files));
+      assert.equal(list[0].deviceId,devices[i]._id);
       assert.equal(list[0].online,i===0);
       const foreign=devices[1-i]._id;
       const denied=await rpc(f,account,'list_directory',{device_id:foreign,path:'/'});

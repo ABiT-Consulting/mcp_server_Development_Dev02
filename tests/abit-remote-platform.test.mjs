@@ -437,7 +437,7 @@ test('staff signs in directly from the existing gateway login without changing t
   const runtime=mkdtempSync(path.join(os.tmpdir(),'abit-staff-login-'));
   let platform;
   try{
-    platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,ad,enableAttendedSupport:true,attendedOperators:['user/console/native'],
+    platform=createRemotePlatform({publicUrl,internalHosts:['127.0.0.1:'+port],runtimeDirectory:runtime,ad,companyInventory:true,enableAttendedSupport:true,attendedOperators:['user/console/native'],
       staffOAuth:{provider:{begin(){return 'https://erp.abit.ai/login';},async revoke(){},async passwordLogin(user,pwd){
         if(pwd!=='fixture-success')throw Error('invalid');
         return {proof:{user,expiresAt:Date.now()+60000,attended:user==='staff@example.test'},tokens:{sid:'fixture'}};
@@ -474,6 +474,7 @@ test('staff signs in directly from the existing gateway login without changing t
     const Cookie=operator.headers.getSetCookie().find(c=>c.startsWith('__Secure-abit_staff_session=')).split(';')[0];
     const read=route=>req(route,{headers:{Cookie},redirect:'manual'});
     assert.equal((await req('/staff/workspace',{redirect:'manual'})).status,303);
+    company.publish(runtime,[{deviceId:'node/console/'+'D'.repeat(64),name:'Team <PC>',online:true,secret:'never-expose'}]);
     const workspace=await read('/staff/workspace');
     assert.equal(workspace.status,200);assert.match(workspace.headers.get('cache-control'),/no-store/);
     const body=await workspace.text();
@@ -483,11 +484,13 @@ test('staff signs in directly from the existing gateway login without changing t
     assert.match(workspace.headers.get('content-security-policy'),/script-src 'self'/);
     assert.equal((await read('/assets/staff-ui.js')).status,200);
     assert.match(body,/id="addDeviceButton"/);
-    assert.match(body,/href="\/login\?returnTo=%2Fconnect"/);
+    assert.doesNotMatch(body,/id="addDialog"/);
     assert.match(await (await read('/login?returnTo=%2Fconnect')).text(),/Windows account password/);
-    assert.match(body,/Your devices/);assert.match(body,/staff@example.test/);
+    assert.match(body,/Company devices/);assert.match(body,/staff@example.test/);
+    assert.match(body,/Team &lt;PC&gt;/);
+    assert.doesNotMatch(body,/never-expose|node\/console|Run command|Open remote console/);
     assert.ok(body.includes('href="/staff/attended"'));
-    assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/connect"|\/console\//);
+    assert.doesNotMatch(body,/\/assets\/app\.js|\/api\/devices|\/console\//);
     assert.equal((await read('/staff/attended')).status,200);
     assert.equal((await (await read('/staff/api/me')).json()).email,'staff@example.test');
     assert.equal((await read('/api/devices')).status,401);
@@ -554,31 +557,42 @@ test('private attended client download is opt-in, exact-account scoped and hash 
 });
 
 import company from '../src/abit-company-inventory.cjs';
-test('AD dashboard shares inventory only and retains private actions, names and labels',async()=>{
+async function pairFixture(f,account,device,key){
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(path.join(f.runtime,'auth.sqlite'));
+  try{
+    db.prepare("INSERT INTO abit_device_admissions VALUES (?,?,?,?, 'accepted',1,1000,NULL)")
+      .run(device.meshid,key,f.principals[account].userId,device._id);
+  }finally{db.close();}
+}
+test('all accounts see shared devices, while actions require ownership even with overlapping native grants',async()=>{
   const ad=adOptionsFromEnvironment(adEnvironmentFixture).ad;
-  const f=await fixture({ad,companyInventory:true,requireWorkIdentity:async()=>null,devicesFor:()=>[]});
-  try {
-    const id='node/console/'+'a'.repeat(64), next='node/console/'+'b'.repeat(64);
+  const devices=['a','b','c'].map(key=>({_id:'node/console/'+key.repeat(64),
+    meshid:'mesh/console/'+key.repeat(64),name:key,conn:key==='a'?1:0}));
+  const f=await fixture({ad,companyInventory:true,activityFixture:true,requireWorkIdentity:async()=>null,devicesFor:()=>devices});
+  try{
     const read=async name=>(await fetch(f.publicUrl+'/api/devices',{headers:{'x-test-account':name}})).json();
-    Object.assign(f.principals.alice,{userId:'user/console/~ad:'+ad.domainSid+'-1101',email:'staff@'+ad.upnSuffix});
-    company.publish(f.runtime,[{deviceId:id,name:'Shared',online:true,secret:'not-visible'}]);
-    const [shared]=await read('alice');
-    assert.equal(shared.inventoryOnly,true);
-    assert.equal(shared.capabilities.commands,false);
-    assert.equal(shared.capabilities.files,false);
-    assert.equal(shared.secret,undefined);
-    assert.deepEqual(await read('bob'),[]);
-    const denied=await rpc(f,'alice','list_directory',{device_id:id,path:'/'});
-    assert.equal(denied.body.result.isError,true);
-    const owner={deviceId:id,name:'Private label',online:true};
-    assert.deepEqual(company.merge(f.runtime,[owner]),[owner]);
-    company.publish(f.runtime,[owner,{deviceId:next,name:'New',online:false}]);
-    assert.equal((await read('alice')).length,2);
-    f.principals.alice.userId='user/console/~ad:S-1-5-21-9-9-9-1234';
-    assert.deepEqual(await read('alice'),[]);
-    writeFileSync(path.join(f.runtime,'company-inventory.json'),JSON.stringify({at:0,devices:[owner]}));
-    assert.deepEqual(company.merge(f.runtime,[]),[]);
-  } finally {await f.close();}
+    for(const [i,account] of ['alice','bob'].entries()){
+      Object.assign(f.principals[account],{userId:'user/console/~ad:'+ad.domainSid+'-'+(1101+i),email:account+'@'+ad.upnSuffix});
+      await pairFixture(f,account,devices[i],account);
+    }
+    company.publish(f.runtime,devices.map(d=>({deviceId:d._id,name:d.name,online:!!d.conn})));
+    for(const [i,account] of ['alice','bob'].entries()){
+      const list=await read(account);
+      assert.deepEqual(list.map(d=>d.deviceId).sort(),devices.map(d=>d._id).sort());
+      assert.equal(list.filter(d=>d.inventoryOnly===true).length,2);
+      assert.ok(list.filter(d=>d.inventoryOnly).every(d=>!d.capabilities.commands&&!d.capabilities.files));
+      assert.equal(list[0].deviceId,devices[i]._id);
+      assert.equal(list[0].online,i===0);
+      const foreign=devices[1-i]._id;
+      const denied=await rpc(f,account,'list_directory',{device_id:foreign,path:'/'});
+      assert.equal(denied.body.result.isError,true);
+      const change=await fetch(f.publicUrl+'/api/devices/label',{method:'PUT',
+        headers:{'x-test-account':account,'x-csrf-token':'fixture-csrf',Origin:f.publicUrl,'Content-Type':'application/json'},
+        body:JSON.stringify({device_id:foreign,display_name:'wrong account',endpoint_alias:''})});
+      assert.equal(change.status,403);
+    }
+  }finally{await f.close();}
 });
 test('inventory excludes deleted, pending, unregistered pairing, revoked and foreign nodes',()=>{
   const meshid='mesh/console/'+'a'.repeat(64),_id='node/console/'+'b'.repeat(64);
@@ -600,6 +614,7 @@ test('central removal requires dashboard administrator, CSRF and exact confirmat
     devicesFor:()=>[{_id:id,meshid:'mesh/console/'+'X'.repeat(64),name:'Fixture'}]});
   try{
     Object.assign(f.principals.alice,{userId:'user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-37112',email:'jimran@abitcons.com',scope:'dashboard'});
+    await pairFixture(f,'alice',{_id:id,meshid:'mesh/console/'+'X'.repeat(64)},'admin-owned');
     const read=async path=>(await fetch(f.publicUrl+'/api/'+path,{headers:{'x-test-account':'alice'}})).json();
     const remove=(account,confirmation='REMOVE TTTTTTTT',csrf='fixture-csrf')=>fetch(f.publicUrl+'/api/devices/remove',{method:'POST',
       headers:{'x-test-account':account,'x-csrf-token':csrf,Origin:f.publicUrl,'Content-Type':'application/json'},body:JSON.stringify({device_id:id,confirmation})});

@@ -13,9 +13,10 @@ import { MESH_OIDC_PATCH, patchMeshOidcSource } from './abit-mesh-oidc-patch.mjs
 import { adUserFromResult } from '../src/abit-ad-profile.mjs';
 const require = createRequire(import.meta.url);
 export const MESH_AD_PATCH = Object.freeze({
-  patchId:'abit-meshcentral-1.3.2-direct-ad-1', meshVersion:'1.3.2',
+  patchId:'abit-meshcentral-1.3.2-ad-erp-pairing-2', meshVersion:'1.3.2',
   baseSha256:MESH_OIDC_PATCH.patchedSha256,
-  patchedSha256:'ecbc07457f74820d39e12b32e003ae47de81b3635c9c8523be9de04220a7d476',
+  priorSha256:'ecbc07457f74820d39e12b32e003ae47de81b3635c9c8523be9de04220a7d476',
+  patchedSha256:'0a733f169f1d037117813fd8fd8058ed50b2be56faea8349a3511339196c8ecd',
   userOriginalSha256:'a11b1ec5ffa5253767e6a143ae9068cb8e29ba27d574d57c7e7444f3abc58d21',
   userPatchedSha256:'ea104ccb3caa1333f40de40974ff2c75d91da80eeca004c7795cee7f54ab906a'
 });
@@ -38,6 +39,12 @@ export function canAbitAdLocalRecoveryLogin(name, domain, user, settings, args, 
 }
 export const AD_IDENTITY_SOURCE='\n'+adUserFromResult.toString()+'\n'+isAbitAdLocalRecoveryIdentity.toString()+'\n'+canAbitAdLocalRecoveryLogin.toString()+'\n';
 export const AD_LDAP_MARKER="            if (domain.ldapoptions.url == 'test') {";
+const ERP_PAIRING_SOURCE=[
+  "                    if (name.startsWith('erp-pair:')) {",
+  "                        const erp = await import(new URL('abit-erp-pairing.mjs', adapterUrl).href);",
+  "                        return erp.authenticateErpPairing({email:name.slice(9),password:pass,upnSuffix:configuration.upnSuffix,databasePath:parent.config.settings.abitadloginattemptdatabase});",
+  "                    }"
+].join('\n');
 export const AD_LDAP_SOURCE=[
   "            // ABiT AD: fresh Kerberos credentials and sealed LDAP; no local-password fallback.",
   "            if (domain.auth === 'abit-ad') {",
@@ -48,6 +55,7 @@ export const AD_LDAP_SOURCE=[
   "                        realm:v.realm, upnSuffix:v.upn_suffix, dcHostname:v.dc_hostname, searchBase:v.search_base,",
   "                        domainSid:v.domain_sid, netbiosDomain:v.netbios_domain, requiredGroupSids:v.required_group_sids",
   "                    });",
+  ERP_PAIRING_SOURCE,
   "                    const result = await adapter.authenticateAd({username:name, password:pass, configuration:configuration, databasePath:parent.config.settings.abitadloginattemptdatabase});",
   "                    const identity = adUserFromResult(result, configuration);",
   "                    if (!identity) { throw new Error('ABIT_AD_SIGNIN_FAILED'); }",
@@ -92,6 +100,12 @@ function replaceExact(source,before,after,count) {
 export function patchMeshAdSource(value) {
   const source=Buffer.isBuffer(value)?value:Buffer.from(value);
   if(sha256(source)===MESH_AD_PATCH.patchedSha256) return source;
+  if(sha256(source)===MESH_AD_PATCH.priorSha256){
+    const original=lines(AD_LDAP_SOURCE.replace(ERP_PAIRING_SOURCE+'\n',''));
+    const upgraded=Buffer.from(replaceExact(source.toString('utf8'),original,lines(AD_LDAP_SOURCE),1));
+    if(sha256(upgraded)!==MESH_AD_PATCH.patchedSha256)fail('MESH_AD_PATCH_RESULT','Unexpected ERP adapter output.',sha256(upgraded));
+    new Script(upgraded.toString('utf8'));return upgraded;
+  }
   let text=patchMeshOidcSource(source).toString('utf8');
   for(const [before,after,count] of EDITS) text=replaceExact(text,before,after,count);
   const patched=Buffer.from(text,'utf8'),actual=sha256(patched);
@@ -145,7 +159,7 @@ async function snapshot(meshRoot) {
   let metadata;try{metadata=JSON.parse(packageBytes.toString('utf8'));}catch{fail('MESH_AD_PATCH_VERSION','Native metadata is invalid.');}
   if(metadata.name!=='meshcentral'||metadata.version!==MESH_AD_PATCH.meshVersion)fail('MESH_AD_PATCH_VERSION','Direct AD requires the pinned MeshCentral version.');
   const sourceSha256=sha256(source),userSha256=sha256(userSource);
-  if(![MESH_OIDC_PATCH.originalSha256,MESH_OIDC_PATCH.patchedSha256,MESH_AD_PATCH.patchedSha256].includes(sourceSha256)||
+  if(![MESH_OIDC_PATCH.originalSha256,MESH_OIDC_PATCH.patchedSha256,MESH_AD_PATCH.priorSha256,MESH_AD_PATCH.patchedSha256].includes(sourceSha256)||
       ![MESH_AD_PATCH.userOriginalSha256,MESH_AD_PATCH.userPatchedSha256].includes(userSha256))fail('MESH_AD_PATCH_HASH','Unknown native source; startup and patching are blocked.');
   const webPatched=sourceSha256===MESH_AD_PATCH.patchedSha256,userPatched=userSha256===MESH_AD_PATCH.userPatchedSha256;
   return {root,sourcePath,userPath,source,userSource,sourceStat,userStat,sourceSha256,userSha256,

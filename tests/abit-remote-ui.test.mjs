@@ -397,11 +397,14 @@ test('staff dashboard uses the shared controls with session-scoped requests', as
   assert.equal(await page.locator('.device-card:visible').count(),1);
   await page.fill('#deviceSearch','missing');
   assert.ok(await page.isVisible('#noMatches'));
+  assert.equal(await page.locator('#addDeviceButton').getAttribute('href'),'/connect');
+  assert.ok(await page.isVisible('a[href="/staff/attended"]'));
   await page.click('#addDeviceButton');
-  assert.ok(await page.isVisible('#addDialog'));
-  assert.deepEqual(await page.locator('#addDialog a').evaluateAll(nodes => nodes.map(n=>n.getAttribute('href'))),
-    ['/staff/attended','/login?returnTo=%2Fconnect']);
-  await page.keyboard.press('Escape');
+  await page.waitForURL(base+'/connect');
+  assert.ok(await page.isVisible('#copyCommand'));
+  assert.match(await page.locator('main').innerText(),/Mesh Agent service starts automatically/);
+  assert.doesNotMatch(await page.locator('main').innerText(),/ChatGPT/);
+  await page.goto(base+'/staff/workspace');
   await page.setViewportSize({width:390,height:844});
   for (const view of ['devices','jobs','audit']) {
     await page.click('button[value="'+view+'"]');
@@ -410,4 +413,26 @@ test('staff dashboard uses the shared controls with session-scoped requests', as
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
   assert.deepEqual(errors,[]);
+});
+
+test('staff company inventory shows online and offline PCs, safe labels and no private controls',async t=>{
+  const {staffWorkspace}=await import('../src/abit-remote-platform.mjs');
+  const page=await browser.newPage();
+  t.after(()=>page.close());
+  const devices=[{name:'PC Alpha',online:true},{name:'PC <Beta>',online:false}];
+  await page.route('**/assets/staff-ui.js',r=>r.fulfill({path:path.join(root,'src/abit-staff-ui.js'),contentType:'text/javascript'}));
+  await page.route('**/staff/workspace',r=>r.fulfill({contentType:'text/html',body:staffWorkspace('operator@example.test',true,'devices',[],'a'.repeat(43),devices)}));
+  await page.goto(base+'/staff/workspace');
+  page.setDefaultTimeout(3500);
+  assert.equal(await page.locator('#deviceRows tr:visible').count(),2);
+  assert.deepEqual(await page.locator('.metric-value').allTextContents(),['2','1','1']);
+  await page.selectOption('#deviceFilter','offline');
+  await page.click('#cardLayout');
+  assert.equal(await page.locator('.device-card:visible').count(),1);
+  assert.equal(await page.locator('.device-card:visible h3').textContent(),'PC <Beta>');
+  await page.fill('#deviceSearch','Alpha');
+  assert.ok(await page.isVisible('#noMatches'));
+  assert.doesNotMatch(await page.locator('body').innerText(),/Run command|Open remote console|Remove device/);
+  await page.setViewportSize({width:390,height:844});
+  await assertFits(page);
 });

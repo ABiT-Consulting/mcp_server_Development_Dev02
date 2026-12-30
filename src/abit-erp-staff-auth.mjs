@@ -74,7 +74,7 @@ export async function erpTransport(input,options={}){
   req.end(body);
  });
 }
-export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publicUrl,fetcher=erpTransport,now=Date.now,diagnostic=()=>{}}){
+export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publicUrl,pairingIdentity=false,fetcher=erpTransport,now=Date.now,diagnostic=()=>{}}){
  if(!/^[A-Za-z0-9._-]{8,256}$/.test(clientId)||typeof clientSecret!=='string'||clientSecret.length<16||clientSecret.length>512||/[\r\n]/.test(clientSecret))throw Error('Invalid dedicated ERP OAuth client');
  createStaffEligibility({clientId,approvedUsers,readUser:async()=>null});
  const callback=new URL('/staff/callback',publicUrl).href;
@@ -122,10 +122,11 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
    const canonical=user.toLowerCase(),attended=operators.has(canonical);
    if(!attended)rejectPassword('password-principal-access');
    {
-    const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(['name','enabled'])});
+    const query=new URLSearchParams({doctype:'User',filters:JSON.stringify({name:user}),fieldname:JSON.stringify(pairingIdentity?['name','enabled','creation']:['name','enabled'])});
     const record=(await portalRead(tokens.sid,'frappe.client.get_value?'+query)).message;
     if(record?.name!==user)rejectPassword('password-profile-identity');
     if(record.enabled!==1&&record.enabled!==true)rejectPassword('password-profile-disabled');
+    if(pairingIdentity)return {user:canonical,expiresAt:tokens.expiresAt,attended,created:record.creation};
     // The approved roster grants attended support only. ERP Desk classification
     // is not an MCP permission and can be omitted from a user's own profile.
    }

@@ -209,3 +209,23 @@ test('verified active support crosses 15 minutes but respects inactivity and abs
   assert.equal(ended,1);
  }
 });
+
+test('pairing requires active ERPNext profile and separates recreated accounts',async()=>{
+ const {verifyPairingUser}=await import('../src/abit-erp-pairing.mjs');
+ let created='2026-12-30 02:00:00.123456',revoked=0;
+ const provider=createErpStaffProvider({clientId,clientSecret,approvedUsers:[staff],publicUrl,pairingIdentity:true,fetcher:async url=>{
+   if(url.endsWith('/login'))return Response.json({message:'Logged In'},{headers:{'Set-Cookie':'sid=fixture-session-123456789; Secure'}});
+   if(url.endsWith('get_logged_user'))return Response.json({message:staff});
+   if(url.includes('get_value'))return Response.json({message:{name:staff,enabled:1,creation:created}});
+   assert.ok(url.endsWith('/logout'));revoked++;return Response.json({});
+ }});
+ const first=await verifyPairingUser(provider,staff,'fixture');
+ assert.match(first.abitImmutableId,/^~erp:[a-f0-9]{64}$/);
+ assert.deepEqual(first.memberOf,[]);
+ created='2026-12-31 02:00:00';
+ assert.notEqual((await verifyPairingUser(provider,staff,'fixture')).abitImmutableId,first.abitImmutableId);
+ created=undefined;
+ await assert.rejects(verifyPairingUser(provider,staff,'fixture'));
+ await assert.rejects(verifyPairingUser(provider,'other@example.test','fixture'));
+ assert.equal(revoked,3);
+});

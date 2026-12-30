@@ -63,7 +63,7 @@ function staffLogoutForm(csrf,allowSwitch=false){
     <button class="signout" type="submit">Sign out</button>
   </form>`;
 }
-export function staffWorkspace(email,download,view,jobs,csrf){
+export function staffWorkspace(email,download,view,jobs,csrf,inventory=null){
   // Share the server dashboard styles without loading the server API client into an ERP session.
   const shell=readFileSync(path.join(sourceDirectory,'abit-remote-ui.html'),'utf8');
   const head=shell.slice(0,shell.indexOf('</head>')).replace('<script src="/assets/app.js" defer></script>','');
@@ -78,20 +78,26 @@ export function staffWorkspace(email,download,view,jobs,csrf){
   const title=tabs.find(t=>t.toLowerCase()===view)||tabs[0];
   const navigation=tabs.map(t=>`<button name="view" value="${t.toLowerCase()}"${title===t?' aria-current="page"':''}>${icon('data-view="'+t.toLowerCase()+'"')}${t}</button>`).join('');
   const latest=jobs.map(j=>j.events.at(-1));
-  const metrics=[['Support requests',jobs.length],['Active',latest.filter(e=>e.state==='active').length],['Awaiting consent',latest.filter(e=>e.state==='pending').length]];
-  const rows=jobs.flatMap((j,i)=>(title==='Audit'?j.events:[latest[i]]).map(e=>({
+  const shared=title==='Devices'&&Array.isArray(inventory);
+  const online=shared?inventory.filter(d=>d.online).length:0;
+  const notes=shared?['Company inventory','Agent connection reported','No current agent connection']:['In this staff session','Connected with consent','Waiting for approval'];
+  const metrics=shared?[['Total devices',inventory.length],['Online',online],['Offline',inventory.length-online]]:[['Support requests',jobs.length],['Active',latest.filter(e=>e.state==='active').length],['Awaiting consent',latest.filter(e=>e.state==='pending').length]];
+  const rows=shared?inventory.map(d=>({
+    name:String(d.name).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),
+    state:d.online?'online':'offline'
+  })):jobs.flatMap((j,i)=>(title==='Audit'?j.events:[latest[i]]).map(e=>({
     ...e,number:jobs.length-i,mode:j.control?'Mouse and keyboard':'View only'
   }))).filter(e=>title!=='Devices'||['active','pending'].includes(e.state)).sort((a,b)=>b.at-a.at);
-  const empty=title==='Devices'?'No active or pending devices.':title==='Jobs'?'No support requests yet.':'No activity yet.';
+  const empty=shared?'No company devices available.':title==='Devices'?'No active or pending devices.':title==='Jobs'?'No support requests yet.':'No activity yet.';
   const devices=title==='Devices';
-  const filters=shell.match(/<div class="filters">[\s\S]*?<\/div>\s*<\/div>/)?.[0]
-    ?.replace('Search devices','Search support requests')
+  const controls=shell.match(/<div class="filters">[\s\S]*?<\/div>\s*<\/div>/)?.[0];
+  const filters=shared?controls?.replace('Search by device or friendly name','Search by device name'):controls?.replace('Search devices','Search support requests')
     .replace('Search by device or friendly name','Search request or mode')
     .replace('value="online">Online','value="active">Active')
     .replace('value="offline">Offline','value="pending">Awaiting consent');
   if(!filters)throw new Error('Invalid workspace filters');
   const time=e=>new Date(e.at).toISOString().slice(0,19).replace('T',' ');
-  const status=e=>e.state==='pending'?'Awaiting consent':e.state;
+  const status=e=>shared?(e.state==='online'?'Online':'Offline'):e.state==='pending'?'Awaiting consent':e.state;
   return head.replace('<html lang="en">','<html lang="en" data-theme="dark">')+`<script src="/assets/staff-ui.js" defer></script></head><body>
   <a class="skip" href="#main">Skip to content</a>
   <aside class="sidebar" aria-label="Workspace navigation">
@@ -103,38 +109,30 @@ export function staffWorkspace(email,download,view,jobs,csrf){
       <div class="account"><span class="avatar" aria-hidden="true">${address.charAt(0).toUpperCase()}</span><div class="account-text"><strong>${address.split('@')[0]}</strong><span>${address}</span></div></div>${staffLogoutForm(csrf,true)}</div>
   </aside>
   <main class="main" id="main">
-    <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>${title}</h1><p class="subtitle">Attended support · Last 50 requests in this session</p></div>
+    <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>${title}</h1><p class="subtitle">${shared?'Company devices · View only':'Attended support · Last 50 requests in this session'}</p></div>
     <div class="header-actions">
       <button class="button icon-button" id="themeButton" aria-label="Switch color theme">${icon('id="themeButton"')}</button>
       <a class="button" href="/staff/workspace?view=${title.toLowerCase()}">${icon('id="refreshButton"')}Refresh</a>
       <a class="button" href="/staff/attended" target="_blank" rel="noopener">Remote support</a>
       ${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}
-      <button class="button primary" id="addDeviceButton" aria-haspopup="dialog">${icon('id="addDeviceButton"')}Add device</button>
+      <a class="button primary" id="addDeviceButton" href="/connect">${icon('id="addDeviceButton"')}Add device</a>
     </div></header>
     <div class="summary">${metrics.map(([label,n],i)=>`<div class="metric"><div><div class="metric-label">${label}</div><div class="metric-value">${n}</div>
-      <div class="metric-note">${['In this staff session','Connected with consent','Waiting for approval'][i]}</div></div>
+      <div class="metric-note">${notes[i]}</div></div>
       <div class="metric-icon">${icon(['metricTotal','metricOnline','metricOffline'][i])}</div></div>`).join('')}</div>
-    <div class="section-head"><div class="section-title"><h2>${devices?'Your devices':title==='Jobs'?'Support jobs':'Activity record'}</h2>
+    <div class="section-head"><div class="section-title"><h2>${shared?'Company devices':devices?'Your devices':title==='Jobs'?'Support jobs':'Activity record'}</h2>
       <span class="count" id="deviceCount">${rows.length}</span></div>
       ${devices?filters:''}</div>
     <div class="panel" id="deviceTablePanel"${rows.length?'':' hidden'}><div class="table-wrap"><table>
-      <thead><tr><th>Request</th><th>Mode</th><th>Status</th><th>Time (UTC)</th></tr></thead>
-      <tbody id="deviceRows">${rows.map(e=>`<tr data-status="${e.state}"><td>#${e.number}</td><td>${e.mode}</td><td>${status(e)}</td><td>${time(e)}</td></tr>`).join('')}</tbody>
+      <thead><tr>${shared?'<th>Device</th><th>Status</th>':'<th>Request</th><th>Mode</th><th>Status</th><th>Time (UTC)</th>'}</tr></thead>
+      <tbody id="deviceRows">${rows.map(e=>shared?`<tr data-status="${e.state}"><td>${e.name}</td><td>${status(e)}</td></tr>`:`<tr data-status="${e.state}"><td>#${e.number}</td><td>${e.mode}</td><td>${status(e)}</td><td>${time(e)}</td></tr>`).join('')}</tbody>
     </table></div></div>
-    ${devices?`<div class="device-grid" id="deviceCards" hidden>${rows.map(e=>`<article class="device-card">
+    ${devices?`<div class="device-grid" id="deviceCards" hidden>${rows.map(e=>shared?`<article class="device-card"><h3>${e.name}</h3><p>${status(e)}</p></article>`:`<article class="device-card">
       <h3>Request #${e.number}</h3><p>${e.mode} · ${status(e)}</p><small>${time(e)} UTC</small></article>`).join('')}</div>
-      <div class="empty" id="noMatches" hidden>No matching devices. Try another request or status.</div>`:''}
-    ${rows.length?'':`<div class="empty"><h3>${empty}</h3><p>Open Remote support and enter the client ID to request access.</p></div>`}
+      <div class="empty" id="noMatches" hidden>No matching devices. Try another search or status.</div>`:''}
+    ${rows.length?'':`<div class="empty"><h3>${empty}</h3><p>${shared?'Refresh to check for newly connected devices.':'Open Remote support and enter the client ID to request access.'}</p></div>`}
+    ${shared?`<p class="subtitle"><a href="/staff/workspace?view=jobs">Support jobs</a> · ${latest.filter(e=>e.state==='active').length} active · ${latest.filter(e=>e.state==='pending').length} awaiting consent</p>`:''}
     <p class="subtitle">For assigned servers, command jobs and server audit history, <a href="/login?returnTo=%2F">sign in with your Windows account</a>.</p>
-    <dialog id="addDialog" aria-labelledby="addTitle">
-      <form method="dialog" class="dialog-header"><h2 id="addTitle">Add device</h2><button class="close-button" aria-label="Close">×</button></form>
-      <div class="dialog-body">
-        <h3>One-time support</h3><p>Enter the client ID and wait for the device owner to approve access.</p>
-        <a class="button primary" href="/staff/attended" target="_blank" rel="noopener">Request access</a>
-        <h3>Permanent device</h3><p>Sign in with your Windows account to pair a device with that account and manage it in Devices.</p>
-        <a class="button" href="/login?returnTo=%2Fconnect">Sign in to add device</a>
-      </div>
-    </dialog>
   </main></body></html>`;
 }
 export function createRemotePlatform(options={}){
@@ -235,13 +233,15 @@ export function createRemotePlatform(options={}){
       res.sendStatus(204);
     });
     api.get('/me',(req,res)=>res.json({companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    // The dashboard may show public inventory fields. Never use that list to authorize actions.
+    const dashboardInventory=own=>companyInventory.merge(runtimeDirectory,own)
+      .filter(device=>!activity?.blocked(device.deviceId));
     api.get('/devices',async(req,res)=>{
       const ctx=req.abitPrincipal;
       const own=await service.listDevices(ctx);
       const shared=options.companyInventory===true && options.ad &&
         isAdNativeIdentity({_id:ctx.userId,email:ctx.email},options.ad);
-      const devices=shared ? companyInventory.merge(runtimeDirectory,own) : own;
-      res.json(activity?devices.filter(d=>!activity.blocked(d.deviceId)):devices);
+      res.json(shared?dashboardInventory(own):own);
     });
     api.post('/devices/remove',async(req,res)=>{
       const ctx=req.abitPrincipal;
@@ -259,7 +259,7 @@ export function createRemotePlatform(options={}){
     api.post('/jobs',async(req,res)=>res.status(202).json(await service.submitShell(req.abitPrincipal,req.body)));
     api.post('/jobs/:id/cancel',async(req,res)=>res.json(await service.cancelJob(req.abitPrincipal,req.params.id)));
     api.post('/jobs/:id/reconcile',async(req,res)=>res.json(await service.reconcileJob(req.abitPrincipal,req.params.id)));
-    api.get('/audit',(req,res)=>res.json(activity?activity.list(req.abitPrincipal,req.query.limit,req.query.offset,req.query.q):jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
+    api.get('/audit',(req,res)=>res.json(activity?activity.list(req.abitPrincipal,req.query.limit,req.query.offset,req.query.q,{ownOnly:true}):jobs.auditLog(req.abitPrincipal.userId,Number(req.query.limit)||50)));
     // Attended customer support is a separate opt-in pilot, never a permanent Mesh device grant.
     if(options.enableAttendedSupport===true){
       const allowedOperators=attendedOperators;
@@ -311,12 +311,14 @@ export function createRemotePlatform(options={}){
           res.set({'Referrer-Policy':'same-origin','Cache-Control':'private, no-store'});
           next();
         });
+        staff.post('/logout',(req,res,next)=>{if(req.headers.origin===publicUrl)auth.clearPairing?.(req,res);next();});
         staffSessions.install(staff);
         staff.get('/workspace',async(req,res)=>{
           res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
           try{
             const session=await staffSessions.authenticate(req);
-            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx),session.csrf));
+            const inventory=options.companyInventory===true && options.ad ? dashboardInventory([]) : null;
+            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx),session.csrf,inventory));
           }catch(e){
             if(e?.status===401||e?.status===403)return res.redirect(303,'/login');
             return res.status(503).send('Workspace unavailable. Please retry.');

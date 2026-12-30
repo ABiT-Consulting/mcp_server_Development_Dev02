@@ -7,14 +7,50 @@
     "start": "node src/server.js",
     "start:http": "node src/server.js --http --public",
     "check": "node scripts/smoke-test.js",
-    "check:http": "node scripts/smoke-test-http.js"
+    "check:http": "node scripts/smoke-test-http.js",
+    "start:remote": "node src/abit-remote-platform.mjs",
+    "configure:remote": "node scripts/abit-remote-configure.mjs",
+    "test:remote": "node scripts/abit-run-tests.mjs",
+    "test:remote:native": "node scripts/abit-run-tests.mjs --native",
+    "start:mesh": "node scripts/abit-mesh-start.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "UNLICENSED",
   "type": "module",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^4.4.3"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "express": "5.2.1",
+    "meshcentral": "1.3.2",
+    "playwright": "1.66.0",
+    "ws": "8.23.2",
+    "zod": "4.6.7"
+  },
+  "optionalDependencies": {
+    "connect-flash": "0.1.1",
+    "loadavg-windows": "1.1.1",
+    "node-windows": "1.0.0-beta.8",
+    "openid-client": "5.7.1",
+    "passport": "0.7.0"
+  },
+  "overrides": {
+    "@hono/node-server": "2.1.12",
+    "body-parser@2": "2.4.0",
+    "cross-spawn": "7.1.2",
+    "fast-uri": "3.1.9",
+    "hono": "4.13.27",
+    "ip-address": "10.7.7",
+    "proxy-addr": "2.0.8",
+    "qs": "6.17.2",
+    "meshcentral@1.3.2": {
+      "ws@8.21.1": "8.23.2",
+      "node-forge": "1.4.5",
+      "express-handlebars": {
+        "glob": {
+          ".": "14.0.9",
+          "minimatch": "11.0.13"
+        }
+      }
+    }
   }
 }

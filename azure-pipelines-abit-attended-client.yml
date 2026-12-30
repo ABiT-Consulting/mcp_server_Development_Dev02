@@ -1,0 +1,41 @@
+# Builds a candidate only. No deployment or production connection.
+trigger: none
+pr: none
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+steps:
+- checkout: self
+  clean: false
+  persistCredentials: false
+- bash: |
+    set -euo pipefail
+    /usr/local/bin/node --check src/abit-remote-platform.mjs
+    /usr/local/bin/node --check src/abit-attended-operator.js
+    /usr/local/bin/node --test tests/abit-attended-support.test.mjs
+  displayName: Test attended session protocol
+- bash: |
+    set -euo pipefail
+    shared=/srv/abit-dev-linux/mcp_server_Development_Dev02
+    cmp package-lock.json "$shared/package-lock.json"
+    test -d "$shared/node_modules"
+    if test -e node_modules || test -L node_modules; then
+      test "$(realpath node_modules)" = "$(realpath "$shared/node_modules")"
+    else
+      ln -s "$shared/node_modules" node_modules
+      trap 'unlink node_modules' EXIT
+    fi
+    /usr/local/bin/node --test --test-name-pattern='private attended client download' tests/abit-remote-platform.test.mjs
+  displayName: Verify private download authentication and hash-pinned bytes (isolated fixture)
+- bash: |
+    set -euo pipefail
+    dotnet_bin=/srv/abit-dev-linux/.dotnet/dotnet
+    "$dotnet_bin" run --project tests/AbitRemoteRetryTests.csproj -c Release
+    "$dotnet_bin" publish src/AbitRemoteClient.csproj -c Release -r win-x64 --self-contained true -o "$(Build.ArtifactStagingDirectory)/client"
+    test -s "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+    file "$(Build.ArtifactStagingDirectory)/client/ABiT.Remote.Client.exe"
+    (cd "$(Build.ArtifactStagingDirectory)/client" && sha256sum ABiT.Remote.Client.exe > SHA256SUMS)
+  displayName: Cross-build standalone Win64 client
+- publish: $(Build.ArtifactStagingDirectory)/client
+  artifact: abit-remote-attended-client-candidate

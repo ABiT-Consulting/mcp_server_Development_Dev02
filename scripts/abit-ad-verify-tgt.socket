@@ -1,0 +1,19 @@
+[Unit]
+Description=ABiT Remote AD host-key verification socket
+After=systemd-tmpfiles-setup.service
+ConditionPathExists=/usr/local/libexec/abit-ad-verify-tgt
+ConditionPathExists=/etc/krb5.keytab
+
+[Socket]
+ListenStream=/run/abit-ad-verifier.sock
+SocketUser=722237112
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+Backlog=8
+RemoveOnStop=yes
+Service=abit-ad-verify-tgt@.service
+
+[Install]
+WantedBy=sockets.target

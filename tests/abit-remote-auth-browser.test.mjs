@@ -299,7 +299,7 @@ test('native Chromium Google form crosses to the account chooser, returns withou
   await stale.locator('#accountEmail').filter({ hasText: selected + '@gmail.com' }).waitFor();
 
   selected = '109876543210987654321';
-  await page.getByRole('link', { name: 'Switch / add account', exact: true }).click();
+  await page.getByRole('button', { name: 'Switch / add account', exact: true }).click();
   await page.getByRole('button', { name: 'Continue with Google', exact: true }).click();
   await page.waitForURL(url => url.origin === 'https://accounts.google.com' && url.pathname === '/o/oauth2/v2/auth', {timeout:8000}).catch(error => { t.diagnostic(JSON.stringify({page:page.url().split('?')[0],observed,diagnostics})); throw error; });
   await page.locator('#choose').click();
@@ -343,6 +343,12 @@ test('native Chromium AD form preserves Origin, skips app MFA and switches immut
   const auth=createRemoteAuth({
     dbPath:join(folder,'auth.sqlite'),keyFile:join(folder,'auth.key'),publicUrl:origin,
     meshBaseUrl:'http://127.0.0.1:39999/console/',ad,
+    staffSignInEnabled:true,
+    portalPassword:async(_req,res,user,password)=>{
+      assert.equal(user,'staff@example.test');
+      assert.equal(password,PASSWORD);
+      return res.redirect(303,'/staff/workspace');
+    },
     adStatusCheck:async({sid})=>({allowed:[...accounts.values()].includes(sid)}),
     loginMesh:async({username,password,token})=>{
       const upn=username.toLowerCase(),sid=accounts.get(upn);
@@ -389,7 +395,7 @@ test('native Chromium AD form preserves Origin, skips app MFA and switches immut
   assert.equal(loginPage.headers()['referrer-policy'],'same-origin');
   const first=await submit('JAM.KAMRAN@ABITCONS.COM');
   assert.equal(first.userId,'user/console/~ad:'+domainSid+'-1001');
-  await page.getByRole('link',{name:'Switch / add account',exact:true}).click();
+  await page.getByRole('button',{name:'Switch / add account',exact:true}).click();
   const second=await submit('jamal.nasir@abitcons.com');
   assert.equal(second.userId,'user/console/~ad:'+domainSid+'-1002');
   assert.notEqual(second.sessionId,first.sessionId);
@@ -399,4 +405,69 @@ test('native Chromium AD form preserves Origin, skips app MFA and switches immut
   const cookies=await context.cookies(origin);
   assert.ok(cookies.some(item=>item.name==='abit_remote_session'&&item.httpOnly&&item.sameSite==='Lax'));
   assert.ok(!cookies.some(item=>item.name==='xid'||item.name==='xid.sig'||item.value.includes('synthetic-ad-native-cookie')));
+  // A previous AD session must not trigger the 409 guard at the staff login boundary.
+  await page.getByRole('button',{name:'Switch / add account',exact:true}).click();
+  await page.waitForURL(origin+'/login');
+  assert.equal((await context.request.get(origin+'/api/me')).status(),401);
+  await page.fill('#username','staff@example.test');
+  await page.fill('#password',PASSWORD);
+  const [handoff]=await Promise.all([
+    page.waitForResponse(r=>r.request().method()==='POST'&&r.url()===origin+'/login',{timeout:5000}),
+    page.click('form[action="/login"] button[type="submit"]')
+  ]);
+  assert.equal(handoff.status(),303);
+  assert.equal(handoff.headers().location,'/staff/workspace');
+});
+
+test('staff sign out and switch return directly to login and invalidate the previous session', {
+  timeout:30000, skip:!browserAvailable
+},async t=>{
+  const folder=mkdtempSync(join(tmpdir(),'abit-staff-browser-'));
+  const {execFileSync}=await import('node:child_process');
+  const {readFileSync}=await import('node:fs');
+  const https=await import('node:https');
+  const key=join(folder,'test.key'),cert=join(folder,'test.crt');
+  execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',key,'-out',cert],{stdio:'ignore'});
+  const server=https.createServer({key:readFileSync(key),cert:readFileSync(cert)});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='https://127.0.0.1:'+server.address().port;
+  const ad={realm:'ABITCONS.COM',upnSuffix:'abitcons.com',dcHostname:'devserver16.abitcons.com',
+    searchBase:'DC=abitcons,DC=com',domainSid:'S-1-5-21-111-222-333',netbiosDomain:'ABITCONSULTING',
+    requiredGroupSids:['S-1-5-21-111-222-333-513']};
+  const platform=createRemotePlatform({publicUrl:origin,runtimeDirectory:folder,ad,
+    enableAttendedSupport:true,attendedOperators:['user/console/test'],
+    staffOAuth:{provider:{async revoke(){},async passwordLogin(user,password){
+      assert.equal(password,PASSWORD);
+      return {proof:{user,attended:true,expiresAt:Date.now()+60000},tokens:{sid:'fixture'}};
+    }}}});
+  server.on('request',platform.app);
+  const browser=await chromium.launch({headless:true});
+  t.after(async()=>{
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    await platform.close();
+    rmSync(folder,{recursive:true,force:true});
+  });
+  const page=await browser.newPage({ignoreHTTPSErrors:true});
+  page.setDefaultTimeout(4500);
+  const logout=[];
+  page.on('response',response=>{
+    if(response.url()===origin+'/staff/logout')logout.push([response.request().method(),response.status(),response.headers().location]);
+  });
+  await page.goto(origin+'/login');
+  for(const [user,action,attended] of [['first','Switch / add account'],['second','Sign out'],['third','Sign out',true]]){
+    await page.fill('#username',user+'@example.test');
+    await page.fill('#password',PASSWORD);
+    await page.click('form[action="/login"] button[type="submit"]');
+    await page.waitForURL(origin+'/staff/workspace');
+    await page.getByText(user+'@example.test',{exact:true}).waitFor({state:'attached'});
+    if(attended)await page.goto(origin+'/staff/attended');
+    await page.getByRole('button',{name:action,exact:true}).click();
+    await page.waitForURL(origin+'/login');
+    assert.deepEqual(logout.splice(0),[['POST',303,'/login']]);
+    assert.equal((await page.context().cookies(origin+'/staff/workspace')).some(c=>c.name==='__Secure-abit_staff_session'),false);
+    await page.goto(origin+'/staff/workspace');
+    assert.equal(page.url(),origin+'/login');
+  }
 });

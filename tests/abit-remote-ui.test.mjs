@@ -383,7 +383,7 @@ test('staff dashboard uses the shared controls with session-scoped requests', as
     route.fulfill({path:path.join(root,'src/abit-staff-ui.js'),contentType:'text/javascript'}));
   await page.route('**/staff/workspace*', route => route.fulfill({
     contentType:'text/html',headers:{'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'"},
-    body:staffWorkspace('operator@example.test',true,new URL(route.request().url()).searchParams.get('view'),jobs)
+    body:staffWorkspace('operator@example.test',true,new URL(route.request().url()).searchParams.get('view'),jobs,'a'.repeat(43))
   }));
   page.setDefaultTimeout(4000);
   await page.goto(base+'/staff/workspace');

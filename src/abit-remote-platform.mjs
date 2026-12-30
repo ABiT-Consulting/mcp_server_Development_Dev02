@@ -55,7 +55,15 @@ export function adOptionsFromEnvironment(environment={}){
   });
   return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
 }
-export function staffWorkspace(email,download,view,jobs){
+function staffLogoutForm(csrf,allowSwitch=false){
+  if(!/^[A-Za-z0-9_-]{43}$/.test(csrf))throw new Error('Invalid staff form token');
+  return `<form method="post" action="/staff/logout" style="display:inline">
+    <input type="hidden" name="csrf" value="${csrf}">
+    ${allowSwitch?'<button class="signout" type="submit">Switch / add account</button>':''}
+    <button class="signout" type="submit">Sign out</button>
+  </form>`;
+}
+export function staffWorkspace(email,download,view,jobs,csrf){
   // Share the server dashboard styles without loading the server API client into an ERP session.
   const shell=readFileSync(path.join(sourceDirectory,'abit-remote-ui.html'),'utf8');
   const head=shell.slice(0,shell.indexOf('</head>')).replace('<script src="/assets/app.js" defer></script>','');
@@ -92,7 +100,7 @@ export function staffWorkspace(email,download,view,jobs){
     <nav aria-label="Main navigation"><form class="nav" action="/staff/workspace">${navigation}</form></nav>
     <div class="sidebar-bottom">
       <div class="ownership"><strong>Your infrastructure. One workspace.</strong><span>Connect authorized devices and keep each action traceable.</span></div>
-      <div class="account"><span class="avatar" aria-hidden="true">${address.charAt(0).toUpperCase()}</span><div class="account-text"><strong>${address.split('@')[0]}</strong><span>${address}</span></div></div><a class="signout" href="/login?returnTo=%2F">Switch / add account</a><a class="signout" href="/staff/logout">Sign out</a></div>
+      <div class="account"><span class="avatar" aria-hidden="true">${address.charAt(0).toUpperCase()}</span><div class="account-text"><strong>${address.split('@')[0]}</strong><span>${address}</span></div></div>${staffLogoutForm(csrf,true)}</div>
   </aside>
   <main class="main" id="main">
     <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>${title}</h1><p class="subtitle">Attended support · Last 50 requests in this session</p></div>
@@ -298,24 +306,30 @@ export function createRemotePlatform(options={}){
         staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid),diagnostic});
         const staff=express.Router();
         staff.use(express.urlencoded({limit:'8kb',extended:false}));
+        // Same-origin form submissions need a non-opaque Origin for CSRF validation.
+        staff.use(['/workspace','/attended','/logout'],(_req,res,next)=>{
+          res.set({'Referrer-Policy':'same-origin','Cache-Control':'private, no-store'});
+          next();
+        });
         staffSessions.install(staff);
         staff.get('/workspace',async(req,res)=>{
           res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
           try{
             const session=await staffSessions.authenticate(req);
-            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx)));
+            return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx),session.csrf));
           }catch(e){
             if(e?.status===401||e?.status===403)return res.redirect(303,'/login');
             return res.status(503).send('Workspace unavailable. Please retry.');
           }
         });
         staff.get('/attended',async(req,res)=>{
-          try{await staffSessions.authenticate(req);}catch(e){
+          let session;
+          try{session=await staffSessions.authenticate(req);}catch(e){
             const unavailable=e?.status===503;
             return res.status(unavailable?503:401).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send(unavailable?'<h1>Staff identity verification temporarily unavailable</h1><p>Remote control remains disabled. <a href="/staff/attended">Retry verification</a>.</p>':'<h1>Your staff session is unavailable</h1><p><a href="/login">Sign in again using ERP</a>. If the same screen returns, share this message with support.</p>');
           }
           res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/workspace">Device workspace</a> · <a href="/staff/attended/download">Download client EXE</a> · <a href="/staff/logout">Sign out</a></div>');
+          const html=readFileSync(path.join(sourceDirectory,'abit-attended-operator.html'),'utf8').replace('<a href="/">Device workspace</a>','<div><a href="/staff/workspace">Device workspace</a> · <a href="/staff/attended/download">Download client EXE</a> · '+staffLogoutForm(session.csrf)+'</div>');
           return res.type('html').send(html);
         });
         const staffApi=express.Router();

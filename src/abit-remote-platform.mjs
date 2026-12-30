@@ -55,36 +55,78 @@ export function adOptionsFromEnvironment(environment={}){
   });
   return {ad,adGoogleMigration:environment.ABIT_AD_GOOGLE_MIGRATION==='1'};
 }
-function staffWorkspace(email,download,view,jobs){
+export function staffWorkspace(email,download,view,jobs){
   // Share the server dashboard styles without loading the server API client into an ERP session.
   const shell=readFileSync(path.join(sourceDirectory,'abit-remote-ui.html'),'utf8');
   const head=shell.slice(0,shell.indexOf('</head>')).replace('<script src="/assets/app.js" defer></script>','');
   if(!head.includes('</style>')||head.includes('<script'))throw new Error('Invalid workspace template');
+  // Use only presentation fragments. The inventory client and server actions require a separate identity.
+  const icon = marker => {
+    const line = shell.split('\n').find(line => line.includes(marker));
+    return line?.match(/<svg .*?<\/svg>/)?.[0] || '';
+  };
   const address=String(email).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   const tabs=['Devices','Jobs','Audit'];
   const title=tabs.find(t=>t.toLowerCase()===view)||tabs[0];
-  const navigation=tabs.map(t=>`<button name="view" value="${t.toLowerCase()}"${title===t?' aria-current="page"':''}>${t}</button>`).join('');
+  const navigation=tabs.map(t=>`<button name="view" value="${t.toLowerCase()}"${title===t?' aria-current="page"':''}>${icon('data-view="'+t.toLowerCase()+'"')}${t}</button>`).join('');
   const latest=jobs.map(j=>j.events.at(-1));
   const metrics=[['Support requests',jobs.length],['Active',latest.filter(e=>e.state==='active').length],['Awaiting consent',latest.filter(e=>e.state==='pending').length]];
   const rows=jobs.flatMap((j,i)=>(title==='Audit'?j.events:[latest[i]]).map(e=>({
     ...e,number:jobs.length-i,mode:j.control?'Mouse and keyboard':'View only'
-  }))).filter(e=>title!=='Devices'||e.state==='active').sort((a,b)=>b.at-a.at);
-  const empty=title==='Devices'?'No active attended devices.':title==='Jobs'?'No support requests yet.':'No activity yet.';
-  return head+`</head><body>
+  }))).filter(e=>title!=='Devices'||['active','pending'].includes(e.state)).sort((a,b)=>b.at-a.at);
+  const empty=title==='Devices'?'No active or pending devices.':title==='Jobs'?'No support requests yet.':'No activity yet.';
+  const devices=title==='Devices';
+  const filters=shell.match(/<div class="filters">[\s\S]*?<\/div>\s*<\/div>/)?.[0]
+    ?.replace('Search devices','Search support requests')
+    .replace('Search by device or friendly name','Search request or mode')
+    .replace('value="online">Online','value="active">Active')
+    .replace('value="offline">Offline','value="pending">Awaiting consent');
+  if(!filters)throw new Error('Invalid workspace filters');
+  const time=e=>new Date(e.at).toISOString().slice(0,19).replace('T',' ');
+  const status=e=>e.state==='pending'?'Awaiting consent':e.state;
+  return head.replace('<html lang="en">','<html lang="en" data-theme="dark">')+`<script src="/assets/staff-ui.js" defer></script></head><body>
   <a class="skip" href="#main">Skip to content</a>
   <aside class="sidebar" aria-label="Workspace navigation">
     <a class="brand" href="/staff/workspace"><img class="brand-mark" src="/assets/ar-logo.png" alt="" width="40" height="40"><span><span class="brand-name">ABiT Remote</span><span class="brand-subtitle">Device workspace</span></span></a>
     <p class="nav-caption">WORKSPACE</p>
     <nav aria-label="Main navigation"><form class="nav" action="/staff/workspace">${navigation}</form></nav>
-    <div class="sidebar-bottom"><div class="account"><div class="account-text"><strong>ERPNext staff</strong><span>${address}</span></div></div><a class="signout" href="/login?returnTo=%2F">Switch / add account</a><a class="signout" href="/staff/logout">Sign out</a></div>
+    <div class="sidebar-bottom">
+      <div class="ownership"><strong>Your infrastructure. One workspace.</strong><span>Connect authorized devices and keep each action traceable.</span></div>
+      <div class="account"><span class="avatar" aria-hidden="true">${address.charAt(0).toUpperCase()}</span><div class="account-text"><strong>${address.split('@')[0]}</strong><span>${address}</span></div></div><a class="signout" href="/login?returnTo=%2F">Switch / add account</a><a class="signout" href="/staff/logout">Sign out</a></div>
   </aside>
   <main class="main" id="main">
     <header class="page-header"><div><div class="eyebrow">ABiT workspace</div><h1>${title}</h1><p class="subtitle">Attended support · Last 50 requests in this session</p></div>
-    <div class="header-actions"><a class="button" href="/staff/workspace?view=${title.toLowerCase()}">Refresh</a>${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}<a class="button primary" href="/staff/attended" target="_blank" rel="noopener">Remote support</a></div></header>
-    <div class="summary">${metrics.map(([label,n])=>`<div class="metric"><div><div class="metric-label">${label}</div><div class="metric-value">${n}</div></div></div>`).join('')}</div>
-    <div class="section-head"><h2>${title==='Devices'?'Your devices':title==='Jobs'?'Support jobs':'Activity record'}</h2></div>
-    ${rows.length?`<div class="panel"><div class="table-wrap"><table><thead><tr><th>Request</th><th>Mode</th><th>Status</th><th>Time (UTC)</th></tr></thead><tbody>${rows.map(e=>`<tr><td>#${e.number}</td><td>${e.mode}</td><td>${e.state}</td><td>${new Date(e.at).toISOString().slice(0,19).replace('T',' ')}</td></tr>`).join('')}</tbody></table></div></div>`:`<div class="empty"><h3>${empty}</h3><p>Open Remote support and enter the client ID to request access.</p></div>`}
+    <div class="header-actions">
+      <button class="button icon-button" id="themeButton" aria-label="Switch color theme">${icon('id="themeButton"')}</button>
+      <a class="button" href="/staff/workspace?view=${title.toLowerCase()}">${icon('id="refreshButton"')}Refresh</a>
+      <a class="button" href="/staff/attended" target="_blank" rel="noopener">Remote support</a>
+      ${download?'<a class="button" href="/staff/attended/download">Download ABiT Remote</a>':''}
+      <button class="button primary" id="addDeviceButton" aria-haspopup="dialog">${icon('id="addDeviceButton"')}Add device</button>
+    </div></header>
+    <div class="summary">${metrics.map(([label,n],i)=>`<div class="metric"><div><div class="metric-label">${label}</div><div class="metric-value">${n}</div>
+      <div class="metric-note">${['In this staff session','Connected with consent','Waiting for approval'][i]}</div></div>
+      <div class="metric-icon">${icon(['metricTotal','metricOnline','metricOffline'][i])}</div></div>`).join('')}</div>
+    <div class="section-head"><div class="section-title"><h2>${devices?'Your devices':title==='Jobs'?'Support jobs':'Activity record'}</h2>
+      <span class="count" id="deviceCount">${rows.length}</span></div>
+      ${devices?filters:''}</div>
+    <div class="panel" id="deviceTablePanel"${rows.length?'':' hidden'}><div class="table-wrap"><table>
+      <thead><tr><th>Request</th><th>Mode</th><th>Status</th><th>Time (UTC)</th></tr></thead>
+      <tbody id="deviceRows">${rows.map(e=>`<tr data-status="${e.state}"><td>#${e.number}</td><td>${e.mode}</td><td>${status(e)}</td><td>${time(e)}</td></tr>`).join('')}</tbody>
+    </table></div></div>
+    ${devices?`<div class="device-grid" id="deviceCards" hidden>${rows.map(e=>`<article class="device-card">
+      <h3>Request #${e.number}</h3><p>${e.mode} · ${status(e)}</p><small>${time(e)} UTC</small></article>`).join('')}</div>
+      <div class="empty" id="noMatches" hidden>No matching devices. Try another request or status.</div>`:''}
+    ${rows.length?'':`<div class="empty"><h3>${empty}</h3><p>Open Remote support and enter the client ID to request access.</p></div>`}
     <p class="subtitle">For assigned servers, command jobs and server audit history, <a href="/login?returnTo=%2F">sign in with your Windows account</a>.</p>
+    <dialog id="addDialog" aria-labelledby="addTitle">
+      <form method="dialog" class="dialog-header"><h2 id="addTitle">Add device</h2><button class="close-button" aria-label="Close">×</button></form>
+      <div class="dialog-body">
+        <h3>One-time support</h3><p>Enter the client ID and wait for the device owner to approve access.</p>
+        <a class="button primary" href="/staff/attended" target="_blank" rel="noopener">Request access</a>
+        <h3>Permanent device</h3><p>Sign in with your Windows account to pair a device with that account and manage it in Devices.</p>
+        <a class="button" href="/login?returnTo=%2Fconnect">Sign in to add device</a>
+      </div>
+    </dialog>
   </main></body></html>`;
 }
 export function createRemotePlatform(options={}){
@@ -258,7 +300,7 @@ export function createRemotePlatform(options={}){
         staff.use(express.urlencoded({limit:'8kb',extended:false}));
         staffSessions.install(staff);
         staff.get('/workspace',async(req,res)=>{
-          res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
+          res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
           try{
             const session=await staffSessions.authenticate(req);
             return res.type('html').send(staffWorkspace(session.ctx.email,!!attendedClientBytes,req.query.view,registry.workspace(session.ctx)));
@@ -319,6 +361,7 @@ export function createRemotePlatform(options={}){
       }catch(error){if(!res.headersSent)next(error);else res.destroy();}
     });
     app.all('/mcp',(_req,res)=>res.set('Allow','POST').status(405).json({error:{code:'METHOD_NOT_ALLOWED'}}));
+    app.get('/assets/staff-ui.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-staff-ui.js')));
     app.get('/assets/app.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-ui.js')));
     app.get('/assets/connect.js',(_req,res)=>res.type('text/javascript').sendFile(path.join(sourceDirectory,'abit-remote-connect.js')));
     app.get('/connect',async(req,res)=>{

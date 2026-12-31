@@ -1,3 +1,4 @@
+import {createServer} from 'node:net';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
@@ -19,8 +20,12 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   // Simulate the toolbar grant on a local fixture only. The packaged manifest has no host permissions.
   manifest.host_permissions=['http://127.0.0.1/*'];
   writeFileSync(join(ext,'manifest.json'),JSON.stringify(manifest));
-  const origin='http://127.0.0.1:3895';
-  const source=readFileSync('src/abit-whatsapp-extension.js','utf8').replace('https://web.whatsapp.com',origin);
+  const probe=createServer();
+  await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
+  const port=probe.address().port;
+  await new Promise(resolve=>probe.close(resolve));
+  const origin='http://127.0.0.1:'+port;
+  const source=readFileSync('src/abit-whatsapp-extension.js','utf8').replace('http://127.0.0.1:43895',origin).replace('https://web.whatsapp.com',origin);
   writeFileSync(join(ext,manifest.background.service_worker),source);
   browser=await chromium.launchPersistentContext('',{channel:'chromium',headless:true,
     args:['--disable-extensions-except='+ext,'--load-extension='+ext]});
@@ -48,7 +53,7 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
       requireDashboardCsrf(req){if(req.headers['x-csrf-token']!=='csrf')throw Object.assign(new Error(),{status:403});},close(){}},
     meshFactory:()=>({connect:async()=>({_id:me.userId}),listDevices:async()=>allowed?
       [{_id:device,name:'QA',meshid:'mesh/console/qa',conn:1,agent:{id:4}}]:[],listGroups:async()=>[],close(){}})});
-  await new Promise((resolve,reject)=>platform.server.once('error',reject).listen(3895,'127.0.0.1',resolve));
+  await new Promise((resolve,reject)=>platform.server.once('error',reject).listen(port,'127.0.0.1',resolve));
   const blocked=[];
   await browser.route('**/*',route=>{
     if(new URL(route.request().url()).origin!==origin){blocked.push(route.request().url());return route.abort();}
@@ -61,7 +66,10 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   ui.on('pageerror',e=>console.error(e.message));
   await chat.goto(origin+'/test-chat');
   await ui.goto(origin);
-  const wait=async value=>ui.locator('#waDev').getByText(value,{exact:false}).first().waitFor();
+  const wait=async value=>{
+    try{await ui.locator('#waDev').getByText(value,{exact:false}).first().waitFor();}
+    catch(error){console.error(value,await ui.locator('#waStatus').textContent());throw error;}
+  };
   await wait('Ready to pair');
   await ui.click('#waPair');await wait('Click the extension');
   await sw.evaluate(async()=>{const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));await bind(tab);});

@@ -1,5 +1,5 @@
 // DEV only. The dashboard arms the capture. A separate toolbar click grants this tab.
-const DASHBOARD = 'http://127.0.0.1:3895';
+const DASHBOARD = 'http://127.0.0.1:43895';
 const CHAT = 'https://web.whatsapp.com';
 const badge = text=>chrome.action.setBadgeText({text});
 

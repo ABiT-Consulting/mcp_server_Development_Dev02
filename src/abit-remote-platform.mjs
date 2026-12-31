@@ -179,7 +179,9 @@ export function createRemotePlatform(options={}){
     }
     const service=new RemoteService({jobs,meshFactory,activity,journalDirectory:options.remoteJournalDirectory});
     if(options.whatsappDev){
-      if(publicUrl!=='http://127.0.0.1:3895'||!['development','test'].includes(process.env.NODE_ENV))
+      const validOrigin=process.env.NODE_ENV==='test'?/^http:\/\/127\.0\.0\.1:\d+$/.test(publicUrl):
+        process.env.NODE_ENV==='development'&&publicUrl==='http://127.0.0.1:43895';
+      if(!validOrigin)
         throw new Error('WhatsApp requires local DEV');
       whatsappDev=createWhatsAppDev(service,options.whatsappDev);
     }

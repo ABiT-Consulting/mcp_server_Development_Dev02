@@ -28,7 +28,7 @@ jobs:
       set -euo pipefail
       cd /srv/abit-dev-linux/mcp_server_Development_Dev02
       python3 - <<'PY'
-      import os, subprocess, zipfile, json
+      import os, subprocess, zipfile, json, hashlib
       commit=os.environ['BUILD_SOURCEVERSION']
       def source(name):
           return subprocess.check_output(['git','show',commit+':src/'+name])
@@ -38,6 +38,15 @@ jobs:
       with zipfile.ZipFile(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']+'/ABiT-WhatsApp-DEV.zip','w') as z:
           z.writestr('manifest.json',manifest)
           z.writestr(worker,source(worker))
+      artifact=os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']+'/ABiT-WhatsApp-DEV.zip'
+      with zipfile.ZipFile(artifact) as z:
+          if sorted(z.namelist())!=[worker,'manifest.json'] or z.testzip() is not None:
+              raise ValueError('Invalid extension package')
+          for name,expected in [('manifest.json',manifest),(worker,source(worker))]:
+              if z.read(name)!=expected:
+                  raise ValueError('Extension package does not match '+commit)
+      with open(artifact,'rb') as f:
+          print('Verified extension',commit,hashlib.sha256(f.read()).hexdigest())
       PY
     displayName: Package read-only DEV extension from tested Git objects
   - publish: $(Build.ArtifactStagingDirectory)/ABiT-WhatsApp-DEV.zip

@@ -1,3 +1,7 @@
+parameters:
+- name: connectivity
+  type: boolean
+  default: false
 trigger: none
 pr: none
 pool:
@@ -49,5 +53,13 @@ jobs:
           print('Verified extension',commit,hashlib.sha256(f.read()).hexdigest())
       PY
     displayName: Package read-only DEV extension from tested Git objects
+  - ${{ if eq(parameters.connectivity, true) }}:
+    - bash: |
+        set -euo pipefail
+        cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+        test "$(git rev-parse HEAD)" = "$BUILD_SOURCEVERSION"
+        git diff --quiet HEAD -- scripts/abit-whatsapp-connectivity.mjs
+        env -i PATH="$PATH" HOME="$HOME" /usr/local/bin/node scripts/abit-whatsapp-connectivity.mjs
+      displayName: Anonymous DEV and public login connectivity observations
   - publish: $(Build.ArtifactStagingDirectory)/ABiT-WhatsApp-DEV.zip
     artifact: WhatsApp-DEV

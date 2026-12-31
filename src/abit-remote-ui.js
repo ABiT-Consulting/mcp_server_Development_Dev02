@@ -598,6 +598,81 @@
   window.addEventListener('hashchange', () => { const view = location.hash.slice(1); if (views[view] && view !== state.view) setView(view); });
   window.addEventListener('pagehide', () => { clearTimeout(state.timer); state.controller?.abort(); });
 
+  function startWhatsApp(){
+    $('waDev').hidden=false;
+    let link=null, timer, loading=false, last='';
+    const status=value=>text($('waStatus'),value);
+    const send=(op,extra={})=>api('/api/whatsapp/dev',{method:'POST',json:{op,nonce:link?.nonce,...extra}});
+    const extension=(pair,op,extra={})=>chrome.runtime.sendMessage(pair.extension,{op,nonce:pair.nonce,...extra});
+    function show(data){
+      text($('waDevice'),data.device+' · '+data.total+' messages · Latest 30');
+      const key=JSON.stringify([data.items,!!link]);
+      if(key===last)return;
+      last=key;
+      $('waInbox').replaceChildren();
+      for(const item of data.items.slice().reverse()){
+        const row=document.createElement('article');
+        row.className='panel';
+        const line=value=>{const p=document.createElement('p');p.textContent=value;row.append(p);};
+        line('#'+item.seq+' · '+item.body);
+        if(item.kind)line([item.kind,item.subject,item.text,item.state,item.task].filter(Boolean).join(' · '));
+        if(link && (!item.kind || (item.kind==='task'&&!item.task))){
+          const button=document.createElement('button');
+          button.className='button';
+          button.textContent=!item.kind?'Review with OpenAI':item.state==='uncertain'?'Check receipt':'Create DEV task';
+          button.onclick=async()=>{
+            if(item.kind && !item.state && !confirm('Create this task in ERPNext DEV?'))return;
+            button.disabled=true;
+            try{show(await send(item.kind?'task':'review',{seq:item.seq}));}
+            catch{status('Review blocked. Check provider access or pairing.');}
+            finally{button.disabled=false;}
+          };
+          row.append(button);
+        }
+        $('waInbox').append(row);
+      }
+    }
+    async function pause(){
+      const previous=link;link=null;clearInterval(timer);
+      if(previous)extension(previous,'stop').catch(()=>{});
+      try{show(await send('pause'));status('Paused. Pair again to continue.');}
+      catch{status('Stopped locally. Check your session.');}
+    }
+    async function poll(){
+      const pair=link;
+      if(!pair||loading)return;
+      loading=true;
+      try{
+        const batch=await extension(pair,'poll');
+        if(link!==pair)return;
+        if(batch.status==='not-paired'){status('Click the extension in the selected WhatsApp Web tab.');return;}
+        if(batch.status==='typing'){status('Waiting while you type.');return;}
+        if(batch.status!=='ok')throw new Error();
+        const data=await send('capture',{messages:batch.messages});
+        if(link!==pair)return;
+        const ack=await extension(pair,'ack',{ticket:batch.ticket});
+        if(ack.status!=='ack')throw new Error();
+        show(data);status('Connected · Review only · '+new Date().toLocaleTimeString());
+      }catch{if(link===pair){await pause();status('Capture stopped. Check the selected chat and pair again.');}}
+      finally{loading=false;}
+    }
+    $('waPause').onclick=pause;
+    $('waPair').onclick=async()=>{
+      $('waPair').disabled=true;
+      clearInterval(timer);
+      try{
+        if(!window.chrome?.runtime?.sendMessage)throw new Error();
+        const pair=link=await send('pair');
+        const response=await extension(pair,'arm',{chat:pair.chat,senders:pair.senders});
+        if(link!==pair||response.status!=='click-toolbar')throw new Error();
+        show(pair);status('Click the extension in the selected WhatsApp Web tab.');
+        timer=setInterval(poll,2500);
+      }catch{await pause();status('Pairing failed. Check the DEV extension and account.');}
+      finally{$('waPair').disabled=false;}
+    };
+    send('status').then(data=>{show(data);status('Ready to pair.');}).catch(()=>status('Access unavailable.'));
+  }
+
   async function start() {
     const theme = storage.get('theme');
     applyTheme(theme === 'light' || theme === 'dark' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -607,6 +682,7 @@
       const me = await api('/api/me');
       if (!me || typeof me.userId !== 'string' || typeof me.csrf !== 'string') throw new Error('The account response could not be verified.');
       state.me = me;
+      if(me.whatsappDev===true) startWhatsApp();
       $('attendedSupportLink').hidden = me.attendedSupport !== true;
       $('attendedDownloadLink').hidden = me.attendedDownload !== true;
       text($('accountName'), me.displayName || me.userId);

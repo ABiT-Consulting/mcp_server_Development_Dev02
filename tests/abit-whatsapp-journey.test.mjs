@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {chromium} from 'playwright';
+import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
+
+test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and pause', {timeout:60000},async t=>{
+  const ext=mkdtempSync(join(tmpdir(),'wa-qa-ext-')),runtime=mkdtempSync(join(tmpdir(),'wa-qa-runtime-'));
+  let browser,platform;
+  t.after(async()=>{
+    await browser?.close();await platform?.close();
+    for(const dir of [ext,runtime])rmSync(dir,{recursive:true,force:true});
+  });
+  const manifest=JSON.parse(readFileSync('src/abit-whatsapp-manifest.json'));
+  assert.deepEqual(manifest.permissions,['activeTab','scripting','storage']);
+  assert.equal(manifest.host_permissions,undefined);
+  // Simulate the toolbar grant on a local fixture only. The packaged manifest has no host permissions.
+  manifest.host_permissions=['http://127.0.0.1/*'];
+  writeFileSync(join(ext,'manifest.json'),JSON.stringify(manifest));
+  const origin='http://127.0.0.1:3895';
+  const source=readFileSync('src/abit-whatsapp-extension.js','utf8').replace('https://web.whatsapp.com',origin);
+  writeFileSync(join(ext,manifest.background.service_worker),source);
+  browser=await chromium.launchPersistentContext('',{channel:'chromium',headless:true,
+    args:['--disable-extensions-except='+ext,'--load-extension='+ext]});
+  const sw=browser.serviceWorkers()[0]||await browser.waitForEvent('serviceworker',{timeout:10000});
+  const extension=new URL(sw.url()).hostname;
+  const me={userId:'user/console/qa',sessionId:'qa-session',displayName:'QA',email:'qa@example.invalid'};
+  const device='node/console/one';
+  let allowed=true, aiCalls=0, creates=0, record;
+  const config={
+    scope:{owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
+    openai:{apiKey:'fixture',model:'fixture',fetcher:async(url,req)=>{
+      aiCalls++;
+      const input=JSON.parse(req.body).input[0].content;
+      const result=input==='Question?'?{kind:'draft',text:'Please clarify',subject:''}:{kind:'task',text:'',subject:'Check QA'};
+      return Response.json({status:'completed',output:[{role:'assistant',type:'message',content:[
+        {type:'output_text',text:JSON.stringify(result)}]}]});
+    }},
+    erp:{origin:'http://127.0.0.1:9001',token:'test:only',project:'QA',fetcher:async(url,req)=>{
+      if(req.method==='POST'){creates++;record={name:'TASK-7',...JSON.parse(req.body)};}
+      return Response.json({data:url.includes('?')?(record?[record]:[]):record});
+    }}
+  };
+  platform=createRemotePlatform({publicUrl:origin,runtimeDirectory:runtime,whatsappDev:config,
+    auth:{install(){},authenticateDashboard:()=>me,dashboardCsrf:()=> 'csrf',
+      requireDashboardCsrf(req){if(req.headers['x-csrf-token']!=='csrf')throw Object.assign(new Error(),{status:403});},close(){}},
+    meshFactory:()=>({connect:async()=>({_id:me.userId}),listDevices:async()=>allowed?
+      [{_id:device,name:'QA',meshid:'mesh/console/qa',conn:1,agent:{id:4}}]:[],listGroups:async()=>[],close(){}})});
+  await new Promise((resolve,reject)=>platform.server.once('error',reject).listen(3895,'127.0.0.1',resolve));
+  const blocked=[];
+  await browser.route('**/*',route=>{
+    if(new URL(route.request().url()).origin!==origin){blocked.push(route.request().url());return route.abort();}
+    if(route.request().url()===origin+'/test-chat')return route.fulfill({contentType:'text/html',body:
+      '<div id="main"><div class="message-in" data-id="false_10@g.us_old_11@c.us"></div></div>'});
+    return route.continue();
+  });
+  const ui=await browser.newPage(),chat=await browser.newPage();
+  ui.setDefaultTimeout(10000);
+  ui.on('pageerror',e=>console.error(e.message));
+  await chat.goto(origin+'/test-chat');
+  await ui.goto(origin);
+  const wait=async value=>ui.locator('#waDev').getByText(value,{exact:false}).first().waitFor();
+  await wait('Ready to pair');
+  await ui.click('#waPair');await wait('Click the extension');
+  await sw.evaluate(async()=>{const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));await bind(tab);});
+  await wait('Connected');
+  await chat.evaluate(()=>{
+    for(const [id,body,sender] of [['one','Question?',11],['two','Test issue',11],['three','Private',12]]){
+      const row=document.createElement('div');row.className='message-in';row.dataset.id='false_10@g.us_'+id+'_'+sender+'@c.us';
+      row.innerHTML='<div data-pre-plain-text="test"><span class="selectable-text"></span></div>';
+      row.querySelector('span').textContent=body;document.querySelector('#main').append(row);
+    }
+  });
+  await wait('2 messages');
+  assert.equal(aiCalls,0);assert.equal(creates,0);
+  assert.equal(await ui.locator('#waInbox').getByText('Private').count(),0);
+  const article=body=>ui.locator('#waInbox article').filter({hasText:body}).locator('button');
+  await article('Question?').click();await wait('Please clarify');
+  await article('Test issue').click();await wait('Create DEV task');
+  assert.equal(creates,0);
+  ui.once('dialog',d=>d.accept());await article('Test issue').click();await wait('TASK-7');
+  assert.equal(creates,1);assert.equal(aiCalls,2);
+  await ui.click('#waPause');await wait('Paused.');
+  allowed=false;
+  const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',
+    headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);
+  assert.equal(status,409);assert.deepEqual(blocked,[]);
+});

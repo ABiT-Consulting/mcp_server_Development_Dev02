@@ -24,3 +24,21 @@ jobs:
       env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_TEST_RUNTIME_ROOT="$AGENT_TEMPDIRECTORY" /usr/local/bin/node --test --test-concurrency=1 "${specs[@]}" tests/abit-browser-worker.test.mjs tests/abit-remote-jobs.test.mjs
       verify_source
     displayName: Test synthetic WhatsApp events and ABiT regressions without activation
+  - bash: |
+      set -euo pipefail
+      cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+      python3 - <<'PY'
+      import os, subprocess, zipfile, json
+      commit=os.environ['BUILD_SOURCEVERSION']
+      def source(name):
+          return subprocess.check_output(['git','show',commit+':src/'+name])
+      manifest=source('abit-whatsapp-manifest.json')
+      worker=json.loads(manifest)['background']['service_worker']
+      assert worker=='abit-whatsapp-extension.js'
+      with zipfile.ZipFile(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']+'/ABiT-WhatsApp-DEV.zip','w') as z:
+          z.writestr('manifest.json',manifest)
+          z.writestr(worker,source(worker))
+      PY
+    displayName: Package read-only DEV extension from tested Git objects
+  - publish: $(Build.ArtifactStagingDirectory)/ABiT-WhatsApp-DEV.zip
+    artifact: WhatsApp-DEV

@@ -1,3 +1,4 @@
+import {createWhatsAppDev} from './abit-whatsapp-dev.mjs';
 import {createConsolePolling} from './abit-console-poll.mjs';
 import express from 'express';
 import http from 'node:http';
@@ -146,7 +147,7 @@ export function createRemotePlatform(options={}){
   const brandIconAliases=['/favicon.ico','/favicon-303x303.png','/console/favicon.ico','/console/favicon-16x16.png','/console/favicon-32x32.png'];
   ensurePrivateDirectory(runtimeDirectory);
   const releaseLock=acquireLock(runtimeDirectory);
-  let auth,jobs,activity,proxy,polling,agentProxy,nativeBridge,attendedCleanup,staffSessions;
+  let whatsappDev,auth,jobs,activity,proxy,polling,agentProxy,nativeBridge,attendedCleanup,staffSessions;
   const attendedOperators=new Set();
   let attendedClientBytes;
   try{
@@ -177,9 +178,13 @@ export function createRemotePlatform(options={}){
       activity=activityStore.open(runtimeDirectory,{gateway:true});
     }
     const service=new RemoteService({jobs,meshFactory,activity,journalDirectory:options.remoteJournalDirectory});
-    // Explicit test injection only. No environment switch, public ingress or live adapter.
+    if(options.whatsappDev){
+      if(publicUrl!=='http://127.0.0.1:3895'||!['development','test'].includes(process.env.NODE_ENV))
+        throw new Error('WhatsApp requires local DEV');
+      whatsappDev=createWhatsAppDev(service,options.whatsappDev);
+    }
     const whatsappBridge = process.env.NODE_ENV === 'test' && options.whatsappSimulationFactory
-      ? options.whatsappSimulationFactory({service}) : undefined;
+      ? options.whatsappSimulationFactory({service}) : whatsappDev?.bridge;
     const browserBridge=options.browserBridgeFactory?options.browserBridgeFactory({service,jobs}):new BrowserBridge({service,jobs,remoteRoot:options.remoteBrowserRoot});
     if(options.pollIntervalMs)service.pollIntervalMs=options.pollIntervalMs;
     nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
@@ -235,7 +240,8 @@ export function createRemotePlatform(options={}){
       console.log(JSON.stringify({event:'console.websocket.client',stage,attempt}));
       res.sendStatus(204);
     });
-    api.get('/me',(req,res)=>res.json({companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
+    whatsappDev?.install(api);
+    api.get('/me',(req,res)=>res.json({...(whatsappDev?.visible(req.abitPrincipal)?{whatsappDev:true}:{}),companyAudit:!!activity,canRemove:!!activity && activityStore.isAdmin(req.abitPrincipal),attendedSupport:attendedOperators.has(req.abitPrincipal.userId),attendedDownload:attendedOperators.has(req.abitPrincipal.userId)&&!!attendedClientBytes,userId:req.abitPrincipal.userId,sessionId:req.abitPrincipal.sessionId,displayName:req.abitPrincipal.displayName,email:req.abitPrincipal.email,csrf:auth.dashboardCsrf(req),version:PLATFORM_VERSION,monthlyToolCallLimit:null}));
     // The dashboard may show public inventory fields. Never use that list to authorize actions.
     const dashboardInventory=own=>companyInventory.merge(runtimeDirectory,own)
       .filter(device=>!activity?.blocked(device.deviceId));
@@ -438,10 +444,10 @@ export function createRemotePlatform(options={}){
       await new Promise(resolve=>server.listening?server.close(resolve):resolve());
       await nativeBridge?.close();
       await service.waitForIdle();
-      activity?.close();auth.close();jobs.close();releaseLock();
+      whatsappDev?.close();activity?.close();auth.close();jobs.close();releaseLock();
     }
     return {app,server,service,jobs,auth,publicUrl,close};
-  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();polling?.close();proxy?.close();agentProxy?.close();activity?.close();auth?.close();jobs?.close();releaseLock();throw error;}
+  }catch(error){clearInterval(attendedCleanup);staffSessions?.close();polling?.close();proxy?.close();agentProxy?.close();whatsappDev?.close();activity?.close();auth?.close();jobs?.close();releaseLock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
@@ -477,8 +483,15 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     if(config.schema!==1||Object.keys(config).some(k=>!['schema','clientId','clientSecret','approvedUsers'].includes(k)))throw new Error('Invalid staff OAuth profile');
     staffOAuth={clientId:config.clientId,clientSecret:config.clientSecret,approvedUsers:config.approvedUsers};
   }
+  const whatsappDev=process.env.ABIT_WA_DEV==='1'?{
+    scope:{owner:process.env.ABIT_WA_OWNER,device:process.env.ABIT_WA_DEVICE,account:process.env.ABIT_WA_ACCOUNT,
+      chat:process.env.ABIT_WA_CHAT,senders:(process.env.ABIT_WA_SENDERS||'').split(','),extension:process.env.ABIT_WA_EXTENSION},
+    openai:{apiKey:process.env.ABIT_WA_OPENAI_KEY,model:process.env.ABIT_WA_MODEL},
+    erp:{origin:process.env.ABIT_WA_ERP_DEV_ORIGIN,token:process.env.ABIT_WA_ERP_DEV_TOKEN,project:process.env.ABIT_WA_PROJECT}
+  }:undefined;
+  if(whatsappDev && host!=='127.0.0.1') throw new Error('WhatsApp requires loopback');
   const platform=createRemotePlatform({
-    publicUrl,devicePairingRelease,staffOAuth,companyInventory:publicUrl==='https://mcp.abit.ai' && !!devicePairingRelease,
+    whatsappDev,publicUrl,devicePairingRelease,staffOAuth,companyInventory:publicUrl==='https://mcp.abit.ai' && !!devicePairingRelease,
     meshBaseUrl:process.env.ABIT_MESH_BASE_URL||'http://127.0.0.1:3896/console/',
     meshAgentBaseUrl:process.env.ABIT_MESH_AGENT_BASE_URL,
     enableNativeDesktop:process.env.ABIT_ENABLE_NATIVE_DESKTOP==='true',

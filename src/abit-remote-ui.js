@@ -602,7 +602,37 @@
   function startWhatsApp(){
     $('waDev').hidden=false;
     let link=null, timer, loading=false, last='';
+    let reading=false;
+    const clearTexts=()=>$('waTexts').replaceChildren();
+    async function readGroup(group){
+      const pair=link;
+      if(!pair?.monitoring||reading||loading)return;
+      if(!confirm('Open '+group.label+' to review '+group.count+' unread messages? WhatsApp may mark them as read.'))return;
+      reading=true;clearTexts();
+      try{
+        const params={index:group.index,count:group.count};
+        await send('check-unread',params);
+        if(link!==pair)return;
+        const result=await extension(pair,'read-unread',{...params,confirmed:true});
+        if(link!==pair)return;
+        await send('check-unread',params);
+        if(link!==pair)return;
+        if(result.status!=='matched'||result.texts?.length!==group.count)throw new Error();
+        const title=document.createElement('h3');
+        title.textContent=group.label+' · '+group.count+' unread texts';
+        const close=document.createElement('button');
+        close.className='button';close.textContent='Clear review';close.onclick=clearTexts;
+        $('waTexts').append(title,close);
+        for(const body of result.texts){
+          const item=document.createElement('p');
+          item.style.whiteSpace='pre-wrap';item.style.overflowWrap='anywhere';
+          item.textContent=body;$('waTexts').append(item);
+        }
+      }catch{if(link===pair)text($('waTexts'),'Could not verify the full unread set. No partial text shown.');}
+      finally{reading=false;}
+    }
     endWhatsApp=()=>{
+      clearTexts();
       const previous=link;
       link=null;clearInterval(timer);last='';
       $('waAuto').checked=false;$('waDev').hidden=true;
@@ -629,6 +659,11 @@
           line.textContent=[group.label,group.state==='unread'?group.count+' unread':group.state||'Waiting',
             group.verified===false?'Name only':group.verified?'ID matched':'',
             (group.changes||0)+' changes'].filter(Boolean).join(' · ');
+          if(group.verified&&group.count>0&&group.count<=100){
+            const button=document.createElement('button');
+            button.className='button';button.textContent='Open and review '+group.label;
+            button.onclick=()=>readGroup(group);line.append(' ',button);
+          }
           $('waCounts').append(line);
         }
       }
@@ -656,6 +691,7 @@
       }
     }
     async function pause(){
+      clearTexts();
       const previous=link;link=null;clearInterval(timer);$('waAuto').checked=false;
       if(previous)extension(previous,'stop').catch(()=>{});
       try{show(await send('pause'));status('Paused. Pair again to continue.');}
@@ -663,7 +699,7 @@
     }
     async function poll(){
       const pair=link;
-      if(!pair||loading)return;
+      if(!pair||loading||reading)return;
       loading=true;
       try{
         const batch=await extension(pair,'poll');
@@ -706,6 +742,7 @@
     $('waWatch').onclick=()=>pairTab(true);
     $('waPair').onclick=()=>pairTab(false);
     async function pairTab(sidebar){
+      clearTexts();
       $('waWatch').disabled=true;
       $('waPair').disabled=true;$('waAuto').checked=false;
       clearInterval(timer);

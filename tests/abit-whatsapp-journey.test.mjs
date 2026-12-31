@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {chromium} from 'playwright';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 
-test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and pause', {timeout:60000},async t=>{
+test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and pause', {timeout:90000},async t=>{
   const ext=mkdtempSync(join(tmpdir(),'wa-qa-ext-')),runtime=mkdtempSync(join(tmpdir(),'wa-qa-runtime-'));
   let browser,platform;
   t.after(async()=>{
@@ -138,6 +138,38 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   assert.equal(aiCalls,3);assert.equal(creates,1);
   assert.ok(posted.some(item=>item.op==='observe'));
   assert.doesNotMatch(JSON.stringify(posted),/NO_PRIVATE_PREVIEW|Other|40@g.us|messages/);
+  // This click handler exists only in the synthetic loopback fixture.
+  await chat.evaluate(()=>{
+    const row=document.querySelector('[data-jid="20@g.us"]');
+    row.onclick=()=>{
+      document.querySelector('#main')?.remove();
+      const main=document.createElement('main');main.id='main';
+      main.innerHTML='<div data-id="false_20@g.us_pre_11@c.us">HISTORY</div><div role="separator">5 unread messages</div>';
+      for(let i=0;i<5;i++){
+        const n=document.createElement('div');
+        n.dataset.id='false_20@g.us_item'+i+'_'+(window.deny&&i===4?'99':'11')+'@c.us';
+        n.innerHTML='<div data-pre-plain-text="qa"><span class="selectable-text">Fixture '+i+'<br>second line <img alt="✓"> &lt;b&gt;</span></div>';
+        main.append(n);
+      }
+      document.body.append(main);
+    };
+  });
+  const open=ui.getByRole('button',{name:'Open and review Alpha'});
+  assert.equal(await ui.getByRole('button',{name:'Open and review Beta'}).count(),0);
+  ui.once('dialog',d=>d.dismiss());await open.click();
+  assert.equal(await chat.evaluate(()=>window.clicks),0);
+  ui.once('dialog',d=>d.accept());await open.click();
+  await wait('5 unread texts');
+  assert.deepEqual(await ui.locator('#waTexts p').allTextContents(),
+    Array.from({length:5},(_,i)=>'Fixture '+i+'\nsecond line ✓ <b>'));
+  assert.equal(await ui.locator('#waTexts b').count(),0);
+  assert.equal(await chat.evaluate(()=>window.clicks),1);
+  await chat.evaluate(()=>{window.deny=true;});
+  ui.once('dialog',d=>d.accept());await open.click();
+  await wait('No partial text shown');
+  assert.equal(await ui.locator('#waTexts p').count(),0);
+  assert.doesNotMatch(JSON.stringify(posted),/Fixture|HISTORY|second line/);
+  assert.equal(aiCalls,3);assert.equal(creates,1);
   const pin=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   const invalid=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},

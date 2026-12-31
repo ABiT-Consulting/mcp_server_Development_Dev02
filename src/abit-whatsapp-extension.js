@@ -62,6 +62,57 @@ function unreadGroups(origin,groups){
   return {status:'ok',summary};
 }
 
+// Separate, operator-confirmed path. A badge alone never authorizes opening a thread.
+async function readUnread(origin,jid,count,senders){
+  const refused=status=>({status});
+  if(location.origin!==origin||window.top!==window||document.activeElement?.isContentEditable)
+    return refused('not-ready');
+  if(!Number.isInteger(count)||count<1||count>100)return refused('unsupported-count');
+  const panes=document.querySelectorAll('#pane-side');
+  if(panes.length!==1)return refused('no-sidebar');
+  const rows=[...panes[0].querySelectorAll('[role="row"],[role="listitem"]')].filter(row=>{
+    if(row.closest('[hidden],[aria-hidden="true"]')||!row.getClientRects().length)return false;
+    const id=row.getAttribute('data-jid')||row.getAttribute('data-id');
+    return id===jid;
+  });
+  if(rows.length!==1)return refused('ambiguous');
+  const badges=[...rows[0].querySelectorAll('[aria-label]')].filter(node=>/unread/i.test(node.ariaLabel));
+  if(badges.length!==1||Number(/^(\d+) unread messages?$/i.exec(badges[0].ariaLabel)?.[1])!==count)
+    return refused('count-changed');
+  if(document.querySelector('#main [contenteditable="true"]')?.textContent.trim())return refused('draft-present');
+  rows[0].click();
+  for(let attempt=0;attempt<25;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,160));
+    const root=document.querySelector('#main');
+    if(!root||document.querySelectorAll('#main').length!==1)continue;
+    const marks=root.querySelectorAll('[data-testid="unread-divider"],[data-testid="unread-msgs"],[role="separator"]');
+    const dividers=[...marks].filter(n=>Number(/^(\d+) unread messages?$/i.exec(n.textContent.trim())?.[1])===count);
+    if(dividers.length!==1)continue;
+    const nodes=[...root.querySelectorAll('[data-id]')].filter(n=>
+      dividers[0].compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
+    if(nodes.length!==count)continue;
+    const texts=[],seen=new Set();
+    for(const node of nodes){
+      const id=/^false_([^_]+)_([a-zA-Z0-9-]+)_([^_]+)$/.exec(node.dataset.id);
+      if(!id||id[1]!==jid||seen.has(id[2])||!senders.includes(id[3]))return refused('identity-mismatch');
+      seen.add(id[2]);
+      if(node.querySelector('[data-testid="read-more"],[data-testid="read-more-button"],[aria-expanded="false"],button,[role="button"]'))
+        return refused('expand-or-review');
+      const parts=node.querySelectorAll('[data-pre-plain-text] span.selectable-text');
+      if(parts.length!==1||!parts[0].getClientRects().length)return refused('unsupported-content');
+      const part=parts[0].cloneNode(true);
+      for(const br of part.querySelectorAll('br'))br.replaceWith('\n');
+      for(const img of part.querySelectorAll('img[alt]'))img.replaceWith(img.alt);
+      const body=part.textContent;
+      if(!body.trim()||body.length>65536||texts.reduce((n,t)=>n+t.length,0)+body.length>250000)
+        return refused('size-limit');
+      texts.push(body);
+    }
+    return {status:'matched',texts};
+  }
+  return refused('incomplete-history');
+}
+
 async function bind(tab){
   const {pending}=await chrome.storage.session.get('pending');
   if(!pending || pending.until<Date.now() || new URL(tab.url).origin!==CHAT) return badge('STOP');
@@ -103,6 +154,14 @@ async function handle(req,sender){
   if(req.op==='ack' && req.ticket && req.ticket===b.ticket){
     await chrome.storage.session.set({bound:{...b,known:b.next,ticket:null,next:null}});
     return {status:'ack'};
+  }
+  if(req.op==='read-unread'&&b.sidebar&&req.confirmed===true&&Number.isInteger(req.index)){
+    const group=b.groups[req.index];
+    if(!group||!group.jid)return {status:'denied'};
+    const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
+      func:readUnread,args:[CHAT,group.jid,req.count,b.senders]});
+    const current=(await chrome.storage.session.get('bound')).bound;
+    return current?.nonce===b.nonce&&current.until>Date.now()?frame.result:{status:'stopped'};
   }
   if(req.op!=='poll') return {status:'denied'};
   if(b.sidebar){

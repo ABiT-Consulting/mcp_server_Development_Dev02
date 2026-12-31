@@ -45,3 +45,9 @@ Choose **Monitor unopened groups**, then click the extension on the dedicated Wh
 The list refreshes every 2.5 seconds while Chrome schedules the portal. A matching group ID takes precedence. Name-only matches are explicitly unverified. Ambiguous, unmounted, unsupported badges and rows without badges never imply zero unread. The monitor does not click, scroll, read previews, trigger AI reviews or create tasks. Change counts cover observed badge transitions within a pairing, not an exact message count. Pause or session expiry clears the view. A signed-in compatibility pass is still necessary for every supported WhatsApp Web layout and locale.
 
 Azure parameter connectivity=true adds anonymous network observations. Check the individual log statuses. A successful pipeline alone does not prove authentication.
+
+## Confirmed unread text review
+
+The monitor remains passive. A separate **Open and review** button appears only for an exact configured group identity with an unread count between 1 and 100. It requires a fresh operator confirmation because opening a WhatsApp thread may mark messages read. Do not use this on unapproved groups. Name-only matches remain badges only.
+
+The extension rechecks the visible row and count, then opens the confirmed thread and requires a matching English unread divider, the exact number of mounted messages and approved sender and group identities on every message. Ambiguous, unsupported, oversized or partially mounted batches are withheld. This covers plain text and does not retrieve files, audio, historical pages or hidden application data. Bodies are displayed transiently in the local dashboard only. Pause, session expiry, pairing again or Clear review removes the display. This flow has no provider call or reply action.

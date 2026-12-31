@@ -52,6 +52,13 @@ export function createWhatsAppDev(service,options){
       if(!active||active.session!==ctx.sessionId||active.nonce!==body.nonce)throw new Error('Pair again');
       const lease=active;
       if(active.sidebar){
+        if(body.op==='check-unread'){
+          const index=z.number().int().nonnegative().parse(body.index);
+          const group=lease.last?.[index];
+          if(!group?.verified||group.state!=='unread'||group.count!==body.count||group.count>100)
+            throw new Error('Unread selection changed');
+          return {index,count:group.count};
+        }
         if(body.op!=='observe')throw new Error('Read only');
         const snapshot=z.array(z.object({index:z.number().int(),verified:z.boolean().optional(),
           state:z.enum(['not-visible','ambiguous','unread','unread-unknown','no-badge']),

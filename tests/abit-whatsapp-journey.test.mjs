@@ -33,7 +33,7 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   const extension=new URL(sw.url()).hostname;
   const me={userId:'user/console/qa',sessionId:'qa-session',displayName:'QA',email:'qa@example.invalid'};
   const device='node/console/one';
-  let allowed=true, aiCalls=0, creates=0, record;
+  let signedIn=true,allowed=true, aiCalls=0, creates=0, record;
   const config={
     scope:{owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
     openai:{apiKey:'fixture',model:'fixture',fetcher:async(url,req)=>{
@@ -49,7 +49,7 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
     }}
   };
   platform=createRemotePlatform({publicUrl:origin,runtimeDirectory:runtime,whatsappDev:config,
-    auth:{install(){},authenticateDashboard:()=>me,dashboardCsrf:()=> 'csrf',
+    auth:{install(){},authenticateDashboard:()=>signedIn?me:null,dashboardCsrf:()=> 'csrf',
       requireDashboardCsrf(req){if(req.headers['x-csrf-token']!=='csrf')throw Object.assign(new Error(),{status:403});},close(){}},
     meshFactory:()=>({connect:async()=>({_id:me.userId}),listDevices:async()=>allowed?
       [{_id:device,name:'QA',meshid:'mesh/console/qa',conn:1,agent:{id:4}}]:[],listGroups:async()=>[],close(){}})});
@@ -110,4 +110,8 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);
   assert.equal(status,409);assert.deepEqual(blocked,[]);
+  signedIn=false;
+  await ui.click('#waPause');
+  await ui.locator('#waDev').waitFor({state:'hidden'});
+  assert.equal(await ui.locator('#waInbox').textContent(),'');
 });

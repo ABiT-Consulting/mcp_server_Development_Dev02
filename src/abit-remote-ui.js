@@ -54,9 +54,10 @@
     if (!kind || state.noticeKind === kind) { $('globalNotice').hidden = true; state.noticeKind = ''; }
   }
   function safeMessage(error) { return plain(error?.message, 'The request could not be completed.').slice(0, 1000); }
+  let endWhatsApp;
   function expireSession() {
     if (state.me === null && state.noticeKind === 'auth') return;
-    state.me = null; clearTimeout(state.timer);
+    state.me = null; clearTimeout(state.timer); endWhatsApp?.();
     state.data = { devices: null, jobs: null, audit: null };
     for (const name of ['commandDialog', 'jobDialog', 'deviceLabelDialog', 'removeDialog']) if ($(name).open) $(name).close();
     $('switchAccountButton').disabled = $('signoutButton').disabled = true;
@@ -601,10 +602,18 @@
   function startWhatsApp(){
     $('waDev').hidden=false;
     let link=null, timer, loading=false, last='';
+    endWhatsApp=()=>{
+      const previous=link;
+      link=null;clearInterval(timer);last='';
+      $('waAuto').checked=false;$('waDev').hidden=true;
+      $('waInbox').replaceChildren();$('waDevice').textContent='';
+      if(previous)extension(previous,'stop').catch(()=>{});
+    };
     const status=value=>text($('waStatus'),value);
     const send=(op,extra={})=>api('/api/whatsapp/dev',{method:'POST',json:{op,nonce:link?.nonce,...extra}});
     const extension=(pair,op,extra={})=>chrome.runtime.sendMessage(pair.extension,{op,nonce:pair.nonce,...extra});
     function show(data){
+      if(!state.me)return;
       text($('waDevice'),data.device+' · '+data.total+' messages · Latest 30');
       const key=JSON.stringify([data.items,!!link]);
       if(key===last)return;
@@ -636,7 +645,7 @@
       const previous=link;link=null;clearInterval(timer);$('waAuto').checked=false;
       if(previous)extension(previous,'stop').catch(()=>{});
       try{show(await send('pause'));status('Paused. Pair again to continue.');}
-      catch{status('Stopped locally. Check your session.');}
+      catch{endWhatsApp();status('Stopped locally. Check your session.');}
     }
     async function poll(){
       const pair=link;

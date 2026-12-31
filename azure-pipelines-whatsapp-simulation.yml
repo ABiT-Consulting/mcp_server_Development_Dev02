@@ -1,4 +1,7 @@
 parameters:
+- name: erpDevCheck
+  type: boolean
+  default: false
 - name: connectivity
   type: boolean
   default: false
@@ -13,6 +16,15 @@ jobs:
   timeoutInMinutes: 8
   steps:
   - checkout: none
+  - ${{ if eq(parameters.erpDevCheck, true) }}:
+    - bash: |
+        set -euo pipefail
+        cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+        test "$BUILD_SOURCEBRANCH" = refs/heads/feature/whatsapp-ai-agent
+        test "$(git rev-parse HEAD)" = "$BUILD_SOURCEVERSION"
+        git diff --quiet HEAD -- scripts/abit-whatsapp-erp-check.mjs src/abit-whatsapp-adapters.mjs
+        env -i PATH="$PATH" NODE_ENV=test /usr/local/bin/node scripts/abit-whatsapp-erp-check.mjs
+      displayName: Verify scoped ERPNext DEV account and one idempotent QA task
   - bash: |
       set -euo pipefail
       cd /srv/abit-dev-linux/mcp_server_Development_Dev02

@@ -33,14 +33,43 @@ function collect(origin,chat,senders,baseline,known){
   return {status:'ok',ids:ids.slice(-1),messages};
 }
 
+
+// Executed in the isolated world. Inspect only mounted sidebar rows. Never click,
+// scroll, scrape previews, or treat display names as authenticated identities.
+function unreadGroups(origin,groups){
+  if(location.origin!==origin||window.top!==window) return {status:'wrong-tab'};
+  const pane=document.querySelector('#pane-side');
+  if(!pane||document.querySelectorAll('#pane-side').length!==1)return {status:'no-sidebar'};
+  const rows=[...new Set([...pane.querySelectorAll('[role="row"],[role="listitem"]')]
+    .filter(row=>!row.closest('[hidden],[aria-hidden="true"]'))
+    .map(row=>row.closest('[role="listitem"]')||row))];
+  const summary=groups.map(({jid,label},index)=>{
+    const candidates=[];
+    for(const row of rows){
+      const raw=row.getAttribute('data-jid')||row.getAttribute('data-id')||'';
+      const id=raw.match(/(?:^|_)([0-9-]+@g\.us)(?:_|$)/)?.[1];
+      if(id? id===jid : !raw && row.querySelector('span[title]')?.title===label)
+        candidates.push({row,verified:!!id});
+    }
+    if(candidates.length!==1)return {index,state:candidates.length?'ambiguous':'not-visible'};
+    const {row,verified}=candidates[0];
+    const badges=[...row.querySelectorAll('[aria-label]')].map(n=>n.getAttribute('aria-label'))
+      .filter(v=>/unread|غیر پڑھے|غير مقروء/i.test(v));
+    const values=badges.map(v=>/^([0-9]{1,5}) unread messages?$/i.exec(v.trim())?.[1]).filter(Boolean);
+    const count=values.length===1&&badges.length===1?Number(values[0]):null;
+    return {index,verified,state:count?'unread':badges.length?'unread-unknown':'no-badge',count};
+  });
+  return {status:'ok',summary};
+}
+
 async function bind(tab){
   const {pending}=await chrome.storage.session.get('pending');
   if(!pending || pending.until<Date.now() || new URL(tab.url).origin!==CHAT) return badge('STOP');
-  const [frame]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:collect,
-    args:[CHAT,pending.chat,pending.senders,true,[]]});
+  const [frame]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:pending.sidebar?unreadGroups:collect,
+    args:pending.sidebar?[CHAT,pending.groups]:[CHAT,pending.chat,pending.senders,true,[]]});
   if(frame.result?.status!=='ok'||!frame.documentId) return badge('CHECK');
   await chrome.storage.session.set({bound:{...pending,tabId:tab.id,documentId:frame.documentId,
-    known:frame.result.ids,until:Date.now()+30*60*1000},pending:null});
+    known:frame.result.ids||[],until:Date.now()+30*60*1000},pending:null});
   await badge('DEV');
 }
 chrome.action.onClicked.addListener(tab=>bind(tab).catch(()=>badge('ERR')));
@@ -51,7 +80,9 @@ async function handle(req,sender){
   const dashboard=sender.documentId;
   if(req.op==='arm'){
     if(typeof req.chat!=='string'||!Array.isArray(req.senders)) return {status:'denied'};
+    if(req.sidebar&&(!Array.isArray(req.groups)||!req.groups.length||req.groups.length>30))return {status:'denied'};
     await chrome.storage.session.set({bound:null,pending:{dashboard,nonce:req.nonce,chat:req.chat,
+      sidebar:req.sidebar===true,groups:req.groups,
       senders:req.senders,until:Date.now()+90000}});
     await badge('PAIR');
     return {status:'click-toolbar'};
@@ -74,6 +105,11 @@ async function handle(req,sender){
     return {status:'ack'};
   }
   if(req.op!=='poll') return {status:'denied'};
+  if(b.sidebar){
+    const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
+      func:unreadGroups,args:[CHAT,b.groups]});
+    return frame.result;
+  }
   const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
     func:collect,args:[CHAT,b.chat,b.senders,false,b.known]});
   if(frame.result.status!=='ok')return {status:frame.result.status};

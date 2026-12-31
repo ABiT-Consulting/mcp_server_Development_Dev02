@@ -5,8 +5,12 @@ import {WhatsAppSimulationBridge} from './abit-whatsapp-bridge.mjs';
 import {openAIReviews,erpDevTasks} from './abit-whatsapp-adapters.mjs';
 
 const jid=z.string().regex(/^[0-9-]{1,35}@(c\.us|g\.us|lid|s\.whatsapp\.net)$/);
+const groups=z.array(z.object({
+  jid:z.string().regex(/^[0-9-]{1,35}@g\.us$/),
+  label:z.string().trim().min(1).max(100)
+}).strict()).max(30).refine(items=>['jid','label'].every(key=>new Set(items.map(item=>item[key])).size===items.length));
 const scope=z.object({owner:z.string().min(1),device:z.string().min(1),account:z.string().min(1),
-  chat:jid,senders:z.array(jid).min(1).max(50),extension:z.string().regex(/^[a-p]{32}$/)}).strict();
+  groups:groups.default([]),chat:jid,senders:z.array(jid).min(1).max(50),extension:z.string().regex(/^[a-p]{32}$/)}).strict();
 const message=z.object({message:z.string().regex(/^[a-zA-Z0-9-]{1,80}$/),sender:jid,
   text:z.string().trim().min(1).max(2048)}).strict();
 const hash=s=>createHash('sha256').update(s).digest('hex');
@@ -14,7 +18,8 @@ const hash=s=>createHash('sha256').update(s).digest('hex');
 // One explicitly configured DEV account and chat. No background writes, no WhatsApp outbox.
 export function createWhatsAppDev(service,options){
   const config=scope.parse(options.scope);
-  const ai=openAIReviews(options.openai), task=erpDevTasks(options.erp);
+  const ai=options.openai?.apiKey?openAIReviews(options.openai):null;
+  const task=options.erp?.token?erpDevTasks(options.erp):null;
   const chat=hash(config.chat),generation=randomUUID(),tab=randomUUID(),account=hash(config.account);
   const inbox=new SimulationInbox({owner:config.owner,device:config.device,account,tab,generation,
     chats:[chat],senders:config.senders.map(hash)});
@@ -24,8 +29,10 @@ export function createWhatsAppDev(service,options){
   function stop(){active=null;}
   function visible(ctx){return ctx.userId===config.owner && !!ctx.sessionId;}
   function status(){
+    const monitoring=!!active?.sidebar;
+    const watches=config.groups.map(({label},index)=>({label,...active?.last?.[index]}));
     const page=inbox.read(chat,Math.max(0,cursor-30),30);
-    return {device:config.device,active:!!active,total:page.total,items:page.items.map(m=>({
+    return {device:config.device,providers:{ai:!!ai,erp:!!task},monitoring,watches,active:!!active,total:page.total,items:page.items.map(m=>({
       seq:m.seq,body:m.body,...reviews.get(m.seq)
     }))};
   }
@@ -37,11 +44,27 @@ export function createWhatsAppDev(service,options){
       if(body.op==='pause'){stop();return status();}
       if(busy && body.op!=='capture')throw new Error('Busy');
       if(body.op==='pair'){
-        active={session:ctx.sessionId,nonce:randomUUID(),until:Date.now()+30*60*1000};
-        return {...status(),nonce:active.nonce,extension:config.extension,chat:config.chat,senders:config.senders};
+        const sidebar=body.sidebar===true;
+        if(sidebar&&!config.groups.length)throw new Error('No groups');
+        active={sidebar,session:ctx.sessionId,nonce:randomUUID(),until:Date.now()+30*60*1000};
+        return {...status(),nonce:active.nonce,groups:sidebar?config.groups:[],extension:config.extension,chat:config.chat,senders:config.senders};
       }
       if(!active||active.session!==ctx.sessionId||active.nonce!==body.nonce)throw new Error('Pair again');
       const lease=active;
+      if(active.sidebar){
+        if(body.op!=='observe')throw new Error('Read only');
+        const snapshot=z.array(z.object({index:z.number().int(),verified:z.boolean().optional(),
+          state:z.enum(['not-visible','ambiguous','unread','unread-unknown','no-badge']),
+          count:z.number().int().min(1).max(99999).nullish()
+        }).strict()).length(config.groups.length).parse(body.summary);
+        active.last=snapshot.map((item,index)=>{
+          if(item.index!==index||(item.state==='unread')!==Boolean(item.count))throw new Error('Invalid badge');
+          const old=lease.last?.[index];
+          const changed=old && (item.state!==old.state||item.count!==old.count||item.verified!==old.verified);
+          return {...item,changes:(old?.changes||0)+(changed?1:0)};
+        });
+        return status();
+      }
       if(body.op==='capture'){
         const batch=z.array(message).max(20).parse(body.messages);
         const added=[];
@@ -58,10 +81,10 @@ export function createWhatsAppDev(service,options){
       busy=true;
       try{
         const previous=reviews.get(seq);
-        if(body.op==='review'&&!previous){
+        if(body.op==='review'&&ai&&!previous){
           const result=await ai(item.body);
           if(active===lease&&lease.until>Date.now())reviews.set(seq,result);
-        }else if(body.op==='task'&&previous?.kind==='task'&&!previous.task){
+        }else if(body.op==='task'&&task&&previous?.kind==='task'&&!previous.task){
           const eventKey=JSON.stringify([config.owner,config.device,account,chat,item.message]);
           // If a write loses its receipt, future requests for this event are lookup-only.
           reviews.set(seq,{...previous,state:'uncertain'});

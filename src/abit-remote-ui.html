@@ -64,13 +64,17 @@
     <section id="waDev" hidden class="panel" aria-labelledby="waTitle" style="padding:18px;margin-bottom:18px">
       <div class="section-head">
         <div class="section-title"><h2 id="waTitle">WhatsApp AI Agent</h2><span class="count">DEV · Review only</span></div>
-        <div class="header-actions"><button class="button" id="waPair">Pair selected tab</button>
+        <div class="header-actions"><button class="button" id="waWatch" hidden>Monitor unopened groups</button><button class="button" id="waPair">Pair selected tab</button>
           <button class="button" id="waPause">Pause</button></div>
       </div>
       <p class="muted" id="waDevice"></p>
       <p id="waStatus" role="status">Loading inbox…</p>
       <p class="subline">Only new messages in the selected chat are captured. Review sends one message to OpenAI. No WhatsApp replies are sent.</p>
       <label><input type="checkbox" id="waAuto"> Review new messages automatically with OpenAI during this pairing</label>
+      <div id="waGroups" hidden>
+        <p class="subline">Sidebar only. No chats opened. Missing rows are unknown. Name matches are unverified.</p>
+        <div id="waCounts"></div>
+      </div>
       <div id="waInbox" aria-label="Incoming messages"></div>
     </section>
     <div class="summary" aria-label="Device inventory summary">

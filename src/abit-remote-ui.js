@@ -606,7 +606,7 @@
       const previous=link;
       link=null;clearInterval(timer);last='';
       $('waAuto').checked=false;$('waDev').hidden=true;
-      $('waInbox').replaceChildren();$('waDevice').textContent='';
+      $('waCounts').replaceChildren();$('waInbox').replaceChildren();$('waDevice').textContent='';
       if(previous)extension(previous,'stop').catch(()=>{});
     };
     const status=value=>text($('waStatus'),value);
@@ -615,9 +615,23 @@
     function show(data){
       if(!state.me)return;
       text($('waDevice'),data.device+' · '+data.total+' messages · Latest 30');
-      const key=JSON.stringify([data.items,!!link]);
+      $('waWatch').hidden=!data.watches.length;
+      $('waGroups').hidden=!data.monitoring;
+      $('waInbox').hidden=data.monitoring;
+      $('waAuto').disabled=data.monitoring||!data.providers.ai;
+      const key=JSON.stringify([data.items,!!link,data.monitoring,data.watches]);
       if(key===last)return;
       last=key;
+      $('waCounts').replaceChildren();
+      if(data.monitoring){
+        for(const group of data.watches){
+          const line=document.createElement('p');
+          line.textContent=[group.label,group.state==='unread'?group.count+' unread':group.state||'Waiting',
+            group.verified===false?'Name only':group.verified?'ID matched':'',
+            (group.changes||0)+' changes'].filter(Boolean).join(' · ');
+          $('waCounts').append(line);
+        }
+      }
       $('waInbox').replaceChildren();
       for(const item of data.items.slice().reverse()){
         const row=document.createElement('article');
@@ -625,7 +639,7 @@
         const line=value=>{const p=document.createElement('p');p.textContent=value;row.append(p);};
         line('#'+item.seq+' · '+item.body);
         if(item.kind)line([item.kind,item.subject,item.text,item.state,item.task].filter(Boolean).join(' · '));
-        if(link && (!item.kind || (item.kind==='task'&&!item.task))){
+        if(link && !data.monitoring && ((!item.kind&&data.providers.ai) || (item.kind==='task'&&!item.task&&data.providers.erp))){
           const button=document.createElement('button');
           button.className='button';
           button.textContent=!item.kind?'Review with OpenAI':item.state==='uncertain'?'Check receipt':'Create DEV task';
@@ -657,6 +671,12 @@
         if(batch.status==='not-paired'){status('Click the extension in the selected WhatsApp Web tab.');return;}
         if(batch.status==='typing'){status('Waiting while you type.');return;}
         if(batch.status!=='ok')throw new Error();
+        if(pair.monitoring){
+          const snapshot=await send('observe',{summary:batch.summary});
+          if(link!==pair)return;
+          show(snapshot);status('Monitoring sidebar · '+new Date().toLocaleTimeString());
+          return;
+        }
         const data=await send('capture',{messages:batch.messages});
         if(link!==pair)return;
         const ack=await extension(pair,'ack',{ticket:batch.ticket});
@@ -683,18 +703,21 @@
       if($('waAuto').checked&&(!link||!confirm('Send each new approved chat message to OpenAI for review?'))) $('waAuto').checked=false;
     };
     $('waPause').onclick=pause;
-    $('waPair').onclick=async()=>{
+    $('waWatch').onclick=()=>pairTab(true);
+    $('waPair').onclick=()=>pairTab(false);
+    async function pairTab(sidebar){
+      $('waWatch').disabled=true;
       $('waPair').disabled=true;$('waAuto').checked=false;
       clearInterval(timer);
       try{
         if(!window.chrome?.runtime?.sendMessage)throw new Error();
-        const pair=link=await send('pair');
-        const response=await extension(pair,'arm',{chat:pair.chat,senders:pair.senders});
+        const pair=link=await send('pair',{sidebar});
+        const response=await extension(pair,'arm',{sidebar,groups:pair.groups,chat:pair.chat,senders:pair.senders});
         if(link!==pair||response.status!=='click-toolbar')throw new Error();
         show(pair);status('Click the extension in the selected WhatsApp Web tab.');
         timer=setInterval(poll,2500);
       }catch{await pause();status('Pairing failed. Check the DEV extension and account.');}
-      finally{$('waPair').disabled=false;}
+      finally{$('waPair').disabled=false;$('waWatch').disabled=false;}
     };
     send('status').then(data=>{show(data);status('Ready to pair.');}).catch(()=>status('Access unavailable.'));
   }

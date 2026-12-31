@@ -35,7 +35,7 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   const device='node/console/one';
   let signedIn=true,allowed=true, aiCalls=0, creates=0, record;
   const config={
-    scope:{owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
+    scope:{groups:['Alpha','Beta','Gamma','Delta'].map((label,i)=>({label,jid:(20+i)+'@g.us'})),owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
     openai:{apiKey:'fixture',model:'fixture',fetcher:async(url,req)=>{
       aiCalls++;
       const input=JSON.parse(req.body).input[0].content;
@@ -106,6 +106,45 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
     body:JSON.stringify({op:'capture',messages:[],nonce})})).status,nonce);
   assert.equal(stale,409);
+  // No active thread. The worker may inspect only metadata from approved sidebar rows.
+  await chat.evaluate(()=>{
+    window.clicks=0;
+    document.addEventListener('click',()=>window.clicks++);
+    document.body.innerHTML='<div id="pane-side"></div>';
+    const pane=document.querySelector('#pane-side');
+    for(const [title,jid,n] of [['Alpha','20@g.us',3],['Beta','',7],['Gamma','',2],['Gamma','',3],['Other','40@g.us',9]]){
+      const row=document.createElement('div');row.setAttribute('role','row');
+      if(jid)row.dataset.jid=jid;
+      row.innerHTML='<span title="'+title+'"></span><span>NO_PRIVATE_PREVIEW</span><span aria-label="'+n+' unread messages"></span>';
+      pane.append(row);
+    }
+  });
+  const posted=[];
+  ui.on('request',request=>{if(request.url().endsWith('/whatsapp/dev'))posted.push(request.postDataJSON());});
+  await ui.click('#waWatch');await wait('Click the extension');
+  await sw.evaluate(async()=>{const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));await bind(tab);});
+  await wait('Alpha · 3 unread · ID matched');
+  await wait('Beta · 7 unread · Name only');
+  await wait('Gamma · ambiguous');
+  await wait('Delta · not-visible');
+  await chat.evaluate(()=>{
+    document.querySelector('#pane-side [aria-label]').setAttribute('aria-label','5 unread messages');
+    document.querySelector('#pane-side').children[1].remove();
+  });
+  await wait('Alpha · 5 unread · ID matched · 1 changes');
+  await wait('Beta · not-visible');
+  assert.equal(await chat.evaluate(()=>window.clicks),0);
+  assert.equal(await ui.locator('#waAuto').isDisabled(),true);
+  assert.equal(aiCalls,3);assert.equal(creates,1);
+  assert.ok(posted.some(item=>item.op==='observe'));
+  assert.doesNotMatch(JSON.stringify(posted),/NO_PRIVATE_PREVIEW|Other|40@g.us|messages/);
+  const pin=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
+  const invalid=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
+    headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
+    body:JSON.stringify({op:'capture',messages:[],nonce})})).status,pin);
+  assert.equal(invalid,409);
+  await ui.click('#waPause');await wait('Paused.');
+  assert.equal(await ui.locator('#waCounts').textContent(),'');
   allowed=false;
   const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);

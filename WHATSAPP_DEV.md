@@ -35,3 +35,13 @@ ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to 
 5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
 
 This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
+
+## Unopened groups
+
+Use ABIT_WA_GROUPS with a JSON list of up to 30 unique group IDs and unique operator labels, for example
+`[{"jid":"20@g.us","label":"Alpha"},{"jid":"21@g.us","label":"Beta"}]`.
+Choose **Monitor unopened groups**, then click the extension on the dedicated WhatsApp Web tab. This separate pairing mode reads displayed unread badges only. It needs no active conversation, API keys or ERP token. Keep the DEV portal and selected tab open. The original single-chat settings remain required.
+
+The list refreshes every 2.5 seconds while Chrome schedules the portal. A matching group ID takes precedence. Name-only matches are explicitly unverified. Ambiguous, unmounted, unsupported badges and rows without badges never imply zero unread. The monitor does not click, scroll, read previews, trigger AI reviews or create tasks. Change counts cover observed badge transitions within a pairing, not an exact message count. Pause or session expiry clears the view. A signed-in compatibility pass is still necessary for every supported WhatsApp Web layout and locale.
+
+Azure parameter connectivity=true adds anonymous network observations. Check the individual log statuses. A successful pipeline alone does not prove authentication.

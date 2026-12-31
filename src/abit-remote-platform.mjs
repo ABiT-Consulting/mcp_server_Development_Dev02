@@ -486,7 +486,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     staffOAuth={clientId:config.clientId,clientSecret:config.clientSecret,approvedUsers:config.approvedUsers};
   }
   const whatsappDev=process.env.ABIT_WA_DEV==='1'?{
-    scope:{owner:process.env.ABIT_WA_OWNER,device:process.env.ABIT_WA_DEVICE,account:process.env.ABIT_WA_ACCOUNT,
+    scope:{groups:JSON.parse(process.env.ABIT_WA_GROUPS||"[]"),owner:process.env.ABIT_WA_OWNER,device:process.env.ABIT_WA_DEVICE,account:process.env.ABIT_WA_ACCOUNT,
       chat:process.env.ABIT_WA_CHAT,senders:(process.env.ABIT_WA_SENDERS||'').split(','),extension:process.env.ABIT_WA_EXTENSION},
     openai:{apiKey:process.env.ABIT_WA_OPENAI_KEY,model:process.env.ABIT_WA_MODEL},
     erp:{origin:process.env.ABIT_WA_ERP_DEV_ORIGIN,token:process.env.ABIT_WA_ERP_DEV_TOKEN,project:process.env.ABIT_WA_PROJECT}

@@ -177,6 +177,9 @@ export function createRemotePlatform(options={}){
       activity=activityStore.open(runtimeDirectory,{gateway:true});
     }
     const service=new RemoteService({jobs,meshFactory,activity,journalDirectory:options.remoteJournalDirectory});
+    // Explicit test injection only. No environment switch, public ingress or live adapter.
+    const whatsappBridge = process.env.NODE_ENV === 'test' && options.whatsappSimulationFactory
+      ? options.whatsappSimulationFactory({service}) : undefined;
     const browserBridge=options.browserBridgeFactory?options.browserBridgeFactory({service,jobs}):new BrowserBridge({service,jobs,remoteRoot:options.remoteBrowserRoot});
     if(options.pollIntervalMs)service.pollIntervalMs=options.pollIntervalMs;
     nativeBridge=options.enableNativeDesktop?new NativeDesktopBridge({service,meshBaseUrl,tlsCa:options.tlsCa}):null;
@@ -374,7 +377,7 @@ export function createRemotePlatform(options={}){
       let mcp,transport;
       try{
         const ctx=req.abitPrincipal;
-        mcp=createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,nativeBridge,requireWorkIdentity});
+        mcp=createDeviceMcp({ctx,service,jobs,publicUrl,browserBridge,nativeBridge,whatsappBridge,requireWorkIdentity});
         transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
         res.on('close',()=>{transport.close().catch(()=>{});mcp.close().catch(()=>{});});
         await mcp.connect(transport);

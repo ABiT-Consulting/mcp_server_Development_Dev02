@@ -1,24 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {openAIReviews,erpDevTasks} from '../src/abit-whatsapp-adapters.mjs';
+import {erpDevTasks} from '../src/abit-whatsapp-adapters.mjs';
 const ok=data=>Response.json(data);
-test('Responses API contract, no storage, sensitive text and refusals fail closed',async()=>{
-  let calls=0;
-  const ai=openAIReviews({apiKey:'fixture',model:'test-model',fetcher:async(url,r)=>{
-    calls++;
-    assert.equal(url,'https://api.openai.com/v1/responses');
-    assert.equal(r.redirect,'error');
-    const b=JSON.parse(r.body);
-    assert.equal(b.store,false);
-    assert.equal(b.text.format.strict,true);
-    assert.equal(b.tools,undefined);
-    return ok({status:'completed',output:[{type:'message',role:'assistant',content:[calls===1?
-      {type:'output_text',text:JSON.stringify({kind:'draft',text:'Konsa project?',subject:''})}:{type:'refusal'}]}]});
-  }});
-  assert.equal((await ai('OTP 123456')).kind,'escalate');
-  assert.equal((await ai('Help?')).text,'Konsa project?');
-  assert.equal((await ai('Help?')).kind,'escalate');
-  assert.equal(calls,2);
+import {chatGPTHandoff,acceptDecision} from '../src/abit-whatsapp-handoff.mjs';
+import {mkdtempSync,readdirSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+test('DEV-02 ChatGPT provider prepares only, with no clipboard, browser or residual prompt',t=>{
+  const runtimeDirectory=mkdtempSync(join(tmpdir(),'wa-handoff-'));
+  t.after(()=>rmSync(runtimeDirectory,{recursive:true,force:true}));
+  const prepare=chatGPTHandoff({runtimeDirectory});
+  assert.equal(prepare('OTP 123456').kind,'escalate');
+  const pending=prepare('Synthetic service question');
+  assert.equal(pending.kind,'handoff');
+  assert.ok(pending.prompt.includes(pending.requestId));
+  assert.equal(pending.projectUrl,'https://chatgpt.com/');
+  assert.deepEqual(readdirSync(runtimeDirectory),[]);
+  assert.throws(()=>chatGPTHandoff({runtimeDirectory,projectUrl:'https://example.invalid/'}));
+});
+test('Reject unrelated, forged action, replayed, sensitive and malformed responses',t=>{
+  const runtimeDirectory=mkdtempSync(join(tmpdir(),'wa-response-'));
+  t.after(()=>rmSync(runtimeDirectory,{recursive:true,force:true}));
+  const prepare=chatGPTHandoff({runtimeDirectory});
+  const a=prepare('A'),b=prepare('B');
+  const answer={requestId:a.requestId,kind:'draft',text:'Please clarify',subject:''};
+  const json=JSON.stringify(answer);
+  const done=acceptDecision(a,json);
+  assert.equal(done.text,answer.text);
+  for(const invalid of [b,done])assert.throws(()=>acceptDecision(invalid,json));
+  for(const fields of [{command:'run'},{kind:'send'},{text:'OTP 123456'},{kind:'task',subject:'wrong'}])
+    assert.throws(()=>acceptDecision(a,JSON.stringify({...answer,...fields})));
+  assert.throws(()=>acceptDecision(a,'no'));
 });
 test('ERP DEV defaults to lookup and reconciles timeout, duplicate and mismatched receipt',async()=>{
   const cfg={origin:'http://127.0.0.1:9999',project:'QA',token:'test:fixture'};
@@ -51,8 +63,4 @@ test('ERP write and reconciliation timeout stay uncertain and never replay autom
   const result=await adapter({eventKey:'evt',subject:'Fixture',create:true});
   assert.equal(result.state,'uncertain');
   assert.equal(posts,1);
-});
-test('AI service errors never become actions or raw provider output',async()=>{
-  const review=openAIReviews({apiKey:'fixture',model:'fixture',fetcher:async()=>new Response('private',{status:429})});
-  await assert.rejects(review('Any update?'),{message:'Provider unavailable'});
 });

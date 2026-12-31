@@ -1,10 +1,7 @@
-import {readFileSync,lstatSync} from 'node:fs';
+import {privateERPConfig} from '../src/abit-whatsapp-handoff.mjs';
 import {erpDevTasks} from '../src/abit-whatsapp-adapters.mjs';
 const file='.runtime/wa-erp-dev.json';
-const stat=lstatSync(file);
-if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077))throw Error('Private DEV configuration required');
-const {origin,project,token}=JSON.parse(readFileSync(file,'utf8'));
-if(origin!=='http://127.0.0.1:18089'||project!=='PROJ-0001')throw Error('Unexpected DEV site');
+const {origin,project,token}=privateERPConfig(file);
 const user='wa-review@abit.example.test';
 const headers={Authorization:'token '+token};
 const get=async path=>{

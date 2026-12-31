@@ -4,7 +4,7 @@ Use a dedicated local development runtime and a synthetic fixture. No deployment
 
 ## Reproduce the isolated test
 
-Queue Azure pipeline 223 on feature/whatsapp-ai-agent at the current clean commit of the existing checkout. Its job runs the Node test suite and publishes WhatsApp-DEV/ABiT-WhatsApp-DEV.zip only after success. The end-to-end test uses a temporary Chrome profile, a loopback chat fixture and mock provider transports. It substitutes a loopback host permission for the manual toolbar grant. It tests the actual extension worker, portal UI, API routes and receipt handling. It cannot prove the current WhatsApp Web DOM or remote provider credentials.
+Queue Azure pipeline 223 on feature/whatsapp-ai-agent at the current clean commit of the existing checkout. Its job runs the Node test suite and publishes WhatsApp-DEV/ABiT-WhatsApp-DEV.zip only after success. The end-to-end test uses a temporary Chrome profile, a loopback chat fixture, the verified DEV-02 ChatGPT Handoff module, simulated operator responses and a mock ERP transport. It substitutes a loopback host permission for the manual toolbar grant. It tests the actual extension worker, portal UI, API routes and receipt handling. It cannot prove the current WhatsApp Web DOM or remote provider credentials.
 
 ## Local DEV configuration
 
@@ -20,7 +20,9 @@ Use an independent local runtime with existing ABiT authentication and an author
 | ABIT_WA_ACCOUNT | Opaque identifier for one approved test profile |
 | ABIT_WA_CHAT, ABIT_WA_SENDERS | One exact chat JID and comma-separated approved sender JIDs |
 | ABIT_WA_EXTENSION | Installed unpacked extension ID from Chrome |
-| ABIT_WA_OPENAI_KEY, ABIT_WA_MODEL | Restricted DEV key and Responses model with structured outputs |
+| ABIT_WA_HANDOFF_MODULE | Absolute path to DEV-02 ABIT_DEV_AGENT/src/chatgpt-handoff.js or the byte-identical CommonJS copy .runtime/wa-handoff.cjs on the Azure runner |
+| ABIT_WA_CHATGPT_URL | Optional approved https://chatgpt.com/ project URL without query parameters |
+| ABIT_WA_ERP_FILE | Owner-only DEV service configuration in .runtime/wa-erp-dev.json on ABIT-DEV-LINUX. Overrides the ERP environment fields below |
 | ABIT_WA_ERP_DEV_ORIGIN | Loopback ERP sandbox or https://dev-<site>.abit.ai |
 | ABIT_WA_ERP_DEV_TOKEN, ABIT_WA_PROJECT | DEV key:secret and allowed project ID |
 
@@ -31,7 +33,7 @@ ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to 
 1. Unzip the Azure artifact and load it unpacked in a dedicated DEV Chrome profile. Record its ID in the DEV settings. Use the existing ABiT Remote entry point in the approved DEV runtime only.
 2. Open Devices and select Pair selected tab. Within 90 seconds click the extension toolbar button on the authorized tab. The last visible message is the starting cursor. Earlier content is excluded.
 3. Keep the portal and approved thread open. A lease lasts 30 minutes. Navigation or loss of the cursor requires pairing again. Pause ends capture. An already submitted provider request may still finish.
-4. Review with OpenAI submits the selected text to the configured provider. Optional automatic review requires explicit confirmation for each pairing and only processes new arrivals. Treat drafts as suggestions. Create DEV task requires operator confirmation and a matching ERP receipt. An uncertain outcome should be reconciled by lookup. There is no send action.
+4. Choose Prepare ChatGPT handoff. Inspect the prompt, copy it and open ChatGPT. Only the operator submits the prompt. Paste the returned JSON and select Import decision. A matching request ID is required. Automatic preparation produces local prompts only. Pending prompts expire on pause or re-pairing. Treat drafts as suggestions. Create DEV task requires operator confirmation and a matching ERP receipt. An uncertain outcome should be reconciled by lookup. There is no send action.
 5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
 
 This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
@@ -51,3 +53,10 @@ Azure parameter connectivity=true adds anonymous network observations. Check the
 The monitor remains passive. A separate **Open and review** button appears only for an exact configured group identity with an unread count between 1 and 100. It requires a fresh operator confirmation because opening a WhatsApp thread may mark messages read. Do not use this on unapproved groups. Name-only matches remain badges only.
 
 The extension rechecks the visible row and count, then opens the confirmed thread and requires a matching English unread divider, the exact number of mounted messages and approved sender and group identities on every message. Ambiguous, unsupported, oversized or partially mounted batches are withheld. This covers plain text and does not retrieve files, audio, historical pages or hidden application data. Bodies are displayed transiently in the local dashboard only. Pause, session expiry, pairing again or Clear review removes the display. This flow has no provider call or reply action.
+
+
+## Dependency and DEV receipt
+
+The module comes from DEV-02 ABIT_DEV_AGENT revision 1d87596. Its SHA-256 is 4ce2a0240116d553e9cde8eb17f0a93ab2e8ffbed65ab20737f45a1cf7ba2ffd. Stage the unmodified file with its original bytes at the runtime location before using a different runner. The wrapper disables server clipboard and browser launches, verifies the local receipt and removes the transient prompt file immediately. No model API key is used.
+
+The optional erpDevCheck parameter verifies the private DEV account against loopback port 18089, checks cross-owner isolation and reuses the same synthetic QA event in PROJ-0001. The account has owner-scoped Task read/create. Its role grants no edit, delete, export or share. Never copy the token to a different site. To retire this integration, disable the DEV user, revoke its API access and disable the feature. Preserve QA evidence.

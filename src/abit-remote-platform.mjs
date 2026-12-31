@@ -183,7 +183,7 @@ export function createRemotePlatform(options={}){
         process.env.NODE_ENV==='development'&&publicUrl==='http://127.0.0.1:43895';
       if(!validOrigin)
         throw new Error('WhatsApp requires local DEV');
-      whatsappDev=createWhatsAppDev(service,options.whatsappDev);
+      whatsappDev=createWhatsAppDev(service,{...options.whatsappDev,runtimeDirectory});
     }
     const whatsappBridge = process.env.NODE_ENV === 'test' && options.whatsappSimulationFactory
       ? options.whatsappSimulationFactory({service}) : whatsappDev?.bridge;
@@ -488,7 +488,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
   const whatsappDev=process.env.ABIT_WA_DEV==='1'?{
     scope:{groups:JSON.parse(process.env.ABIT_WA_GROUPS||"[]"),owner:process.env.ABIT_WA_OWNER,device:process.env.ABIT_WA_DEVICE,account:process.env.ABIT_WA_ACCOUNT,
       chat:process.env.ABIT_WA_CHAT,senders:(process.env.ABIT_WA_SENDERS||'').split(','),extension:process.env.ABIT_WA_EXTENSION},
-    openai:{apiKey:process.env.ABIT_WA_OPENAI_KEY,model:process.env.ABIT_WA_MODEL},
+    handoff:{modulePath:process.env.ABIT_WA_HANDOFF_MODULE,projectUrl:process.env.ABIT_WA_CHATGPT_URL||undefined},
+    erpFile:process.env.ABIT_WA_ERP_FILE,
     erp:{origin:process.env.ABIT_WA_ERP_DEV_ORIGIN,token:process.env.ABIT_WA_ERP_DEV_TOKEN,project:process.env.ABIT_WA_PROJECT}
   }:undefined;
   if(whatsappDev && host!=='127.0.0.1') throw new Error('WhatsApp requires loopback');

@@ -9,10 +9,6 @@ async function get(url){
   const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000)});
   return {status:response.status,data:await response.json().catch(()=>null)};
 }
-await probe('openai',async()=>{
-  const {status,data}=await get('https://api.openai.com/v1/models');
-  return {status,authenticationRequired:status===401&&Boolean(data?.error)};
-});
 await probe('frappe-dev',async()=>{
   const base='http://127.0.0.1:18089/api/';
   const ping=await get(base+'method/ping');

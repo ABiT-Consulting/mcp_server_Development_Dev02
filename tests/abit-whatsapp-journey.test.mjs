@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {chromium} from 'playwright';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 
-test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and pause', {timeout:90000},async t=>{
+test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV receipt and pause', {timeout:90000},async t=>{
   const ext=mkdtempSync(join(tmpdir(),'wa-qa-ext-')),runtime=mkdtempSync(join(tmpdir(),'wa-qa-runtime-'));
   let browser,platform;
   t.after(async()=>{
@@ -33,16 +33,10 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   const extension=new URL(sw.url()).hostname;
   const me={userId:'user/console/qa',sessionId:'qa-session',displayName:'QA',email:'qa@example.invalid'};
   const device='node/console/one';
-  let signedIn=true,allowed=true, aiCalls=0, creates=0, record;
+  let signedIn=true,allowed=true, creates=0, record;
   const config={
     scope:{groups:['Alpha','Beta','Gamma','Delta'].map((label,i)=>({label,jid:(20+i)+'@g.us'})),owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
-    openai:{apiKey:'fixture',model:'fixture',fetcher:async(url,req)=>{
-      aiCalls++;
-      const input=JSON.parse(req.body).input[0].content;
-      const result=input==='Question?'?{kind:'draft',text:'Please clarify',subject:''}:{kind:'task',text:'',subject:'Check QA'};
-      return Response.json({status:'completed',output:[{role:'assistant',type:'message',content:[
-        {type:'output_text',text:JSON.stringify(result)}]}]});
-    }},
+    handoff:{},
     erp:{origin:'http://127.0.0.1:9001',token:'test:only',project:'QA',fetcher:async(url,req)=>{
       if(req.method==='POST'){creates++;record={name:'TASK-7',...JSON.parse(req.body)};}
       return Response.json({data:url.includes('?')?(record?[record]:[]):record});
@@ -82,14 +76,23 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
     }
   });
   await wait('2 messages');
-  assert.equal(aiCalls,0);assert.equal(creates,0);
+  assert.equal(creates,0);
   assert.equal(await ui.locator('#waInbox').getByText('Private').count(),0);
   const article=body=>ui.locator('#waInbox article').filter({hasText:body}).locator('button');
-  await article('Question?').click();await wait('Please clarify');
-  await article('Test issue').click();await wait('Create DEV task');
+  const complete=async(body,kind,text,subject)=>{
+    const row=ui.locator('#waInbox article').filter({hasText:body});
+    const prompt=await row.getByLabel('ChatGPT prompt').inputValue();
+    assert.ok(prompt.includes(body));
+    const {requestId}=JSON.parse(prompt.split('\n')[2]);
+    assert.equal(await row.locator('a').getAttribute('href'),'https://chatgpt.com/');
+    await row.getByLabel('ChatGPT response JSON').fill(JSON.stringify({requestId,kind,text,subject}));
+    await row.getByText('Import decision').click();
+  };
+  await article('Question?').click();await complete('Question?','draft','Please clarify','');await wait('Please clarify');
+  await article('Test issue').click();await complete('Test issue','task','','Check QA');await wait('Create DEV task');
   assert.equal(creates,0);
   ui.once('dialog',d=>d.accept());await article('Test issue').click();await wait('TASK-7');
-  assert.equal(creates,1);assert.equal(aiCalls,2);
+  assert.equal(creates,1);
   ui.once('dialog',d=>d.accept());
   await ui.check('#waAuto');
   await chat.evaluate(()=>{
@@ -97,10 +100,11 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
     row.dataset.id='false_10@g.us_four_11@c.us';
     row.querySelector('span').textContent='Second issue';document.querySelector('#main').append(row);
   });
-  await ui.locator('#waInbox article').filter({hasText:'Second issue'}).getByText('Create DEV task').waitFor();
-  assert.equal(aiCalls,3);assert.equal(creates,1);
+  await ui.locator('#waInbox article').filter({hasText:'Second issue'}).getByText('Import decision').waitFor();
+  assert.equal(creates,1);
   const nonce=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   await ui.click('#waPause');await wait('Paused.');
+  assert.equal(await ui.getByLabel('ChatGPT prompt').count(),0);
   assert.equal(await ui.isChecked('#waAuto'),false);
   const stale=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
@@ -135,7 +139,7 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   await wait('Beta · not-visible');
   assert.equal(await chat.evaluate(()=>window.clicks),0);
   assert.equal(await ui.locator('#waAuto').isDisabled(),true);
-  assert.equal(aiCalls,3);assert.equal(creates,1);
+  assert.equal(creates,1);
   assert.ok(posted.some(item=>item.op==='observe'));
   assert.doesNotMatch(JSON.stringify(posted),/NO_PRIVATE_PREVIEW|Other|40@g.us|messages/);
   // This click handler exists only in the synthetic loopback fixture.
@@ -169,13 +173,14 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   await wait('No partial text shown');
   assert.equal(await ui.locator('#waTexts p').count(),0);
   assert.doesNotMatch(JSON.stringify(posted),/Fixture|HISTORY|second line/);
-  assert.equal(aiCalls,3);assert.equal(creates,1);
+  assert.equal(creates,1);
   const pin=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   const invalid=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
     body:JSON.stringify({op:'capture',messages:[],nonce})})).status,pin);
   assert.equal(invalid,409);
   await ui.click('#waPause');await wait('Paused.');
+  assert.equal(await ui.getByLabel('ChatGPT prompt').count(),0);
   assert.equal(await ui.locator('#waCounts').textContent(),'');
   allowed=false;
   const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',

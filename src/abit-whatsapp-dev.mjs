@@ -2,7 +2,8 @@ import {z} from 'zod';
 import {randomUUID,createHash} from 'node:crypto';
 import {SimulationInbox} from './abit-whatsapp-store.mjs';
 import {WhatsAppSimulationBridge} from './abit-whatsapp-bridge.mjs';
-import {openAIReviews,erpDevTasks} from './abit-whatsapp-adapters.mjs';
+import {chatGPTHandoff,acceptDecision,privateERPConfig} from './abit-whatsapp-handoff.mjs';
+import {erpDevTasks} from './abit-whatsapp-adapters.mjs';
 
 const jid=z.string().regex(/^[0-9-]{1,35}@(c\.us|g\.us|lid|s\.whatsapp\.net)$/);
 const groups=z.array(z.object({
@@ -18,7 +19,8 @@ const hash=s=>createHash('sha256').update(s).digest('hex');
 // One explicitly configured DEV account and chat. No background writes, no WhatsApp outbox.
 export function createWhatsAppDev(service,options){
   const config=scope.parse(options.scope);
-  const ai=options.openai?.apiKey?openAIReviews(options.openai):null;
+  const ai=options.handoff?chatGPTHandoff({...options.handoff,runtimeDirectory:options.runtimeDirectory}):null;
+  if(options.erpFile)options.erp=privateERPConfig(options.erpFile);
   const task=options.erp?.token?erpDevTasks(options.erp):null;
   const chat=hash(config.chat),generation=randomUUID(),tab=randomUUID(),account=hash(config.account);
   const inbox=new SimulationInbox({owner:config.owner,device:config.device,account,tab,generation,
@@ -26,14 +28,17 @@ export function createWhatsAppDev(service,options){
   const bridge=new WhatsAppSimulationBridge(service,inbox);
   const reviews=new Map();
   let active=null, busy=false, cursor=0;
-  function stop(){active=null;}
+  function stop(){
+    active=null;
+    for(const [seq,value] of reviews)if(value.kind==='handoff')reviews.delete(seq);
+  }
   function visible(ctx){return ctx.userId===config.owner && !!ctx.sessionId;}
-  function status(){
+  function status(leaseNonce){
     const monitoring=!!active?.sidebar;
     const watches=config.groups.map(({label},index)=>({label,...active?.last?.[index]}));
     const page=inbox.read(chat,Math.max(0,cursor-30),30);
     return {device:config.device,providers:{ai:!!ai,erp:!!task},monitoring,watches,active:!!active,total:page.total,items:page.items.map(m=>({
-      seq:m.seq,body:m.body,...reviews.get(m.seq)
+      seq:m.seq,body:m.body,...(reviews.get(m.seq)?.kind==='handoff'&&leaseNonce!==active?.nonce?{}:reviews.get(m.seq))
     }))};
   }
   async function action(ctx,body){
@@ -44,6 +49,7 @@ export function createWhatsAppDev(service,options){
       if(body.op==='pause'){stop();return status();}
       if(busy && body.op!=='capture')throw new Error('Busy');
       if(body.op==='pair'){
+        stop();
         const sidebar=body.sidebar===true;
         if(sidebar&&!config.groups.length)throw new Error('No groups');
         active={sidebar,session:ctx.sessionId,nonce:randomUUID(),until:Date.now()+30*60*1000};
@@ -80,7 +86,7 @@ export function createWhatsAppDev(service,options){
           if(result==='recorded') added.push(++cursor);
           else if(result!=='duplicate'){stop();throw new Error('Capture refused');}
         }
-        return {...status(),added};
+        return {...status(body.nonce),added};
       }
       const seq=z.number().int().positive().safe().parse(body.seq);
       const item=inbox.read(chat,seq-1,1).items[0];
@@ -88,7 +94,9 @@ export function createWhatsAppDev(service,options){
       busy=true;
       try{
         const previous=reviews.get(seq);
-        if(body.op==='review'&&ai&&!previous){
+        if(body.op==='complete'){
+          reviews.set(seq,acceptDecision(previous,body.response));
+        }else if(body.op==='review'&&ai&&!previous){
           const result=await ai(item.body);
           if(active===lease&&lease.until>Date.now())reviews.set(seq,result);
         }else if(body.op==='task'&&task&&previous?.kind==='task'&&!previous.task){
@@ -98,7 +106,7 @@ export function createWhatsAppDev(service,options){
           const receipt=await task({eventKey,subject:previous.subject,create:previous.state!=='uncertain'});
           reviews.set(seq,{...previous,...receipt,state:receipt.task?'verified':'uncertain'});
         }else throw new Error('Invalid action');
-        return status();
+        return status(body.nonce);
       }finally{busy=false;}
     });
   }

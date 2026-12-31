@@ -41,3 +41,18 @@ test('ERP DEV defaults to lookup and reconciles timeout, duplicate and mismatche
   row.project='other';
   await assert.rejects(task(input),/mismatch/);
 });
+test('ERP write and reconciliation timeout stay uncertain and never replay automatically',async()=>{
+  let posts=0;
+  const adapter=erpDevTasks({origin:'http://127.0.0.1:9090',project:'QA',token:'fixture',fetcher:async(url,r)=>{
+    if(r.method==='POST') posts++;
+    if(posts) throw new Error('timeout');
+    return ok({data:[]});
+  }});
+  const result=await adapter({eventKey:'evt',subject:'Fixture',create:true});
+  assert.equal(result.state,'uncertain');
+  assert.equal(posts,1);
+});
+test('AI service errors never become actions or raw provider output',async()=>{
+  const review=openAIReviews({apiKey:'fixture',model:'fixture',fetcher:async()=>new Response('private',{status:429})});
+  await assert.rejects(review('Any update?'),{message:'Provider unavailable'});
+});

@@ -1,0 +1,37 @@
+# ABiT Remote WhatsApp AI Agent · DEV review
+
+Use a dedicated local development runtime and a synthetic fixture. No deployment or messaging step exists in pipeline 223. The packaged extension is an unpacked Manifest V3 build. Never use the QA manifest with a real account.
+
+## Reproduce the isolated test
+
+Queue Azure pipeline 223 on feature/whatsapp-ai-agent at the current clean commit of the existing checkout. Its job runs the Node test suite and publishes WhatsApp-DEV/ABiT-WhatsApp-DEV.zip only after success. The end-to-end test uses a temporary Chrome profile, a loopback chat fixture and mock provider transports. It substitutes a loopback host permission for the manual toolbar grant. It tests the actual extension worker, portal UI, API routes and receipt handling. It cannot prove the current WhatsApp Web DOM or remote provider credentials.
+
+## Local DEV configuration
+
+Use an independent local runtime with existing ABiT authentication and an authorized test device. Keep the default deployment disabled. Configure the following through the DEV process environment only. Do not commit secrets or place them in the browser.
+
+| Setting | Required value |
+| --- | --- |
+| NODE_ENV, ABIT_WA_DEV | development, 1 |
+| ABIT_BIND_HOST, ABIT_PORT | 127.0.0.1, 43895 |
+| ABIT_PUBLIC_URL | http://127.0.0.1:43895 |
+| ABIT_RUNTIME_DIR | Dedicated private DEV runtime outside the checkout |
+| ABIT_WA_OWNER, ABIT_WA_DEVICE | Exact authorized user ID and device ID |
+| ABIT_WA_ACCOUNT | Opaque identifier for one approved test profile |
+| ABIT_WA_CHAT, ABIT_WA_SENDERS | One exact chat JID and comma-separated approved sender JIDs |
+| ABIT_WA_EXTENSION | Installed unpacked extension ID from Chrome |
+| ABIT_WA_OPENAI_KEY, ABIT_WA_MODEL | Restricted DEV key and Responses model with structured outputs |
+| ABIT_WA_ERP_DEV_ORIGIN | Loopback ERP sandbox or https://dev-<site>.abit.ai |
+| ABIT_WA_ERP_DEV_TOKEN, ABIT_WA_PROJECT | DEV key:secret and allowed project ID |
+
+ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to read and create only the approved test tasks. Disable ERP notifications and external integrations in that sandbox. Keep all real provider settings unset during synthetic CI.
+
+## Operator workflow
+
+1. Unzip the Azure artifact and load it unpacked in a dedicated DEV Chrome profile. Record its ID in the DEV settings. Use the existing ABiT Remote entry point in the approved DEV runtime only.
+2. Open Devices and select Pair selected tab. Within 90 seconds click the extension toolbar button on the authorized tab. The last visible message is the starting cursor. Earlier content is excluded.
+3. Keep the portal and approved thread open. A lease lasts 30 minutes. Navigation or loss of the cursor requires pairing again. Pause ends capture. An already submitted provider request may still finish.
+4. Review with OpenAI submits the selected text to the configured provider. Optional automatic review requires explicit confirmation for each pairing and only processes new arrivals. Treat drafts as suggestions. Create DEV task requires operator confirmation and a matching ERP receipt. An uncertain outcome should be reconciled by lookup. There is no send action.
+5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
+
+This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.

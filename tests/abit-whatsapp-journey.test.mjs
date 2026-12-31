@@ -90,7 +90,22 @@ test('MV3 + dashboard + scoped capture + model draft/task + ERP DEV receipt and 
   assert.equal(creates,0);
   ui.once('dialog',d=>d.accept());await article('Test issue').click();await wait('TASK-7');
   assert.equal(creates,1);assert.equal(aiCalls,2);
+  ui.once('dialog',d=>d.accept());
+  await ui.check('#waAuto');
+  await chat.evaluate(()=>{
+    const row=document.querySelector('.message-in[data-id*="_one_"]').cloneNode(true);
+    row.dataset.id='false_10@g.us_four_11@c.us';
+    row.querySelector('span').textContent='Second issue';document.querySelector('#main').append(row);
+  });
+  await ui.locator('#waInbox article').filter({hasText:'Second issue'}).getByText('Create DEV task').waitFor();
+  assert.equal(aiCalls,3);assert.equal(creates,1);
+  const nonce=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   await ui.click('#waPause');await wait('Paused.');
+  assert.equal(await ui.isChecked('#waAuto'),false);
+  const stale=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
+    headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
+    body:JSON.stringify({op:'capture',messages:[],nonce})})).status,nonce);
+  assert.equal(stale,409);
   allowed=false;
   const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);

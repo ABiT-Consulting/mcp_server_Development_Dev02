@@ -21,7 +21,7 @@ jobs:
       verify_source
       mapfile -t specs < <(git ls-files 'tests/abit-whatsapp-*.test.mjs')
       test "${#specs[@]}" -gt 0
-      env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_TEST_RUNTIME_ROOT="$AGENT_TEMPDIRECTORY" /usr/local/bin/node --test --test-concurrency=1 "${specs[@]}" tests/abit-browser-worker.test.mjs tests/abit-remote-jobs.test.mjs
+      env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_TEST_RUNTIME_ROOT="$AGENT_TEMPDIRECTORY" /usr/local/bin/node --test --test-concurrency=1 "${specs[@]}" tests/abit-browser-worker.test.mjs tests/abit-remote-jobs.test.mjs tests/abit-remote-ui.test.mjs
       verify_source
     displayName: Test synthetic WhatsApp events and ABiT regressions without activation
   - bash: |

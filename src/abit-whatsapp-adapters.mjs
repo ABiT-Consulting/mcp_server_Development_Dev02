@@ -69,11 +69,13 @@ export function erpDevTasks({origin,token,project,fetcher=fetch}) {
         name=identifier.parse(result.data.name);
       } catch {
         // Reconcile a lost receipt by lookup only. DEV must enforce uniqueness on the event field.
-        name=await find();
+        try { name=await find(); } catch { return {state:'uncertain'}; }
         if(!name) return {state:'uncertain'};
       }
     }
-    const {data}=await call('/'+encodeURIComponent(name));
+    let data;
+    try { ({data}=await call('/'+encodeURIComponent(name))); }
+    catch { return {state:'uncertain'}; }
     if(data.name!==name||data.project!==project||data.custom_abit_event_id!==ref)
       throw new Error('ERP receipt mismatch');
     return {state:'verified',task:name};

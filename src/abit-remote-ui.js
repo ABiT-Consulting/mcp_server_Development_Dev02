@@ -633,7 +633,7 @@
       }
     }
     async function pause(){
-      const previous=link;link=null;clearInterval(timer);
+      const previous=link;link=null;clearInterval(timer);$('waAuto').checked=false;
       if(previous)extension(previous,'stop').catch(()=>{});
       try{show(await send('pause'));status('Paused. Pair again to continue.');}
       catch{status('Stopped locally. Check your session.');}
@@ -652,13 +652,30 @@
         if(link!==pair)return;
         const ack=await extension(pair,'ack',{ticket:batch.ticket});
         if(ack.status!=='ack')throw new Error();
-        show(data);status('Connected · Review only · '+new Date().toLocaleTimeString());
+        if(link!==pair)return;
+        show(data);
+        for(const seq of data.added){
+          if(link!==pair||!$('waAuto').checked)break;
+          try{
+            const updated=await send('review',{seq});
+            if(link===pair)show(updated);
+          }catch{
+            $('waAuto').checked=false;
+            status('Automatic review paused. Review remaining items individually.');
+            return;
+          }
+        }
+        if(link!==pair)return;
+        status('Connected · Review only · '+new Date().toLocaleTimeString());
       }catch{if(link===pair){await pause();status('Capture stopped. Check the selected chat and pair again.');}}
       finally{loading=false;}
     }
+    $('waAuto').onchange=()=>{
+      if($('waAuto').checked&&(!link||!confirm('Send each new approved chat message to OpenAI for review?'))) $('waAuto').checked=false;
+    };
     $('waPause').onclick=pause;
     $('waPair').onclick=async()=>{
-      $('waPair').disabled=true;
+      $('waPair').disabled=true;$('waAuto').checked=false;
       clearInterval(timer);
       try{
         if(!window.chrome?.runtime?.sendMessage)throw new Error();

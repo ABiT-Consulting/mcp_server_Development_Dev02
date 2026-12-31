@@ -57,6 +57,13 @@ async function handle(req,sender){
     return {status:'click-toolbar'};
   }
   const {bound:b}=await chrome.storage.session.get('bound');
+  if(req.op==='stop'&&!b){
+    const {pending}=await chrome.storage.session.get('pending');
+    if(pending?.dashboard===dashboard&&pending.nonce===req.nonce){
+      await chrome.storage.session.remove('pending');await badge('');
+    }
+    return {status:'stopped'};
+  }
   if(!b || b.dashboard!==dashboard || b.nonce!==req.nonce) return {status:'not-paired'};
   if(req.op==='stop'||b.until<Date.now()){
     await chrome.storage.session.remove(['bound','pending']);await badge('');

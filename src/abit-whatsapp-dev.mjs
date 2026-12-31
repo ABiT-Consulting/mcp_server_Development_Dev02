@@ -35,7 +35,7 @@ export function createWhatsAppDev(service,options){
       if(active && active.until<Date.now())stop();
       if(body.op==='status')return status();
       if(body.op==='pause'){stop();return status();}
-      if(busy)throw new Error('Busy');
+      if(busy && body.op!=='capture')throw new Error('Busy');
       if(body.op==='pair'){
         active={session:ctx.sessionId,nonce:randomUUID(),until:Date.now()+30*60*1000};
         return {...status(),nonce:active.nonce,extension:config.extension,chat:config.chat,senders:config.senders};
@@ -44,12 +44,13 @@ export function createWhatsAppDev(service,options){
       const lease=active;
       if(body.op==='capture'){
         const batch=z.array(message).max(20).parse(body.messages);
+        const added=[];
         for(const m of batch){
           const result=inbox.receive({...m,account,tab,generation,chat,sender:hash(m.sender),outgoing:false});
-          if(result==='recorded') cursor++;
+          if(result==='recorded') added.push(++cursor);
           else if(result!=='duplicate'){stop();throw new Error('Capture refused');}
         }
-        return status();
+        return {...status(),added};
       }
       const seq=z.number().int().positive().safe().parse(body.seq);
       const item=inbox.read(chat,seq-1,1).items[0];
@@ -62,6 +63,8 @@ export function createWhatsAppDev(service,options){
           if(active===lease&&lease.until>Date.now())reviews.set(seq,result);
         }else if(body.op==='task'&&previous?.kind==='task'&&!previous.task){
           const eventKey=JSON.stringify([config.owner,config.device,account,chat,item.message]);
+          // If a write loses its receipt, future requests for this event are lookup-only.
+          reviews.set(seq,{...previous,state:'uncertain'});
           const receipt=await task({eventKey,subject:previous.subject,create:previous.state!=='uncertain'});
           reviews.set(seq,{...previous,...receipt,state:receipt.task?'verified':'uncertain'});
         }else throw new Error('Invalid action');
@@ -69,7 +72,7 @@ export function createWhatsAppDev(service,options){
       }finally{busy=false;}
     });
   }
-  return {bridge,visible,close:()=>{stop();inbox.close();},install(api){
+  return {bridge,visible,endSession:id=>{if(active?.session===id)stop();},close:()=>{stop();inbox.close();},install(api){
     api.post('/whatsapp/dev',async(req,res)=>{
       try{
         if(!req.abitPrincipal.sessionId||req.headers['x-abit-session']!==req.abitPrincipal.sessionId)

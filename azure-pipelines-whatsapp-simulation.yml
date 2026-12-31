@@ -1,0 +1,26 @@
+trigger: none
+pr: none
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+  - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+- job: SyntheticOnly
+  timeoutInMinutes: 8
+  steps:
+  - checkout: none
+  - bash: |
+      set -euo pipefail
+      cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+      verify_source() {
+        test "$BUILD_SOURCEBRANCH" = refs/heads/feature/whatsapp-ai-agent
+        test "$(git branch --show-current)" = feature/whatsapp-ai-agent
+        test "$(git rev-parse HEAD)" = "$BUILD_SOURCEVERSION"
+        test -z "$(git status --porcelain --untracked-files=no)"
+      }
+      verify_source
+      mapfile -t specs < <(git ls-files 'tests/abit-whatsapp-*.test.mjs')
+      test "${#specs[@]}" -gt 0
+      env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test /usr/local/bin/node --test --test-concurrency=1 "${specs[@]}" tests/abit-browser-worker.test.mjs tests/abit-remote-jobs.test.mjs
+      verify_source
+    displayName: Test synthetic WhatsApp events and ABiT regressions without activation

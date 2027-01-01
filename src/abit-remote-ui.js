@@ -646,10 +646,11 @@
       if(!state.me)return;
       text($('waDevice'),data.device+' · '+data.total+' messages · Latest 30');
       $('waWatch').hidden=!data.watches.length;
+      $('waGroupReview').hidden=!data.watches.length||!data.providers.ai;
       $('waGroups').hidden=!data.monitoring;
-      $('waInbox').hidden=data.monitoring;
+      $('waInbox').hidden=data.monitoring&&!data.auto;
 
-      const key=JSON.stringify([data.items,!!link,data.monitoring,data.watches]);
+      const key=JSON.stringify([data.items,!!link,data.auto,data.monitoring,data.watches]);
       if(key===last)return;
       last=key;
       $('waCounts').replaceChildren();
@@ -658,8 +659,8 @@
           const line=document.createElement('p');
           line.textContent=[group.label,group.state==='unread'?group.count+' unread':group.state||'Waiting',
             group.verified===false?'Name only':group.verified?'ID matched':'',
-            (group.changes||0)+' changes'].filter(Boolean).join(' · ');
-          if(group.verified&&group.count>0&&group.count<=100){
+            (group.changes||0)+' changes',group.review,group.count>100?'Too many unread':''].filter(Boolean).join(' · ');
+          if(!data.auto&&group.verified&&group.count>0&&group.count<=100){
             const button=document.createElement('button');
             button.className='button';button.textContent='Open and review '+group.label;
             button.onclick=()=>readGroup(group);line.append(' ',button);
@@ -672,7 +673,8 @@
         const row=document.createElement('article');
         row.className='panel';
         const line=value=>{const p=document.createElement('p');p.textContent=value;row.append(p);};
-        line('#'+item.seq+' · '+item.body);
+        line((item.group?item.group+' · ':'')+'#'+item.seq+' · '+item.body);
+        row.firstChild.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';
         if(item.kind)line([item.kind,item.subject,item.text,item.state,item.task].filter(Boolean).join(' · '));
         $('waInbox').append(row);
       }
@@ -697,7 +699,29 @@
         if(pair.monitoring){
           const snapshot=await send('observe',{summary:batch.summary});
           if(link!==pair)return;
-          show(snapshot);status('Monitoring sidebar · '+new Date().toLocaleTimeString());
+          show(snapshot);
+          status((pair.auto?'Auto-reviewing groups':'Monitoring sidebar')+' · '+new Date().toLocaleTimeString());
+          if(pair.auto&&snapshot.tail){
+            const {index,anchor}=snapshot.tail;
+            const result=await extension(pair,'follow',{index,anchor});
+            if(link!==pair)return;
+            if(result.status==='matched'){
+              const response=await send('follow',{index,message:anchor.message,jid:result.jid,messages:result.messages});
+              if(link!==pair)return;
+              show(response);
+              if(response.defer)return;
+            }else if(result.status!=='idle')status('Open thread unavailable · still watching group badges');
+          }
+          if(pair.auto&&snapshot.offer){
+            const {ticket,index,count}=snapshot.offer;
+            const result=await extension(pair,'auto-read',{index,count});
+            if(link!==pair)return;
+            if(['stopped','not-paired','reconnect','denied'].includes(result.status))throw Error();
+            const payload=result.status==='matched'?{jid:result.jid,messages:result.messages}:
+              {refused:true,retry:['not-ready','draft-present','count-changed'].includes(result.status)};
+            const response=await send('group-batch',{ticket,index,...payload});
+            if(link===pair)show(response);
+          }
           return;
         }
         const data=await send('capture',{messages:batch.messages});
@@ -711,22 +735,25 @@
       finally{loading=false;}
     }
     $('waPause').onclick=pause;
+    $('waGroupReview').onclick=()=>pairTab(true,true);
     $('waWatch').onclick=()=>pairTab(true);
     $('waPair').onclick=()=>pairTab(false);
-    async function pairTab(sidebar){
+    async function pairTab(sidebar,auto=false){
+      link=null;
       clearTexts();
+      $('waGroupReview').disabled=true;
       $('waWatch').disabled=true;
       $('waPair').disabled=true;
       clearInterval(timer);
       try{
         if(!window.chrome?.runtime?.sendMessage)throw new Error();
-        const pair=link=await send('pair',{sidebar});
-        const response=await extension(pair,'arm',{sidebar,groups:pair.groups,chat:pair.chat,senders:pair.senders});
+        const pair=link=await send('pair',{sidebar,auto});
+        const response=await extension(pair,'arm',{sidebar,auto,groups:pair.groups,chat:pair.chat,senders:pair.senders});
         if(link!==pair||response.status!=='click-toolbar')throw new Error();
         show(pair);status('Click the extension in the selected WhatsApp Web tab.');
         timer=setInterval(poll,2500);
       }catch{await pause();status('Pairing failed. Check the DEV extension and account.');}
-      finally{$('waPair').disabled=false;$('waWatch').disabled=false;}
+      finally{$('waGroupReview').disabled=false;$('waPair').disabled=false;$('waWatch').disabled=false;}
     };
     send('status').then(data=>{show(data);status('Ready to pair.');}).catch(()=>status('Access unavailable.'));
   }

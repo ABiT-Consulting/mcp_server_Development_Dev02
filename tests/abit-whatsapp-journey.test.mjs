@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {chromium} from 'playwright';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 
-test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV receipt and pause', {timeout:260000},async t=>{
+test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV receipt and pause', {timeout:540000},async t=>{
   const ext=mkdtempSync(join(tmpdir(),'wa-qa-ext-')),runtime=mkdtempSync(join(tmpdir(),'wa-qa-runtime-'));
   let browser,platform;
   t.after(async()=>{
@@ -195,6 +195,61 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
   await ui.click('#waPause');await wait('Paused.');
   assert.equal(await ui.getByLabel('ChatGPT prompt').count(),0);
   assert.equal(await ui.locator('#waCounts').textContent(),'');
+  // Automatic mode needs one pairing, then no operator clicks or prompt/import controls.
+  await chat.evaluate(()=>{
+    window.opened=[];
+    document.body.innerHTML='<div id="pane-side"></div>';
+    for(const [jid,label,count] of [['20@g.us','Alpha',2],['21@g.us','Beta',1],['22@g.us','Gamma',2],['','Delta',1],['55@g.us','Other',3]]){
+      const row=document.createElement('div');
+      row.setAttribute('role','row');
+      if(jid)row.dataset.jid=jid;
+      row.innerHTML='<span title="'+label+'"></span><span aria-label="'+count+' unread messages"></span>';
+      row.onclick=()=>{
+        window.opened.push(label);
+        row.lastChild.removeAttribute('aria-label');
+        document.querySelector('#main')?.remove();
+        const main=document.createElement('main');main.id='main';
+        main.innerHTML='<div data-id="false_'+jid+'_old_11@c.us">OLD_PRIVATE</div><div role="separator">'+count+' unread messages</div>';
+        for(let n=0;n<count;n++){
+          const item=document.createElement('div');
+          item.dataset.id='false_'+jid+'_same'+n+'_'+(label==='Gamma'&&n===1?'99':'11')+'@c.us';
+          item.innerHTML='<div data-pre-plain-text="test"><span class="selectable-text">'+
+            (label==='Gamma'?'DENIED_PRIVATE':label+' question '+n+'<br>How do I refresh a web page in Chrome on Windows?')+'</span></div>';
+          main.append(item);
+        }
+        document.body.append(main);
+      };
+      document.querySelector('#pane-side').append(row);
+    }
+  });
+  posted.length=0;
+  const before=submitted;
+  await ui.click('#waGroupReview');await wait('Click the extension');
+  await sw.evaluate(async()=>{const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));await bind(tab);});
+  await wait('Alpha · 2 unread');
+  await ui.locator('#waCounts').getByText('Incomplete or unsupported').waitFor({timeout:25000});
+  assert.deepEqual(await chat.evaluate(()=>window.opened),['Alpha','Beta','Gamma']);
+  for(const msg of ['Alpha question 0','Alpha question 1','Beta question 0'])await outcome(msg,/^draft · /);
+  const accepted=posted.filter(p=>p.op==='group-batch'&&p.messages);
+  assert.deepEqual(accepted.map(b=>[b.jid,b.messages.length]),[['20@g.us',2],['21@g.us',1]]);
+  assert.equal(accepted[0].messages[1].text,'Alpha question 1\nHow do I refresh a web page in Chrome on Windows?');
+  assert.doesNotMatch(JSON.stringify(posted),/DENIED_PRIVATE|OLD_PRIVATE/);
+  assert.equal(await ui.evaluate(async json=>(await fetch('/api/whatsapp/dev',{method:'POST',
+    headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:JSON.stringify(json)})).status,accepted[0]),409);
+  // A repeated badge reopens the same complete set but cannot re-submit the same events.
+  await chat.evaluate(()=>document.querySelector('[data-jid="21@g.us"]').lastChild.setAttribute('aria-label','1 unread message'));
+  await wait('0 new of 1 verified');
+  await chat.evaluate(()=>{
+    const row=document.querySelector('#main').lastChild.cloneNode(true);
+    row.dataset.id='false_21@g.us_later_11@c.us';
+    row.querySelector('span').textContent='Later question: How do I refresh a web page in Chrome on Windows?';
+    document.querySelector('#main').append(row);
+  });
+  await outcome('Later question',/^draft · /);
+  if(!actual)assert.equal(submitted-before,4);
+  assert.equal(creates,writesBeforePause);
+  console.log('Group review verified: two groups, three unread drafts, one follow-up, blocked sender, no replay. Connected:',actual);
+  await ui.click('#waPause');await wait('Paused.');
   allowed=false;
   const status=await ui.evaluate(async()=> (await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);

@@ -62,36 +62,51 @@ function unreadGroups(origin,groups){
   return {status:'ok',summary};
 }
 
-// Separate, operator-confirmed path. A badge alone never authorizes opening a thread.
-async function readUnread(origin,jid,count,senders){
+// Both local review and explicit automatic pairing recheck identity before opening.
+async function readUnread(origin,jid,count,senders,anchor){
   const refused=status=>({status});
   if(location.origin!==origin||window.top!==window||document.activeElement?.isContentEditable)
     return refused('not-ready');
+  if(!anchor){
   if(!Number.isInteger(count)||count<1||count>100)return refused('unsupported-count');
-  const panes=document.querySelectorAll('#pane-side');
-  if(panes.length!==1)return refused('no-sidebar');
-  const rows=[...panes[0].querySelectorAll('[role="row"],[role="listitem"]')].filter(row=>{
-    if(row.closest('[hidden],[aria-hidden="true"]')||!row.getClientRects().length)return false;
-    const id=row.getAttribute('data-jid')||row.getAttribute('data-id');
-    return id===jid;
-  });
-  if(rows.length!==1)return refused('ambiguous');
-  const badges=[...rows[0].querySelectorAll('[aria-label]')].filter(node=>/unread/i.test(node.ariaLabel));
-  if(badges.length!==1||Number(/^(\d+) unread messages?$/i.exec(badges[0].ariaLabel)?.[1])!==count)
-    return refused('count-changed');
-  if(document.querySelector('#main [contenteditable="true"]')?.textContent.trim())return refused('draft-present');
-  rows[0].click();
+    const panes=document.querySelectorAll('#pane-side');
+    if(panes.length!==1)return refused('no-sidebar');
+    const rows=[...panes[0].querySelectorAll('[role="row"],[role="listitem"]')].filter(row=>{
+      if(row.closest('[hidden],[aria-hidden="true"]')||!row.getClientRects().length)return false;
+      const id=row.getAttribute('data-jid')||row.getAttribute('data-id');
+      return id===jid;
+    });
+    if(rows.length!==1)return refused('ambiguous');
+    const badges=[...rows[0].querySelectorAll('[aria-label]')].filter(node=>/unread/i.test(node.ariaLabel));
+    if(badges.length!==1||Number(/^(\d+) unread messages?$/i.exec(badges[0].ariaLabel)?.[1])!==count)
+      return refused('count-changed');
+    if(document.querySelector('#main [contenteditable="true"]')?.textContent.trim())return refused('draft-present');
+    rows[0].click();
+  }
   for(let attempt=0;attempt<25;attempt++){
     await new Promise(resolve=>setTimeout(resolve,160));
     const root=document.querySelector('#main');
-    if(!root||document.querySelectorAll('#main').length!==1)continue;
-    const marks=root.querySelectorAll('[data-testid="unread-divider"],[data-testid="unread-msgs"],[role="separator"]');
-    const dividers=[...marks].filter(n=>Number(/^(\d+) unread messages?$/i.exec(n.textContent.trim())?.[1])===count);
-    if(dividers.length!==1)continue;
-    const nodes=[...root.querySelectorAll('[data-id]')].filter(n=>
-      dividers[0].compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
-    if(nodes.length!==count)continue;
-    const texts=[],seen=new Set();
+    if(!root||document.querySelectorAll('#main').length!==1){
+      if(anchor)return refused('history-gap');
+      continue;
+    }
+    let nodes;
+    if(anchor){
+      const all=[...root.querySelectorAll('[data-id]')];
+      const pos=all.findIndex(n=>n.dataset.id==='false_'+jid+'_'+anchor.message+'_'+anchor.sender);
+      if(pos<0)return refused('history-gap');
+      nodes=all.slice(pos+1);
+      if(!nodes.length)return refused('idle');
+      if(nodes.length>100)return refused('history-gap');
+    }else{
+      const marks=root.querySelectorAll('[data-testid="unread-divider"],[data-testid="unread-msgs"],[role="separator"]');
+      const dividers=[...marks].filter(n=>Number(/^(\d+) unread messages?$/i.exec(n.textContent.trim())?.[1])===count);
+      if(dividers.length!==1)continue;
+      nodes=[...root.querySelectorAll('[data-id]')].filter(n=>
+        dividers[0].compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING);
+      if(nodes.length!==count)continue;
+    }
+    const texts=[],messages=[],seen=new Set();
     for(const node of nodes){
       const id=/^false_([^_]+)_([a-zA-Z0-9-]+)_([^_]+)$/.exec(node.dataset.id);
       if(!id||id[1]!==jid||seen.has(id[2])||!senders.includes(id[3]))return refused('identity-mismatch');
@@ -107,8 +122,9 @@ async function readUnread(origin,jid,count,senders){
       if(!body.trim()||body.length>65536||texts.reduce((n,t)=>n+t.length,0)+body.length>250000)
         return refused('size-limit');
       texts.push(body);
+      messages.push({message:id[2],sender:id[3],text:body});
     }
-    return {status:'matched',texts};
+    return {status:'matched',texts,messages,jid};
   }
   return refused('incomplete-history');
 }
@@ -133,7 +149,7 @@ async function handle(req,sender){
     if(typeof req.chat!=='string'||!Array.isArray(req.senders)) return {status:'denied'};
     if(req.sidebar&&(!Array.isArray(req.groups)||!req.groups.length||req.groups.length>30))return {status:'denied'};
     await chrome.storage.session.set({bound:null,pending:{dashboard,nonce:req.nonce,chat:req.chat,
-      sidebar:req.sidebar===true,groups:req.groups,
+      sidebar:req.sidebar===true,auto:req.sidebar===true&&req.auto===true,groups:req.groups,
       senders:req.senders,until:Date.now()+90000}});
     await badge('PAIR');
     return {status:'click-toolbar'};
@@ -155,13 +171,18 @@ async function handle(req,sender){
     await chrome.storage.session.set({bound:{...b,known:b.next,ticket:null,next:null}});
     return {status:'ack'};
   }
-  if(req.op==='read-unread'&&b.sidebar&&req.confirmed===true&&Number.isInteger(req.index)){
+  if(b.sidebar&&Number.isInteger(req.index)&&(b.auto?['auto-read','follow'].includes(req.op):
+    req.op==='read-unread'&&req.confirmed===true)){
     const group=b.groups[req.index];
     if(!group||!group.jid)return {status:'denied'};
+    if(req.op==='follow'&&!req.anchor?.message)return {status:'denied'};
     const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
-      func:readUnread,args:[CHAT,group.jid,req.count,b.senders]});
+      func:readUnread,args:[CHAT,group.jid,req.count,b.senders,req.op==='follow'?req.anchor:null]});
     const current=(await chrome.storage.session.get('bound')).bound;
-    return current?.nonce===b.nonce&&current.until>Date.now()?frame.result:{status:'stopped'};
+    if(current?.nonce!==b.nonce||current.until<=Date.now())return {status:'stopped'};
+    const result=frame.result;
+    if(result?.status!=='matched')return result;
+    return b.auto?{status:'matched',jid:result.jid,messages:result.messages}:{status:'matched',texts:result.texts};
   }
   if(req.op!=='poll') return {status:'denied'};
   if(b.sidebar){

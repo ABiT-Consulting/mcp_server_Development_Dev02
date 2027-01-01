@@ -35,3 +35,18 @@ test('fail closed on mismatched identity, stale events, own replies and conflict
   assert.equal(store.receive({...base,message:'new'}),'paused');
   assert.equal(store.read('a').total,1);
 });
+
+test('atomic group batches preserve complete long text, reject partial conflicts and isolate identifiers',t=>{
+  const store=new SimulationInbox(config);
+  t.after(()=>store.close());
+  const text='Long line\n'.repeat(5000)+'End';
+  const events=Array.from({length:100},(_,i)=>({...base,message:'group'+i,text:i===0?text:'Question'}));
+  assert.equal(store.receiveBatch(events).length,100);
+  assert.equal(store.read('a',0,1).items[0].body,text);
+  assert.deepEqual(store.receiveBatch(events),[]);
+  assert.throws(()=>store.receiveBatch([{...base,chat:'b'},{...events[0],text:'conflict'}]));
+  assert.equal(store.read('b').total,0);
+  assert.deepEqual(store.receiveBatch([{...events[0],chat:'b'}]),[101]);
+  assert.equal(store.latest().total,101);
+  assert.equal(store.latest().items.at(-1).chat,'b');
+});

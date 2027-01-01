@@ -8,7 +8,7 @@ const binding = z.object({
 }).strict();
 const event = z.object({
   account: id, tab: id, generation: id, chat: id, sender: id, message: id,
-  text: z.string().trim().min(1).max(2048), outgoing: z.boolean()
+  text: z.string().trim().min(1).max(65536), outgoing: z.boolean()
 }).strict();
 
 // Local simulation only. No credentials, DOM writes, network clients or outbound transports.
@@ -46,6 +46,28 @@ export class SimulationInbox {
     const original = this.#db.prepare('SELECT sender,body FROM wa_events WHERE scope=? AND chat=? AND message=?')
       .get(this.#scope,e.chat,e.message);
     return original.sender === e.sender && original.body === e.text ? 'duplicate' : 'conflict';
+  }
+  receiveBatch(events) {
+    const recorded=[];
+    this.#db.exec('BEGIN');
+    try {
+      for(const event of events){
+        const result=this.receive(event);
+        if(result==='recorded'){
+          const {seq}=this.#db.prepare('SELECT last_insert_rowid() AS seq').get();
+          recorded.push(seq);
+        }else if(result!=='duplicate')throw Error('Invalid batch');
+      }
+      this.#db.exec('COMMIT');
+      return recorded;
+    }catch(error){this.#db.exec('ROLLBACK');throw error;}
+  }
+  latest(){
+    const params=[this.#scope,JSON.stringify(this.#binding.chats),JSON.stringify(this.#binding.senders)];
+    const filter=' FROM wa_events WHERE scope=? AND chat IN (SELECT value FROM json_each(?)) AND sender IN (SELECT value FROM json_each(?))';
+    const {total}=this.#db.prepare('SELECT count(*) AS total'+filter).get(...params);
+    const items=this.#db.prepare('SELECT seq,chat,body'+filter+' ORDER BY seq DESC LIMIT 30').all(...params).reverse();
+    return {total,items};
   }
   list() {
     return this.#binding.chats.map(chat => ({chat,count:this.read(chat).total}));

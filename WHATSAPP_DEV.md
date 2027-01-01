@@ -4,7 +4,7 @@ Use a dedicated local development runtime and a synthetic fixture. No deployment
 
 ## Reproduce the isolated test
 
-Queue Azure pipeline 223 on feature/whatsapp-ai-agent at the current clean commit of the existing checkout. Its job runs the Node test suite and publishes WhatsApp-DEV/ABiT-WhatsApp-DEV.zip only after success. The end-to-end test uses a temporary Chrome profile, a loopback chat fixture, the verified DEV-02 ChatGPT Handoff module, simulated operator responses and a mock ERP transport. It substitutes a loopback host permission for the manual toolbar grant. It tests the actual extension worker, portal UI, API routes and receipt handling. It cannot prove the current WhatsApp Web DOM or remote provider credentials.
+Queue Azure pipeline 223 on feature/whatsapp-ai-agent at the current clean commit of the existing checkout. Its job runs the Node test suite and publishes WhatsApp-DEV/ABiT-WhatsApp-DEV.zip only after success. The end-to-end test uses a temporary Chrome profile, a loopback chat fixture, the verified DEV-02 ChatGPT Handoff module, simulated automatic responses and a mock ERP transport. It substitutes a loopback host permission for the manual toolbar grant. It tests the actual extension worker, portal UI, API routes and receipt handling. It cannot prove the current WhatsApp Web DOM or remote provider credentials.
 
 ## Local DEV configuration
 
@@ -37,6 +37,14 @@ ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to 
 5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
 
 This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
+
+## Automatic review of unread groups
+
+Choose **Auto-review groups** on the DEV dashboard and grant the toolbar access once on a dedicated test tab. This mode opens configured groups in rotation and may mark them read even if verification later fails. It does not send WhatsApp messages. The separate monitor-only flow remains passive.
+
+Each poll checks a mounted sidebar snapshot. A single-use selection connects a verified group ID and count to the active dashboard session. Only incoming plain text from configured senders after an exact English unread divider is accepted. Each group is committed atomically before automatic ChatGPT Handoff. A failed group does not authorize partial submission. The open thread is checked for subsequent incoming text while its last verified message remains mounted. Deduplication uses the group and message ID within the current inbox. DEV task keys also survive repeat runs.
+
+Limits are 30 configured groups, 100 messages per batch, 65,536 UTF-16 units per text, 250,000 per batch and 100 pending reviews. The dashboard shows the latest 30. Sensitive content is escalated locally. Pause ends the pairing. Keep the dashboard active for heartbeats. Re-pair after 30 minutes. A changed badge or fresh pairing allows another attempt. Off-screen unmounted rows, missing IDs, changed layouts, attachments, collapsed text, missing history and other locales are not guaranteed. There is no background WhatsApp API or guarantee of catching messages that arrive during navigation. Do not use for unattended production capture.
 
 ## Unopened groups
 

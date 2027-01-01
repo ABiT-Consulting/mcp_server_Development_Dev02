@@ -64,14 +64,14 @@
     <section id="waDev" hidden class="panel" aria-labelledby="waTitle" style="padding:18px;margin-bottom:18px">
       <div class="section-head">
         <div class="section-title"><h2 id="waTitle">WhatsApp AI Agent</h2><span class="count">DEV · Review only</span></div>
-        <div class="header-actions"><button class="button" id="waWatch" hidden>Monitor unopened groups</button><button class="button" id="waPair">Pair selected tab</button>
+        <div class="header-actions"><button class="button" id="waGroupReview" hidden>Auto-review groups</button><button class="button" id="waWatch" hidden>Monitor unopened groups</button><button class="button" id="waPair">Pair selected tab</button>
           <button class="button" id="waPause">Pause</button></div>
       </div>
       <p class="muted" id="waDevice"></p>
       <p id="waStatus" role="status">Loading inbox…</p>
-      <p class="subline">Only new messages in the selected chat are captured. Pairing a chat automatically submits new approved text for ChatGPT review. Actionable issues can create scoped DEV tasks. No WhatsApp replies are sent.</p>
+      <p class="subline">Auto-review opens approved groups and may mark messages read. It submits verified unread text to ChatGPT. Pair selected tab reviews new messages in one chat. Actionable issues can create scoped DEV tasks. No WhatsApp replies are sent.</p>
       <div id="waGroups" hidden>
-        <p class="subline">Monitoring leaves chats closed. Reading a thread may mark it as read. Missing rows are unknown. Name matches are unverified.</p>
+        <p class="subline">Monitor-only mode leaves chats closed. Reading a thread may mark it as read. Missing rows are unknown. Name matches are unverified.</p>
         <div id="waCounts"></div><section id="waTexts" aria-label="Unread text review"></section>
       </div>
       <div id="waInbox" aria-label="Incoming messages"></div>

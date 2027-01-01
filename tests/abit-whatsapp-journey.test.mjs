@@ -269,7 +269,10 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},body:'{"op":"status"}'})).status);
   assert.equal(status,409);assert.deepEqual(blocked,[]);
   signedIn=false;
-  await ui.click('#waPause');
+  // Session expiration can already have hidden Pause on a scheduled refresh.
+  // Refocus and refresh the dashboard itself, then require hidden and empty inbox.
+  await ui.bringToFront();
+  await ui.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
   await ui.locator('#waDev').waitFor({state:'hidden'});
   assert.equal(await ui.locator('#waInbox').textContent(),'');
 });

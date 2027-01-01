@@ -555,6 +555,25 @@ function loginRequest(url, { method, body, cookie, tlsCa, timeoutMs }) {
   });
 }
 
+// Revalidate the exact existing provider session and accept only cookies
+// actually supplied by MeshCentral. Never replay a Windows password or mint authority.
+export async function renewMeshSession({baseUrl,cookie,userId,tlsCa,timeoutMs=30000}){
+  const base=baseAddress(baseUrl),timeout=integer(timeoutMs,30000,120000,'renewal timeout');
+  const jar=new Map(validCookie(cookie).split(';').map(part=>{const p=part.trim(),i=p.indexOf('=');return [p.slice(0,i),p.slice(i+1)];}));
+  const response=await loginRequest(base,{method:'GET',cookie:cookieHeader(jar),tlsCa,timeoutMs:timeout});
+  if(response.status===401||response.status===403)throw fail('AUTH_FAILED','MeshCentral rejected the remembered session.');
+  if(response.status<200||response.status>=300)throw fail('CONNECTION_FAILED','MeshCentral could not verify the remembered session.');
+  updateCookies(jar,response.headers['set-cookie']);
+  if(!jar.has('xid')||!jar.has('xid.sig')||!jar.get('xid')||!jar.get('xid.sig'))throw fail('AUTH_FAILED','MeshCentral did not retain the remembered session.');
+  const renewed=cookieHeader(jar),client=new MeshClient({baseUrl:base.href,cookie:renewed,tlsCa,timeoutMs:timeout});
+  try{
+    const identity=await client.connect();
+    if(identity._id!==userId)throw fail('AUTH_FAILED','MeshCentral returned a different identity.');
+    await client.listDevices();
+    return {cookie:renewed,identity};
+  }finally{client.close();}
+}
+
 export async function loginMesh({ baseUrl, username, password, token, tlsCa, timeoutMs = 30000 }) {
   const base = baseAddress(baseUrl);
   const timeout = integer(timeoutMs, 30000, 120000, 'login timeout');

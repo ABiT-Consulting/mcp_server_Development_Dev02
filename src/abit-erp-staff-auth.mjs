@@ -143,6 +143,13 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
   let staff;try{staff=await policy.authorize({issuer:ERP,clientId,active:true,user:principal});}catch(e){report('staff-eligibility',e);throw e;}
   return {user:staff.user,expiresAt:proof.exp*1000};
  }
+ async function renewPasswordSession(tokens){
+  if(!tokens?.sid||tokens.expiresAt<=now())throw deny();
+  const proof=await verify(tokens);
+  if(proof.attended!==true||proof.expiresAt<=now())throw deny();
+  const expiresAt=now()+PASSWORD_MAX_TTL;
+  return {tokens:{sid:tokens.sid,expiresAt},proof:{...proof,expiresAt}};
+ }
  async function revoke(tokens){
   if(tokens?.sid){try{await portalRead(tokens.sid,'logout');}catch{}return;}
   for(const token of [tokens?.refresh,tokens?.access])if(tokenOk(token)){
@@ -161,28 +168,76 @@ export function createErpStaffProvider({clientId,clientSecret,approvedUsers,publ
     if(!tokenOk(tokens.access)||String(result.token_type).toLowerCase()!=='bearer'||result.scope!=='openid'){report('token-shape',deny());throw deny();}
     return {tokens,proof:await verify(tokens)};
    }catch(e){await revoke(tokens);throw e;}
-  },verify,revoke,passwordLogin
+  },verify,revoke,passwordLogin,renewPasswordSession
  });
 }
-const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,PASSWORD_MAX_TTL=3600000,CHECK_TTL=5000;
+const MAX_FLOWS=64,MAX_SESSIONS=32,FLOW_TTL=300000,SESSION_TTL=900000,PASSWORD_MAX_TTL=3600000,CHECK_TTL=5000,REMEMBER_COOKIE_TTL=400*86400000,RENEW_BEFORE=300000;
 const cookieOptions={httpOnly:true,secure:true,sameSite:'lax',path:'/staff'};
 function readCookie(req,name){
  const pairs=String(req.headers.cookie||'').split(';').map(x=>x.trim()).filter(x=>x.startsWith(name+'='));
  return pairs.length===1&&/^[A-Za-z0-9_-]{43}$/.test(pairs[0].slice(name.length+1))?pairs[0].slice(name.length+1):null;
 }
-export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=()=>{},diagnostic=()=>{}}){
+export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=()=>{},diagnostic=()=>{},rememberStore=null}){
  if(new URL(publicUrl).protocol!=='https:'||!provider)throw Error('ERP staff requires HTTPS and a dedicated provider');
  const flows=new Map(),sessions=new Map(),flowName='__Secure-abit_staff_flow',sessionName='__Secure-abit_staff_session';
  let closed=false;
- const end=s=>{if(!sessions.delete(s.key))return;onEnded(s.ctx.sessionId);void provider.revoke(s.tokens);};
+ const persist=s=>{
+  if(s.remember&&rememberStore)rememberStore.save(s.key,{ctx:s.ctx,tokens:s.tokens,until:s.until,limit:s.limit,csrf:s.csrf});
+ };
+ const end=s=>{
+  if(sessions.get(s.key)!==s)return;
+  if(s.remember&&rememberStore)rememberStore.remove(s.key);
+  sessions.delete(s.key);onEnded(s.ctx.sessionId);void provider.revoke(s.tokens);
+ };
+ if(rememberStore&&typeof provider.renewPasswordSession==='function'){
+  for(const saved of rememberStore.load()){
+   const {key,ctx,tokens,until,limit,csrf}=saved;
+   if(typeof key!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(key)||ctx?.scope!=='attended-only'||
+      typeof ctx.email!=='string'||ctx.userId!=='staff:'+hash(ctx.email)||typeof ctx.sessionId!=='string'||
+      typeof tokens?.sid!=='string'||!Number.isFinite(until)||limit!==until||tokens.expiresAt!==until||typeof csrf!=='string'||
+      until<=now()||until>now()+PASSWORD_MAX_TTL||sessions.size>=MAX_SESSIONS){
+    rememberStore.remove(key);if(tokens?.sid)void provider.revoke(tokens);continue;
+   }
+   // Never restore a cached authorization proof. Check with ERP before any use.
+   sessions.set(key,{key,ctx:Object.freeze(ctx),tokens,until,limit,csrf,remember:true,renewing:null,retryAt:0,checkedUntil:0,checking:null});
+  }
+ }
  const reap=()=>{for(const [key,f] of flows)if(f.until<=now())flows.delete(key);for(const s of sessions.values())if(s.until<=now())end(s);};
- const timer=setInterval(reap,5000);timer.unref();
+ const timer=setInterval(()=>{
+  try{reap();}catch{return;}
+  for(const s of sessions.values())if(s.remember&&s.until-now()<=RENEW_BEFORE&&(!s.retryAt||s.retryAt<=now()))void renewRemembered(s).catch(()=>{});
+ },5000);timer.unref();
  const sameOrigin=req=>req.headers.origin===publicUrl&&!['cross-site','none'].includes(req.headers['sec-fetch-site']);
  const page=(res,body,status=200)=>res.status(status).set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}).type('html').send('<!doctype html><html lang="en"><meta charset="utf-8"><title>ABiT Remote staff sign-in</title><main><h1>ABiT Remote — Staff support</h1>'+body+'</main></html>');
  const clear=(res,name)=>res.clearCookie(name,cookieOptions);
  function getSession(req){const raw=readCookie(req,sessionName);return raw?sessions.get(hash(raw)):null;}
+ async function renewRemembered(s){
+  if(!s.remember||closed||sessions.get(s.key)!==s||s.until<=now())throw deny(401);
+  if(s.renewing)return s.renewing;
+  // One in-flight renewal per session. No password storage or provider-denial bypass.
+  s.renewing=(async()=>{
+   try{
+    const result=await provider.renewPasswordSession(s.tokens),proof=result.proof;
+    if(closed||sessions.get(s.key)!==s||s.until<=now())throw deny(401);
+    if(proof.user!==s.ctx.email||proof.attended!==true||!Number.isFinite(proof.expiresAt)||proof.expiresAt<=now()||
+       proof.expiresAt>now()+PASSWORD_MAX_TTL||result.tokens?.sid!==s.tokens.sid)throw deny();
+    const next={...s,tokens:result.tokens,limit:proof.expiresAt,until:proof.expiresAt};
+    persist(next);
+    s.tokens=next.tokens;s.limit=s.until=next.until;s.checkedUntil=Math.min(now()+CHECK_TTL,s.until);s.retryAt=0;
+    diagnostic('remember-renew','verified');
+   }catch(e){
+    if(sessions.get(s.key)===s){
+     if(e?.status===503){s.retryAt=now()+30000;onEnded(s.ctx.sessionId);diagnostic('remember-renew','unavailable');}
+     else{end(s);diagnostic('remember-renew','denied');}
+    }
+    throw e;
+   }finally{s.renewing=null;}
+  })();
+  return s.renewing;
+ }
  async function authenticate(req){
   reap();const s=getSession(req);if(!s||closed){diagnostic('session-cookie',readCookie(req,sessionName)?'unknown':'missing');throw deny(401);}
+  if(s.remember&&s.until-now()<=RENEW_BEFORE&&(!s.retryAt||s.retryAt<=now()))await renewRemembered(s);
   if(s.checkedUntil<=now()){
    if(!s.checking)s.checking=(async()=>{
     try{const proof=await provider.verify(s.tokens);if(proof.user!==s.ctx.email||proof.expiresAt<=now())throw deny();s.limit=Math.min(s.limit,proof.expiresAt);s.until=Math.min(s.until,s.limit);s.checkedUntil=Math.min(now()+CHECK_TTL,s.until);}
@@ -192,9 +247,14 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
    await s.checking;
   }
   if(!sessions.has(s.key)||s.until<=now())throw deny(401);
+  // Browser cookies have a finite maximum lifetime; roll only after provider checks.
+  if(s.remember&&req.method==='GET'&&req.res&&!req.res.headersSent&&!req._abitStaffRememberRenewed){
+   const raw=readCookie(req,sessionName);
+   if(raw&&hash(raw)===s.key){req._abitStaffRememberRenewed=true;req.res.cookie(sessionName,raw,{...cookieOptions,maxAge:REMEMBER_COOKIE_TTL});}
+  }
   return s;
  }
- async function loginPassword(req,res,username,password,returnTo){
+ async function loginPassword(req,res,username,password,returnTo,remember=false){
   reap();
   if(closed||!sameOrigin(req)||sessions.size>=MAX_SESSIONS)throw deny(503);
   let result;
@@ -202,9 +262,11 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
    result=await provider.passwordLogin(username,password);
    const {proof,tokens}=result;
    if(closed||proof?.attended!==true||!proof.user||!(proof.expiresAt>now())||sessions.size>=MAX_SESSIONS)throw deny();
-   const raw=rand(),key=hash(raw),until=Math.min(now()+SESSION_TTL,proof.expiresAt);
-   sessions.set(key,{key,limit:Math.min(now()+PASSWORD_MAX_TTL,proof.expiresAt),ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null});
-   res.cookie(sessionName,raw,{...cookieOptions,maxAge:until-now()});
+   const renewable=remember===true&&typeof provider.renewPasswordSession==='function'&&!!tokens.sid;
+   const raw=rand(),key=hash(raw),until=Math.min(now()+(remember===true?PASSWORD_MAX_TTL:SESSION_TTL),proof.expiresAt);
+   const session={key,remember:renewable,renewing:null,retryAt:0,limit:Math.min(now()+PASSWORD_MAX_TTL,proof.expiresAt),ctx:Object.freeze({userId:'staff:'+hash(proof.user),email:proof.user,sessionId:rand(),scope:'attended-only'}),tokens,until,checkedUntil:Math.min(now()+CHECK_TTL,until),csrf:rand(),checking:null};
+   persist(session);sessions.set(key,session);
+   res.cookie(sessionName,raw,{...cookieOptions,maxAge:renewable?REMEMBER_COOKIE_TTL:until-now()});
    diagnostic('password-login','verified');
    return res.redirect(303,returnTo==='/attended'?'/staff/attended':'/staff/workspace');
   }catch(e){if(result?.tokens)void provider.revoke(result.tokens);diagnostic('password-login',e.status===503?'unavailable':'denied');throw e;}
@@ -243,12 +305,12 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
  // OAuth sessions retain their original deadline. Never revive expired sessions.
  function renewActiveSupport(req,res,s){
   const time=now();
-  if(sessions.get(s.key)!==s||s.until<=time||s.checkedUntil<=time||
+  if(s.remember||sessions.get(s.key)!==s||s.until<=time||s.checkedUntil<=time||
      s.until-time>SESSION_TTL-60000||s.until>=s.limit)return;
   const raw=readCookie(req,sessionName);
   if(!raw||hash(raw)!==s.key)return;
   s.until=Math.min(time+SESSION_TTL,s.limit);
   res.cookie(sessionName,raw,{...cookieOptions,maxAge:s.until-time});
  }
- return {install,authenticate,authorizePost,loginPassword,renewActiveSupport,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()])end(s);}};
+ return {install,authenticate,authorizePost,loginPassword,renewActiveSupport,close(){closed=true;clearInterval(timer);flows.clear();for(const s of [...sessions.values()]){if(s.remember&&rememberStore){sessions.delete(s.key);onEnded(s.ctx.sessionId);}else end(s);}}};
 }

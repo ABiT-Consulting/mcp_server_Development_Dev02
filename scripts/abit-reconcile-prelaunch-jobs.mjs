@@ -8,10 +8,15 @@ import {buildCommandEnvelope} from '../src/abit-command-envelope.mjs';
 import {releaseGuards as g} from './abit-remote-activate.mjs';
 
 const owner='user/console/~ad:S-1-5-21-2761477701-903393555-3608614079-34117';
-const approval='chat-20261223-reconcile-two-verified-prelaunch-jobs';
+const legacyApproval='chat-20261223-reconcile-two-verified-prelaunch-jobs';
 // Explicitly observed Windows LocalSystem target receipt root for the two approved jobs.
 const windowsReceiptRoot=String.raw`C:\Windows\system32\config\systemprofile\.abit-remote\jobs`;
-const targets=[
+const jamApproval='chat-20270101-jam-6f6e0a77';
+const jamId='6f6e0a77-2299-4115-96c9-f2426360a661';
+const jamTarget={id:jamId,device:'node/console/dQlsbtGaBD$Ir6coAAtiJ8mHQ4p78jHC071cLAUZTSf3dja$KNkw2NWevh6lkq42',kind:'shell',
+ requestId:'jam-chrome-281226-b81-7',requestHash:'0d3542b4adb4ffe65e2bf5b35bf71890563e01005c8951984cfe9b597a0839e6',
+ receiptPath:path.win32.join(windowsReceiptRoot.replace('Windows','WINDOWS'),jamId+'.json')};
+const legacyTargets=[
  {id:'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656',receiptPath:path.win32.join(windowsReceiptRoot,'10b3dcbc-5dbe-40a2-a1a7-ec2cb0eec656.json'),device:'node/console/krQgLLD8SfINQx439mBI5zi4uWL$cExuQwGFYqx466PcjL@1hwG3jqfyfwCXNHgn',kind:'file_write',requestId:'intermarket-gl-sid-20261218-bundle-001-v1',requestHash:'6ff826dd45ee5255e5446935e39dbec4050994949e2e5b3a7c03b12431177756'},
  {id:'b44a9fec-2533-45bc-9c68-7b6b67e9ff21',receiptPath:path.win32.join(windowsReceiptRoot,'b44a9fec-2533-45bc-9c68-7b6b67e9ff21.json'),device:'node/console/mkuXKXSggqQa1G0zZq9yW3NzFWVPfQQM4ULd@23@284gYvbNdkp1wRbN5g3aiiu1',kind:'shell',requestId:'interwood-pra-session-readonly-20261223-01',requestHash:'84f6364e9c786b90c86e2785c52e974a95c5c8b75bb9fc732924e40016f6eefd'}
 ];
@@ -33,10 +38,13 @@ export function validatePrelaunchReceipt({row,result,expected,expectedOwner,para
  return true;
 }
 export function reconcileVerifiedJobs(store,scope,expectedOwner,now=Date.now()) {
+ const jam=scope.length===1&&scope[0]===jamTarget&&expectedOwner===owner;
+ const approval=jam?jamApproval:legacyApproval;
  const db=store.db;
  db.exec('BEGIN IMMEDIATE');
  try{
-  const unfinished=db.prepare("SELECT id FROM remote_jobs WHERE state NOT IN ('completed','failed','timed_out','cancelled','rejected','expired') ORDER BY id").all().map(r=>r.id);
+  // The JAM repair tolerates only historical unknowns on unrelated devices.
+  const unfinished=db.prepare("SELECT id FROM remote_jobs WHERE (device_id=? OR state!='outcome_unknown' OR ?=0) AND state NOT IN ('completed','failed','timed_out','cancelled','rejected','expired') ORDER BY id").all(jamTarget.device,Number(jam)).map(r=>r.id);
   check(JSON.stringify(unfinished)===JSON.stringify(scope.map(t=>t.id).sort()),'OTHER_UNFINISHED_JOBS_OR_CHANGED_SCOPE');
   const checked=scope.map(expected=>{
    const row=store.row(expectedOwner,expected.id), result=store.unseal(row.result), parameters=store.parameters(expectedOwner,expected.id);
@@ -56,6 +64,8 @@ export function reconcileVerifiedJobs(store,scope,expectedOwner,now=Date.now()) 
 }
 async function main(){
  const [provided,run]=process.argv.slice(2);
+ const approval=provided===jamApproval?jamApproval:legacyApproval;
+ const targets=approval===jamApproval?[jamTarget]:legacyTargets;
  check(provided===approval && /^[0-9]{1,16}$/.test(run) && process.argv.length===4,'EXACT_JOB_RECONCILIATION_APPROVAL_REQUIRED');
  check(process.cwd()===g.repository,'EXACT_REPOSITORY_REQUIRED');
  const dbPath=path.join(g.runtime,'gateway/jobs.sqlite'), keyFile=path.join(g.runtime,'gateway/jobs.key');

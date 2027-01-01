@@ -1,8 +1,9 @@
+import {automaticReview} from './abit-whatsapp-submit.mjs';
 import {z} from 'zod';
 import {randomUUID,createHash} from 'node:crypto';
 import {SimulationInbox} from './abit-whatsapp-store.mjs';
 import {WhatsAppSimulationBridge} from './abit-whatsapp-bridge.mjs';
-import {chatGPTHandoff,acceptDecision,privateERPConfig} from './abit-whatsapp-handoff.mjs';
+import {chatGPTHandoff,privateERPConfig} from './abit-whatsapp-handoff.mjs';
 import {erpDevTasks} from './abit-whatsapp-adapters.mjs';
 
 const jid=z.string().regex(/^[0-9-]{1,35}@(c\.us|g\.us|lid|s\.whatsapp\.net)$/);
@@ -27,18 +28,61 @@ export function createWhatsAppDev(service,options){
     chats:[chat],senders:config.senders.map(hash)});
   const bridge=new WhatsAppSimulationBridge(service,inbox);
   const reviews=new Map();
-  let active=null, busy=false, cursor=0;
+  const submit=process.env.NODE_ENV==='test'?options.testSubmit:undefined;
+  let active=null, cursor=0;
+  function valid(lease){
+    return active===lease&&!lease.controller.signal.aborted&&Date.now()<lease.until&&Date.now()<lease.heartbeat;
+  }
+  function enqueue(ctx,lease,seq){
+    if(!ai||reviews.has(seq))return;
+    if(lease.waiting.size>=30){reviews.set(seq,{kind:'escalate',state:'queue full'});return;}
+    lease.waiting.add(seq);
+    reviews.set(seq,{kind:'queued'});
+    lease.chain=lease.chain.then(async()=>{
+      if(!valid(lease))return;
+      const item=inbox.read(chat,seq-1,1).items[0];
+      if(!item||item.seq!==seq)throw Error('Missing event');
+      await bridge.access(ctx,config.device,()=>{});
+      if(!valid(lease))return;
+      reviews.set(seq,{kind:'reviewing'});
+      const result=await automaticReview(ai,item.body,lease.controller.signal,submit);
+      if(!valid(lease))return;
+      await bridge.access(ctx,config.device,async()=>{
+        if(!valid(lease))return;
+        reviews.set(seq,result);
+        // Only the pinned, owner-scoped DEV account can automatically create a QA task.
+        if(result.kind!=='task'||!task||(!options.erpFile&&!(submit&&options.erp?.fetcher)))return;
+        const eventKey=JSON.stringify([config.owner,config.device,account,chat,item.message]);
+        reviews.set(seq,{...result,state:'checking receipt'});
+        try{
+          const receipt=await task({eventKey,subject:result.subject,create:true});
+          reviews.set(seq,{...result,...receipt});
+        }catch{reviews.set(seq,{...result,state:'uncertain'});}
+      });
+    }).catch(()=>{
+      if(valid(lease))reviews.set(seq,{kind:'escalate',state:'review failed'});
+    }).finally(()=>{
+      lease.waiting.delete(seq);
+      if(['queued','reviewing'].includes(reviews.get(seq)?.kind))reviews.set(seq,{kind:'cancelled'});
+    });
+  }
   function stop(){
+    const previous=active;
     active=null;
-    for(const [seq,value] of reviews)if(value.kind==='handoff')reviews.delete(seq);
+    if(!previous)return;
+    clearTimeout(previous.timer);
+    previous.controller.abort();
+    for(const seq of previous.waiting){
+      if(['queued','reviewing'].includes(reviews.get(seq)?.kind))reviews.set(seq,{kind:'cancelled'});
+    }
   }
   function visible(ctx){return ctx.userId===config.owner && !!ctx.sessionId;}
-  function status(leaseNonce){
+  function status(){
     const monitoring=!!active?.sidebar;
     const watches=config.groups.map(({label},index)=>({label,...active?.last?.[index]}));
     const page=inbox.read(chat,Math.max(0,cursor-30),30);
     return {device:config.device,providers:{ai:!!ai,erp:!!task},monitoring,watches,active:!!active,total:page.total,items:page.items.map(m=>({
-      seq:m.seq,body:m.body,...(reviews.get(m.seq)?.kind==='handoff'&&leaseNonce!==active?.nonce?{}:reviews.get(m.seq))
+      seq:m.seq,body:m.body,...reviews.get(m.seq)
     }))};
   }
   async function action(ctx,body){
@@ -47,12 +91,13 @@ export function createWhatsAppDev(service,options){
       if(active && active.until<Date.now())stop();
       if(body.op==='status')return status();
       if(body.op==='pause'){stop();return status();}
-      if(busy && body.op!=='capture')throw new Error('Busy');
+
       if(body.op==='pair'){
         stop();
         const sidebar=body.sidebar===true;
         if(sidebar&&!config.groups.length)throw new Error('No groups');
-        active={sidebar,session:ctx.sessionId,nonce:randomUUID(),until:Date.now()+30*60*1000};
+        active={sidebar,session:ctx.sessionId,nonce:randomUUID(),until:Math.min(ctx.expiresAt??Infinity,Date.now()+30*60*1000),
+          waiting:new Set(),chain:Promise.resolve(),controller:new AbortController()};
         return {...status(),nonce:active.nonce,groups:sidebar?config.groups:[],extension:config.extension,chat:config.chat,senders:config.senders};
       }
       if(!active||active.session!==ctx.sessionId||active.nonce!==body.nonce)throw new Error('Pair again');
@@ -79,6 +124,10 @@ export function createWhatsAppDev(service,options){
         return status();
       }
       if(body.op==='capture'){
+        lease.heartbeat=Date.now()+30000;
+        clearTimeout(lease.timer);
+        lease.timer=setTimeout(()=>{if(active===lease)stop();},30000);
+        lease.timer.unref();
         const batch=z.array(message).max(20).parse(body.messages);
         const added=[];
         for(const m of batch){
@@ -86,28 +135,11 @@ export function createWhatsAppDev(service,options){
           if(result==='recorded') added.push(++cursor);
           else if(result!=='duplicate'){stop();throw new Error('Capture refused');}
         }
-        return {...status(body.nonce),added};
+        for(const seq of added)enqueue(ctx,lease,seq);
+        return status();
       }
-      const seq=z.number().int().positive().safe().parse(body.seq);
-      const item=inbox.read(chat,seq-1,1).items[0];
-      if(!item||item.seq!==seq||seq<=cursor-30)throw new Error('Unknown event');
-      busy=true;
-      try{
-        const previous=reviews.get(seq);
-        if(body.op==='complete'){
-          reviews.set(seq,acceptDecision(previous,body.response));
-        }else if(body.op==='review'&&ai&&!previous){
-          const result=await ai(item.body);
-          if(active===lease&&lease.until>Date.now())reviews.set(seq,result);
-        }else if(body.op==='task'&&task&&previous?.kind==='task'&&!previous.task){
-          const eventKey=JSON.stringify([config.owner,config.device,account,chat,item.message]);
-          // If a write loses its receipt, future requests for this event are lookup-only.
-          reviews.set(seq,{...previous,state:'uncertain'});
-          const receipt=await task({eventKey,subject:previous.subject,create:previous.state!=='uncertain'});
-          reviews.set(seq,{...previous,...receipt,state:receipt.task?'verified':'uncertain'});
-        }else throw new Error('Invalid action');
-        return status(body.nonce);
-      }finally{busy=false;}
+      // External review, response-import and message-send requests are never accepted.
+      throw new Error('Unsupported operation');
     });
   }
   return {bridge,visible,endSession:id=>{if(active?.session===id)stop();},close:()=>{stop();inbox.close();},install(api){

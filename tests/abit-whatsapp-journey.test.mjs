@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {chromium} from 'playwright';
 import {createRemotePlatform} from '../src/abit-remote-platform.mjs';
 
-test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV receipt and pause', {timeout:90000},async t=>{
+test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV receipt and pause', {timeout:260000},async t=>{
   const ext=mkdtempSync(join(tmpdir(),'wa-qa-ext-')),runtime=mkdtempSync(join(tmpdir(),'wa-qa-runtime-'));
   let browser,platform;
   t.after(async()=>{
@@ -34,9 +34,20 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
   const me={userId:'user/console/qa',sessionId:'qa-session',displayName:'QA',email:'qa@example.invalid'};
   const device='node/console/one';
   let signedIn=true,allowed=true, creates=0, record;
+  const actual=process.env.ABIT_WA_CONNECTED_QA==='1';
+  let submitted=0;
   const config={
     scope:{groups:['Alpha','Beta','Gamma','Delta'].map((label,i)=>({label,jid:(20+i)+'@g.us'})),owner:me.userId,device,account:'fixture',chat:'10@g.us',senders:['11@c.us'],extension},
     handoff:{},
+    erpFile:actual?'.runtime/wa-erp-dev.json':undefined,
+    testSubmit:actual?undefined:async({requestId,prompt},signal)=>{
+      submitted++;
+      if(prompt.includes('Pause fixture'))return new Promise((resolve,reject)=>{
+        signal.addEventListener('abort',()=>reject(Error('paused')),{once:true});
+      });
+      const draft=prompt.includes('refresh a web page');
+      return JSON.stringify({requestId,kind:draft?'draft':'task',text:draft?'Press F5.':'',subject:draft?'':'Check QA'});
+    },
     erp:{origin:'http://127.0.0.1:9001',token:'test:only',project:'QA',fetcher:async(url,req)=>{
       if(req.method==='POST'){creates++;record={name:'TASK-7',...JSON.parse(req.body)};}
       return Response.json({data:url.includes('?')?(record?[record]:[]):record});
@@ -69,47 +80,49 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
   await sw.evaluate(async()=>{const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));await bind(tab);});
   await wait('Connected');
   await chat.evaluate(()=>{
-    for(const [id,body,sender] of [['one','Question?',11],['two','Test issue',11],['three','Private',12]]){
+    for(const [id,body,sender] of [['one','How do I refresh a web page in Chrome on Windows?',11],['two','Please log a support ticket to investigate the reproducible blank report on the DEV dashboard.',11],['three','Private',12]]){
       const row=document.createElement('div');row.className='message-in';row.dataset.id='false_10@g.us_'+id+'_'+sender+'@c.us';
       row.innerHTML='<div data-pre-plain-text="test"><span class="selectable-text"></span></div>';
       row.querySelector('span').textContent=body;document.querySelector('#main').append(row);
     }
   });
   await wait('2 messages');
-  assert.equal(creates,0);
   assert.equal(await ui.locator('#waInbox').getByText('Private').count(),0);
-  const article=body=>ui.locator('#waInbox article').filter({hasText:body}).locator('button');
-  const complete=async(body,kind,text,subject)=>{
-    const row=ui.locator('#waInbox article').filter({hasText:body});
-    const prompt=await row.getByLabel('ChatGPT prompt').inputValue();
-    assert.ok(prompt.includes(body));
-    const {requestId}=JSON.parse(prompt.split('\n')[2]);
-    assert.equal(await row.locator('a').getAttribute('href'),'https://chatgpt.com/');
-    await row.getByLabel('ChatGPT response JSON').fill(JSON.stringify({requestId,kind,text,subject}));
-    await row.getByText('Import decision').click();
+  const outcome=async(msg,kind,ms=95000)=>{
+    const row=ui.locator('#waInbox article').filter({hasText:msg});
+    await row.locator('p').nth(1).filter({hasText:kind}).waitFor({timeout:ms});
+    return row.locator('p').nth(1).textContent();
   };
-  await article('Question?').click();await complete('Question?','draft','Please clarify','');await wait('Please clarify');
-  await article('Test issue').click();await complete('Test issue','task','','Check QA');await wait('Create DEV task');
-  assert.equal(creates,0);
-  ui.once('dialog',d=>d.accept());await article('Test issue').click();await wait('TASK-7');
-  assert.equal(creates,1);
-  ui.once('dialog',d=>d.accept());
-  await ui.check('#waAuto');
-  await chat.evaluate(()=>{
-    const row=document.querySelector('.message-in[data-id*="_one_"]').cloneNode(true);
-    row.dataset.id='false_10@g.us_four_11@c.us';
-    row.querySelector('span').textContent='Second issue';document.querySelector('#main').append(row);
-  });
-  await ui.locator('#waInbox article').filter({hasText:'Second issue'}).getByText('Import decision').waitFor();
-  assert.equal(creates,1);
+  const draft=await outcome('refresh a web page',/^draft · /);
+  assert.ok(draft.length>9);
+  const receipt=await outcome('log a support ticket',/verified · TASK-/);
+  assert.equal(await ui.locator('#waInbox textarea, #waInbox button').count(),0);
+  if(actual){
+    const id=receipt.match(/verified · (TASK-[A-Za-z0-9-]+)$/)?.[1];
+    assert.ok(id);
+    console.log('Connected synthetic browser journey: automatic ChatGPT draft and verified DEV receipt',id);
+  }else{
+    assert.equal(creates,1);assert.equal(submitted,2);
+    await chat.evaluate(()=>{
+      const row=document.querySelector('.message-in[data-id*="_one_"]').cloneNode(true);
+      row.dataset.id='false_10@g.us_four_11@c.us';
+      row.querySelector('span').textContent='Pause fixture';document.querySelector('#main').append(row);
+    });
+    await outcome('Pause fixture','reviewing',12000);
+    assert.equal(submitted,3);
+  }
+  const writesBeforePause=creates;
   const nonce=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   await ui.click('#waPause');await wait('Paused.');
   assert.equal(await ui.getByLabel('ChatGPT prompt').count(),0);
-  assert.equal(await ui.isChecked('#waAuto'),false);
+  if(!actual)await outcome('Pause fixture','cancelled',10000);
   const stale=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
     body:JSON.stringify({op:'capture',messages:[],nonce})})).status,nonce);
   assert.equal(stale,409);
+  assert.equal(await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
+    headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},
+    body:JSON.stringify({op:'complete',seq:1,response:'{}',nonce})})).status,nonce),409);
   // No active thread. The worker may inspect only metadata from approved sidebar rows.
   await chat.evaluate(()=>{
     window.clicks=0;
@@ -138,8 +151,8 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
   await wait('Alpha · 5 unread · ID matched · 1 changes');
   await wait('Beta · not-visible');
   assert.equal(await chat.evaluate(()=>window.clicks),0);
-  assert.equal(await ui.locator('#waAuto').isDisabled(),true);
-  assert.equal(creates,1);
+  assert.equal(await ui.locator('#waAuto').count(),0);
+  assert.equal(creates,writesBeforePause);
   assert.ok(posted.some(item=>item.op==='observe'));
   assert.doesNotMatch(JSON.stringify(posted),/NO_PRIVATE_PREVIEW|Other|40@g.us|messages/);
   // This click handler exists only in the synthetic loopback fixture.
@@ -173,7 +186,7 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
   await wait('No partial text shown');
   assert.equal(await ui.locator('#waTexts p').count(),0);
   assert.doesNotMatch(JSON.stringify(posted),/Fixture|HISTORY|second line/);
-  assert.equal(creates,1);
+  assert.equal(creates,writesBeforePause);
   const pin=await sw.evaluate(async()=> (await chrome.storage.session.get('bound')).bound.nonce);
   const invalid=await ui.evaluate(async nonce=>(await fetch('/api/whatsapp/dev',{method:'POST',
     headers:{'content-type':'application/json','x-csrf-token':'csrf','x-abit-session':'qa-session'},

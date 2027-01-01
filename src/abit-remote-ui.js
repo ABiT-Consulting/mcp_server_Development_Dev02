@@ -635,7 +635,7 @@
       clearTexts();
       const previous=link;
       link=null;clearInterval(timer);last='';
-      $('waAuto').checked=false;$('waDev').hidden=true;
+      $('waDev').hidden=true;
       $('waCounts').replaceChildren();$('waInbox').replaceChildren();$('waDevice').textContent='';
       if(previous)extension(previous,'stop').catch(()=>{});
     };
@@ -648,7 +648,7 @@
       $('waWatch').hidden=!data.watches.length;
       $('waGroups').hidden=!data.monitoring;
       $('waInbox').hidden=data.monitoring;
-      $('waAuto').disabled=data.monitoring||!data.providers.ai;
+
       const key=JSON.stringify([data.items,!!link,data.monitoring,data.watches]);
       if(key===last)return;
       last=key;
@@ -667,61 +667,19 @@
           $('waCounts').append(line);
         }
       }
-      const pending=new Map([...$('waInbox').querySelectorAll('[data-handoff]')].map(n=>[n.dataset.handoff,n.value]));
       $('waInbox').replaceChildren();
       for(const item of data.items.slice().reverse()){
         const row=document.createElement('article');
         row.className='panel';
         const line=value=>{const p=document.createElement('p');p.textContent=value;row.append(p);};
         line('#'+item.seq+' · '+item.body);
-        if(item.kind==='handoff'&&link&&!data.monitoring){
-          line('Prepared locally · Submission and response import are manual.');
-          const prompt=document.createElement('textarea');
-          prompt.readOnly=true;prompt.rows=5;prompt.value=item.prompt;
-          prompt.setAttribute('aria-label','ChatGPT prompt');
-          const copy=document.createElement('button');
-          copy.className='button';copy.textContent='Copy prompt';
-          copy.onclick=async()=>{
-            try{await navigator.clipboard.writeText(item.prompt);copy.textContent='Copied';}
-            catch{prompt.select();status('Copy the selected prompt manually.');}
-          };
-          const open=document.createElement('a');
-          open.href=item.projectUrl;open.target='_blank';open.rel='noopener noreferrer';open.textContent='Open ChatGPT';
-          const response=document.createElement('textarea');
-          response.setAttribute('aria-label','ChatGPT response JSON');
-          response.placeholder='Paste JSON response';response.maxLength=4096;
-          response.dataset.handoff=item.requestId;response.value=pending.get(item.requestId)||'';
-          const apply=document.createElement('button');
-          apply.className='button';apply.textContent='Import decision';
-          apply.onclick=async()=>{
-            const pair=link;apply.disabled=true;
-            try{
-              const result=await send('complete',{seq:item.seq,response:response.value});
-              if(pair===link)show(result);
-            }catch{status('Import rejected. Verify the request ID and response format.');}
-            finally{apply.disabled=false;}
-          };
-          row.append(prompt,copy,open,response,apply);
-        }else if(item.kind)line([item.kind,item.subject,item.text,item.state,item.task].filter(Boolean).join(' · '));
-        if(link && !data.monitoring && ((!item.kind&&data.providers.ai) || (item.kind==='task'&&!item.task&&data.providers.erp))){
-          const button=document.createElement('button');
-          button.className='button';
-          button.textContent=!item.kind?'Prepare ChatGPT handoff':item.state==='uncertain'?'Check receipt':'Create DEV task';
-          button.onclick=async()=>{
-            if(item.kind && !item.state && !confirm('Create this task in ERPNext DEV?'))return;
-            button.disabled=true;
-            try{show(await send(item.kind?'task':'review',{seq:item.seq}));}
-            catch{status('Review blocked. Check provider access or pairing.');}
-            finally{button.disabled=false;}
-          };
-          row.append(button);
-        }
+        if(item.kind)line([item.kind,item.subject,item.text,item.state,item.task].filter(Boolean).join(' · '));
         $('waInbox').append(row);
       }
     }
     async function pause(){
       clearTexts();
-      const previous=link;link=null;clearInterval(timer);$('waAuto').checked=false;
+      const previous=link;link=null;clearInterval(timer);
       if(previous)extension(previous,'stop').catch(()=>{});
       try{show(await send('pause'));status('Paused. Pair again to continue.');}
       catch{endWhatsApp();status('Stopped locally. Check your session.');}
@@ -748,32 +706,17 @@
         if(ack.status!=='ack')throw new Error();
         if(link!==pair)return;
         show(data);
-        for(const seq of data.added){
-          if(link!==pair||!$('waAuto').checked)break;
-          try{
-            const updated=await send('review',{seq});
-            if(link===pair)show(updated);
-          }catch{
-            $('waAuto').checked=false;
-            status('Automatic preparation paused. Review remaining items individually.');
-            return;
-          }
-        }
-        if(link!==pair)return;
-        status('Connected · Review only · '+new Date().toLocaleTimeString());
+        status('Connected · Automatic review · '+new Date().toLocaleTimeString());
       }catch{if(link===pair){await pause();status('Capture stopped. Check the selected chat and pair again.');}}
       finally{loading=false;}
     }
-    $('waAuto').onchange=()=>{
-      if($('waAuto').checked&&(!link||!confirm('Prepare local ChatGPT prompts for each new approved message? Nothing will be submitted automatically.'))) $('waAuto').checked=false;
-    };
     $('waPause').onclick=pause;
     $('waWatch').onclick=()=>pairTab(true);
     $('waPair').onclick=()=>pairTab(false);
     async function pairTab(sidebar){
       clearTexts();
       $('waWatch').disabled=true;
-      $('waPair').disabled=true;$('waAuto').checked=false;
+      $('waPair').disabled=true;
       clearInterval(timer);
       try{
         if(!window.chrome?.runtime?.sendMessage)throw new Error();

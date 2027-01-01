@@ -21,7 +21,7 @@ Use an independent local runtime with existing ABiT authentication and an author
 | ABIT_WA_CHAT, ABIT_WA_SENDERS | One exact chat JID and comma-separated approved sender JIDs |
 | ABIT_WA_EXTENSION | Installed unpacked extension ID from Chrome |
 | ABIT_WA_HANDOFF_MODULE | Absolute path to DEV-02 ABIT_DEV_AGENT/src/chatgpt-handoff.js or the byte-identical CommonJS copy .runtime/wa-handoff.cjs on the Azure runner |
-| ABIT_WA_CHATGPT_URL | Optional approved https://chatgpt.com/ project URL without query parameters |
+| ABIT_WA_CHATGPT_URL | Optional handoff metadata only. Automated reviews use independent ephemeral CLI sessions, without project history. |
 | ABIT_WA_ERP_FILE | Owner-only DEV service configuration in .runtime/wa-erp-dev.json on ABIT-DEV-LINUX. Overrides the ERP environment fields below |
 | ABIT_WA_ERP_DEV_ORIGIN | Loopback ERP sandbox or https://dev-<site>.abit.ai |
 | ABIT_WA_ERP_DEV_TOKEN, ABIT_WA_PROJECT | DEV key:secret and allowed project ID |
@@ -33,7 +33,7 @@ ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to 
 1. Unzip the Azure artifact and load it unpacked in a dedicated DEV Chrome profile. Record its ID in the DEV settings. Use the existing ABiT Remote entry point in the approved DEV runtime only.
 2. Open Devices and select Pair selected tab. Within 90 seconds click the extension toolbar button on the authorized tab. The last visible message is the starting cursor. Earlier content is excluded.
 3. Keep the portal and approved thread open. A lease lasts 30 minutes. Navigation or loss of the cursor requires pairing again. Pause ends capture. An already submitted provider request may still finish.
-4. Choose Prepare ChatGPT handoff. Inspect the prompt, copy it and open ChatGPT. Only the operator submits the prompt. Paste the returned JSON and select Import decision. A matching request ID is required. Automatic preparation produces local prompts only. Pending prompts expire on pause or re-pairing. Treat drafts as suggestions. Create DEV task requires operator confirmation and a matching ERP receipt. An uncertain outcome should be reconciled by lookup. There is no send action.
+4. Each new allowed text is queued automatically. The DEV-02 provider builds the prompt. The Linux gateway uses the ChatGPT-authenticated Codex CLI to submit it over stdin and imports the matching structured response. No browser submit, clipboard, paste or JSON import is required. The pinned private ERP file enables automatic Task creation for actionable issues in the dedicated DEV project. The portal shows the returned receipt. Draft replies remain local. Sidebar review stays local.
 5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
 
 This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
@@ -58,5 +58,9 @@ The extension rechecks the visible row and count, then opens the confirmed threa
 ## Dependency and DEV receipt
 
 The module comes from DEV-02 ABIT_DEV_AGENT revision 1d87596. Its SHA-256 is 4ce2a0240116d553e9cde8eb17f0a93ab2e8ffbed65ab20737f45a1cf7ba2ffd. Stage the unmodified file with its original bytes at the runtime location before using a different runner. The wrapper disables server clipboard and browser launches, verifies the local receipt and removes the transient prompt file immediately. No model API key is used.
+
+The DEV runner requires /usr/local/bin/codex with an existing ChatGPT sign-in under its own user. Version 0.180.0 was used. The transport runs in a temporary working directory with read-only sandbox, disabled web search, shell, apps and plugins. It enforces a 90-second deadline, a strict response schema and the exact request ID. The queue processes up to 30 pending messages in order. Pause, session end or a missing heartbeat abort pending reviews. Failures are flagged and never trigger a blind task retry.
+
+Set chatGPTCheck alone to verify a single synthetic review. Set both chatGPTCheck and erpDevCheck to exercise the extension, dashboard, actual ChatGPT model and a scoped DEV task using synthetic text. Stable event keys allow the same QA task to be used in repeat runs. The standard regression tests use simulated transports.
 
 The optional erpDevCheck parameter verifies the private DEV account against loopback port 18089, checks cross-owner isolation and reuses the same synthetic QA event in PROJ-0001. The account has owner-scoped Task read/create. Its role grants no edit, delete, export or share. Never copy the token to a different site. To retire this integration, disable the DEV user, revoke its API access and disable the feature. Preserve QA evidence.

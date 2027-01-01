@@ -64,3 +64,22 @@ test('ERP write and reconciliation timeout stay uncertain and never replay autom
   assert.equal(result.state,'uncertain');
   assert.equal(posts,1);
 });
+
+import {automaticReview} from '../src/abit-whatsapp-submit.mjs';
+test('automatic transport cannot import stale, unrelated or malformed results',async t=>{
+  const runtimeDirectory=mkdtempSync(join(tmpdir(),'wa-automatic-'));
+  t.after(()=>rmSync(runtimeDirectory,{recursive:true,force:true}));
+  const prepare=chatGPTHandoff({runtimeDirectory});
+  const controller=new AbortController();
+  const result=await automaticReview(prepare,'OTP 123456',controller.signal,()=>assert.fail('sensitive content left gateway'));
+  assert.equal(result.kind,'escalate');
+  await assert.rejects(automaticReview(prepare,'A',controller.signal,async()=>'{'));
+  await assert.rejects(automaticReview(prepare,'A',controller.signal,async()=>JSON.stringify({
+    requestId:prepare('B').requestId,kind:'draft',text:'Wrong',subject:''
+  })),/Wrong request/);
+  await assert.rejects(automaticReview(prepare,'A',controller.signal,async pending=>{
+    controller.abort();
+    return JSON.stringify({requestId:pending.requestId,kind:'task',text:'',subject:'Late'});
+  }),{name:'AbortError'});
+  assert.deepEqual(readdirSync(runtimeDirectory),[]);
+});

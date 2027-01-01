@@ -19,7 +19,7 @@ jobs:
   timeoutInMinutes: 8
   steps:
   - checkout: none
-  - ${{ if eq(parameters.chatGPTCheck, true) }}:
+  - ${{ if and(eq(parameters.chatGPTCheck, true), eq(parameters.erpDevCheck, false)) }}:
     - bash: |
         set -euo pipefail
         cd /srv/abit-dev-linux/mcp_server_Development_Dev02
@@ -52,6 +52,15 @@ jobs:
       env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_TEST_RUNTIME_ROOT="$AGENT_TEMPDIRECTORY" /usr/local/bin/node --test --test-concurrency=1 "${specs[@]}" tests/abit-browser-worker.test.mjs tests/abit-remote-jobs.test.mjs tests/abit-remote-ui.test.mjs
       verify_source
     displayName: Test synthetic WhatsApp events and ABiT regressions without activation
+  - ${{ if and(eq(parameters.chatGPTCheck, true), eq(parameters.erpDevCheck, true)) }}:
+    - bash: |
+        set -euo pipefail
+        cd /srv/abit-dev-linux/mcp_server_Development_Dev02
+        test "$BUILD_SOURCEBRANCH" = refs/heads/feature/whatsapp-ai-agent
+        test "$(git rev-parse HEAD)" = "$BUILD_SOURCEVERSION"
+        git diff --quiet HEAD --
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_WA_CONNECTED_QA=1 /usr/local/bin/node --test tests/abit-whatsapp-journey.test.mjs
+      displayName: Connected browser journey through ChatGPT and ERPNext DEV (synthetic text only)
   - bash: |
       set -euo pipefail
       cd /srv/abit-dev-linux/mcp_server_Development_Dev02

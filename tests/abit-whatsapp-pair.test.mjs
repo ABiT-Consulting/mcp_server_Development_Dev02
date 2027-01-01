@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {pairingServer} from '../scripts/abit-whatsapp-pair.mjs';
@@ -68,5 +69,35 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   assert.equal(await chat.evaluate(()=>window.clicks),0);
   await ui.getByRole('button').click();
   await ui.getByText('Stopped',{exact:true}).waitFor();
+  assert.equal(await sw.evaluate(async()=>!!(await chrome.storage.session.get('bound')).bound),false);
+  const ref=createHash('sha256').update(JSON.stringify(['Abit','12345678900','Hello'])).digest('hex');
+  const pair=async()=>{
+    await new Promise(r=>server.close(r));
+    server=pairingServer(new URL(sw.url()).hostname,ref);
+    await new Promise(r=>server.listen(port,'127.0.0.1',r));
+    await ui.goto(origin);
+    await ui.getByText('Click the ABiT',{exact:false}).waitFor({timeout:8000});
+    await sw.evaluate(async()=>bind((await chrome.tabs.query({})).find(t=>t.url?.endsWith('/fixture'))));
+  };
+  await chat.evaluate(()=>{
+    document.body.innerHTML='<div id="pane-side"><div role="row"><span title="Abit">Abit</span><div>+1 234 567 8900: Different</div><span aria-label="1 unread message">1</span></div></div>';
+    document.querySelector('[role=row]').onclick=()=>{
+      document.body.insertAdjacentHTML('beforeend','<div id="main"><header><span title="Abit">Abit</span></header><div role="separator">1 unread message</div><div data-id="false_99@g.us_msg_12345678900@c.us"><div data-pre-plain-text="qa"><span class="selectable-text">Hello</span></div></div></div>');
+    };
+  });
+  await pair();
+  await ui.getByText('preview-changed',{exact:false}).waitFor({timeout:10000});
+  assert.equal(await chat.evaluate(()=>window.clicks),0);
+  await chat.evaluate(()=>{document.querySelector('[role=row] div').textContent='+1 234 567 8900: Hello';});
+  await pair();
+  await ui.getByText('Verified one incoming',{exact:false}).waitFor({timeout:12000});
+  const claim=reference=>fetch(origin+'/claim',{method:'POST',headers:{'X-Reference':reference}});
+  assert.equal((await claim('wrong')).status,403);
+  const status=await fetch(origin+'/status').then(r=>r.json());
+  assert.equal(status.state,'captured');
+  assert.doesNotMatch(JSON.stringify(status),/Hello|12345678900/);
+  assert.deepEqual(await (await claim(ref)).json(),{text:'Hello'});
+  assert.equal((await claim(ref)).status,403);
+  assert.equal(await chat.evaluate(()=>window.clicks),1);
   assert.equal(await sw.evaluate(async()=>!!(await chrome.storage.session.get('bound')).bound),false);
 });

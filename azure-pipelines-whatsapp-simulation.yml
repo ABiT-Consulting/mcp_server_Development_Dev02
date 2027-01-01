@@ -1,4 +1,7 @@
 parameters:
+- name: captureCheck
+  type: boolean
+  default: false
 - name: previewCheck
   type: boolean
   default: false
@@ -29,9 +32,10 @@ jobs:
         test "$BUILD_SOURCEBRANCH" = refs/heads/feature/whatsapp-ai-agent
         test "$(git rev-parse HEAD)" = "$BUILD_SOURCEVERSION"
         git diff --quiet HEAD --
-        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_WA_PREVIEW_CHECK="$PREVIEW" /usr/local/bin/node scripts/abit-whatsapp-automatic-check.mjs
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test ABIT_WA_CAPTURE_CHECK="$CAPTURE" ABIT_WA_PREVIEW_CHECK="$PREVIEW" /usr/local/bin/node scripts/abit-whatsapp-automatic-check.mjs
       displayName: Verify ChatGPT sign-in and synthetic automatic handoff
       env:
+        CAPTURE: ${{ iif(eq(parameters.captureCheck, true), '1', '0') }}
         PREVIEW: ${{ iif(eq(parameters.previewCheck, true), '1', '0') }}
   - ${{ if eq(parameters.erpDevCheck, true) }}:
     - bash: |

@@ -150,6 +150,69 @@ async function readUnread(origin,jid,count,senders,anchor){
   return refused('incomplete-history');
 }
 
+// Attended DEV check. A user-provided reference binds the exact title, sender
+// and one short text. No discovery by title alone and no persistent sender grant.
+async function attendedUnread(origin,reference){
+  const fail=status=>({status});
+  if(location.origin!==origin||top!==window||!/^[0-9a-f]{64}$/.test(reference))return fail('denied');
+  const clean=value=>value?.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
+  const digest=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(value))),n=>n.toString(16).padStart(2,'0')).join('');
+  const pick=()=>{
+    const panes=document.querySelectorAll('#pane-side');
+    if(panes.length!==1||document.activeElement?.isContentEditable||
+       document.querySelector('#main [contenteditable="true"]')?.textContent.trim())return;
+    const rows=[...new Set([...panes[0].querySelectorAll('[role=row],[role=listitem]')]
+      .map(r=>r.closest('[role=listitem]')||r))].filter(r=>r.getClientRects().length&&
+        !r.closest('[hidden],[aria-hidden=true]')&&clean(r.querySelector('span[title],[dir=auto][title]')?.title)==='Abit');
+    if(rows.length!==1)return;
+    const row=rows[0];
+    const badges=[...row.querySelectorAll('[aria-label]')].filter(el=>/unread/i.test(el.ariaLabel));
+    if(badges.length!==1||!/^1 unread messages?$/i.test(badges[0].ariaLabel.trim()))return;
+    const lines=clean(row.innerText).split(/\r?\n/).map(clean);
+    const preview=lines.join(' ').match(/\+([0-9 ()-]{7,24})\s*:\s*(.+)$/u);
+    if(!preview)return;
+    const number=preview[1].replace(/\D/g,'');
+    const text=preview[2].replace(/\s+1$/,'').trim();
+    if(!text||text.length>512||!/^\d{8,15}$/.test(number))return;
+    return {row,number,text,raw:row.dataset.jid||row.dataset.id||''};
+  };
+  const selected=pick();
+  if(!selected)return fail('row-unavailable');
+  const {row,number,text,raw}=selected;
+  if(await digest(JSON.stringify(['Abit',number,text]))!==reference)return fail('preview-changed');
+  const now=pick();
+  if(now?.row!==row||now.text!==text||now.number!==number||now.raw!==raw)return fail('row-changed');
+  if(raw&&/@(c\.us|lid|s\.whatsapp\.net)/.test(raw))return fail('not-group');
+  const selectedId=raw.match(/(?:^|_)([0-9-]+@g\.us)(?:_|$)/)?.[1];
+  const target=row.querySelector('span[title],[dir=auto][title]');
+  target.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0,buttons:1,view:window}));
+  if(target.isConnected)target.click();
+  for(let attempt=0;attempt<40;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,175));
+    const root=document.querySelector('#main');
+    if(!root||document.querySelectorAll('#main').length!==1||
+       ![...root.querySelectorAll('header span[title],header [dir=auto][title]')].some(n=>clean(n.title)==='Abit'))continue;
+    const nodes=[...root.querySelectorAll('[data-id]')].filter(n=>/^(true|false)_/.test(n.dataset.id));
+    const last=nodes.at(-1);
+    const match=/^false_([0-9-]+@g\.us)_([a-zA-Z0-9-]+)_([0-9]+)@(c\.us|s\.whatsapp\.net|lid)$/.exec(last?.dataset.id);
+    if(!match||selectedId&&match[1]!==selectedId||!last.getClientRects().length)continue;
+    const dividers=[...root.querySelectorAll('[data-testid="unread-divider"],[data-testid="unread-msgs"],[role="separator"]')]
+      .filter(n=>/^\d+ unread messages?$/i.test(clean(n.textContent)));
+    if(dividers.length&&(dividers.length!==1||!/^1 unread messages?$/i.test(clean(dividers[0].textContent))||
+       nodes.filter(n=>dividers[0].compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING).length!==1))continue;
+    const parts=last.querySelectorAll('[data-pre-plain-text] span.selectable-text');
+    if(parts.length!==1||!parts[0].getClientRects().length||
+       last.querySelector('[data-testid*="read-more"],[aria-expanded="false"],[data-testid*="quoted"]'))continue;
+    const pre=clean(parts[0].closest('[data-pre-plain-text]').dataset.prePlainText);
+    if(match[4]==='lid'?pre.replace(/^.*\]/,'').replace(/\D/g,'')!==number:match[3]!==number)continue;
+    const body=clean(parts[0].innerText);
+    if(body!==text)continue;
+    return {status:'matched',body,number};
+  }
+  return fail('thread-unverified');
+}
+
 async function bind(tab){
   if(new URL(tab.url).origin!==CHAT)return badge('STOP');
   const {pending,bound}=await chrome.storage.session.get(['pending','bound']);
@@ -181,6 +244,7 @@ async function handle(req,sender){
     if(typeof req.chat!=='string'||!Array.isArray(req.senders)) return {status:'denied'};
     if(req.sidebar&&(!Array.isArray(req.groups)||!req.groups.length||req.groups.length>30))return {status:'denied'};
     await chrome.storage.session.set({bound:null,pending:{dashboard,nonce:req.nonce,chat:req.chat,
+      attended:req.sidebar===true&&!req.auto&&req.groups?.length===1&&req.groups[0].label==='Abit'&&/^[0-9a-f]{64}$/.test(req.reference)?req.reference:null,
       sidebar:req.sidebar===true,auto:req.sidebar===true&&req.auto===true,groups:req.groups,
       senders:req.senders,until:Date.now()+90000}});
     await badge('PAIR');
@@ -198,6 +262,13 @@ async function handle(req,sender){
   if(req.op==='stop'||b.until<Date.now()){
     await chrome.storage.session.remove(['bound','pending']);await badge('');
     return {status:'stopped'};
+  }
+  if(req.op==='attended'&&b.attended){
+    await chrome.storage.session.remove('bound');
+    await badge('');
+    const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
+      func:attendedUnread,args:[CHAT,b.attended]});
+    return frame?.result||{status:'thread-unverified'};
   }
   if(req.op==='ack' && req.ticket && req.ticket===b.ticket){
     await chrome.storage.session.set({bound:{...b,known:b.next,ticket:null,next:null}});

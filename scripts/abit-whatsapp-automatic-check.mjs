@@ -12,9 +12,10 @@ try{
 }finally{rmSync(runtimeDirectory,{recursive:true,force:true});}
 
 // Optional local replay of a single operator-supplied preview. No ERP or outbound adapter.
-if(process.env.ABIT_WA_PREVIEW_CHECK==='1'){
+const captured=process.env.ABIT_WA_CAPTURE_CHECK==='1';
+if(captured||process.env.ABIT_WA_PREVIEW_CHECK==='1'){
   const {openSync,readFileSync,closeSync,fstatSync,constants,unlinkSync}=await import('node:fs');
-  const path='.runtime/wa-preview-once.txt';
+  const path=captured?'.runtime/wa-capture-once.txt':'.runtime/wa-preview-once.txt';
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
   try{
     const st=fstatSync(fd);
@@ -26,7 +27,7 @@ if(process.env.ABIT_WA_PREVIEW_CHECK==='1'){
     const dir=mkdtempSync(join(tmpdir(),'wa-preview-'));
     try{
       const review=await automaticReview(chatGPTHandoff({runtimeDirectory:dir}),text,new AbortController().signal);
-      console.log('Operator preview only. Decision:',review.kind,'Draft characters:',review.text?.length||0,'No send or ERP.');
+      console.log(captured?'Attended capture. Decision:':'Operator preview only. Decision:',review.kind,'Draft characters:',review.text?.length||0,'No send or ERP.');
     }finally{rmSync(dir,{recursive:true,force:true});}
   }finally{closeSync(fd);}
 }

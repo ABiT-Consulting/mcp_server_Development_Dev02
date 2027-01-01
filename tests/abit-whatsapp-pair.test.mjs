@@ -30,7 +30,7 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   await browser.route('**/*',route=>{
     const req=route.request();
     if(req.url()===origin+'/fixture')return route.fulfill({contentType:'text/html',body:
-      '<div id="pane-side"><div role="row"><span title="ABiT"></span><span aria-label="4 unread messages">PRIVATE</span></div></div>'});
+      '<div id="pane-side"><div role="row"><span title="Abit"></span><span aria-label="4 unread messages">PRIVATE</span></div></div>'});
     if(new URL(req.url()).origin!==origin)return route.abort();
     if(req.method()==='POST')posts.push([req.url(),req.postData()]);
     return route.continue();
@@ -48,7 +48,7 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   await chat.evaluate(()=>{
     const row=document.querySelector('[role=row]');
     row.dataset.id='opaque';
-    row.firstChild.title='\u200eABiT\u200f';
+    row.firstChild.title='\u200eAbit\u200f';
     row.lastChild.ariaLabel='5 unread messages';
   });
   await ui.getByText('5 unread',{exact:false}).waitFor({timeout:8000});

@@ -7,7 +7,7 @@ import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-test('Local pairing accepts only a metadata grant and never opens a chat',async t=>{
+test('Local pairing accepts only a metadata grant and never opens a chat before a matching attended grant',{timeout:60000},async t=>{
   assert.throws(()=>pairingServer('invalid'));
   const dir=mkdtempSync(join(tmpdir(),'wa-local-'));
   let server,browser;
@@ -72,7 +72,7 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   assert.equal(await sw.evaluate(async()=>!!(await chrome.storage.session.get('bound')).bound),false);
   const ref=createHash('sha256').update(JSON.stringify(['Abit','12345678900','Hello'])).digest('hex');
   const pair=async()=>{
-    await new Promise(r=>server.close(r));
+    await new Promise(r=>{server.close(r);server.closeAllConnections();});
     server=pairingServer(new URL(sw.url()).hostname,ref);
     await new Promise(r=>server.listen(port,'127.0.0.1',r));
     await ui.goto(origin);

@@ -39,7 +39,7 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   await chat.evaluate(()=>{window.clicks=0;document.onclick=()=>window.clicks++;});
   await ui.goto(origin);
   await ui.getByText('Click the ABiT',{exact:false}).waitFor({timeout:8000});
-  await sw.evaluate(async()=>bind((await chrome.tabs.query({})).find(t=>t.url.endsWith('/fixture'))));
+  await sw.evaluate(async()=>bind((await chrome.tabs.query({})).find(t=>t.url?.endsWith('/fixture'))));
   await ui.getByText('4 unread',{exact:false}).waitFor({timeout:8000});
   assert.equal((await fetch(origin+'/status').then(r=>r.json())).count,4);
   assert.equal((await fetch(origin+'/badge/unread/5',{method:'POST'})).status,403);

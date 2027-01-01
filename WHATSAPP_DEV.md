@@ -28,6 +28,10 @@ Use an independent local runtime with existing ABiT authentication and an author
 
 ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to read and create only the approved test tasks. Disable ERP notifications and external integrations in that sandbox. Keep all real provider settings unset during synthetic CI.
 
+## Opera layout check before pairing
+
+Load the unpacked Azure extension in Opera. Use the packaged manifest, never the test harness manifest. With no active or pending pairing, click the toolbar icon on WhatsApp Web. The tooltip shows aggregate counts for the mounted sidebar. WAIT means no sidebar, NOID means no exact usable group identifiers, and G followed by a number counts groups with supported unread badges. Counts include all compatible visible rows regardless of authorization. This check neither opens a chat nor grants a dashboard session. It never returns names, identifiers, previews or message text. Only the paired workflow below may submit approved text. Leave ERP credentials unset during Opera compatibility checks.
+
 ## Operator workflow
 
 1. Unzip the Azure artifact and load it unpacked in a dedicated DEV Chrome profile. Record its ID in the DEV settings. Use the existing ABiT Remote entry point in the approved DEV runtime only.
@@ -36,7 +40,7 @@ ERPNext DEV needs a unique custom_abit_event_id field on Task and permission to 
 4. Each new allowed text is queued automatically. The DEV-02 provider builds the prompt. The Linux gateway uses the ChatGPT-authenticated Codex CLI to submit it over stdin and imports the matching structured response. No browser submit, clipboard, paste or JSON import is required. The pinned private ERP file enables automatic Task creation for actionable issues in the dedicated DEV project. The portal shows the returned receipt. Draft replies remain local. Sidebar review stays local.
 5. Pause, close the dedicated DEV runtime and disable ABIT_WA_DEV to roll back. The in-memory inbox and decisions expire on process exit. ERP records persist in the sandbox.
 
-This version handles one selected open text thread. It does not open unread chats, infer account ownership from a display name, run an unattended browser, or send messages. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
+Single-chat mode handles one selected open text thread. Only group review modes open unread chats. No mode sends WhatsApp replies. The account label scopes data and does not authenticate the WhatsApp identity. Use only a dedicated test profile until independent account and device attestation have been verified.
 
 ## Automatic review of unread groups
 

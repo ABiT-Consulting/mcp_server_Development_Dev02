@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "ABiT Remote | WhatsApp DEV",
   "description": "Review only. Pair a selected chat with the local ABiT Remote dashboard.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "permissions": ["activeTab","scripting","storage"],
-  "action": {"default_title":"Pair selected WhatsApp chat with ABiT Remote DEV"},
+  "action": {"default_title":"Check sidebar layout or pair an armed ABiT Remote DEV session"},
   "background":{"service_worker":"abit-whatsapp-extension.js"},
   "externally_connectable":{"matches":["http://127.0.0.1/*"]}
 }

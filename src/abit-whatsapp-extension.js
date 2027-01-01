@@ -43,6 +43,20 @@ function unreadGroups(origin,groups){
   const rows=[...new Set([...pane.querySelectorAll('[role="row"],[role="listitem"]')]
     .filter(row=>!row.closest('[hidden],[aria-hidden="true"]'))
     .map(row=>row.closest('[role="listitem"]')||row))];
+  // A toolbar click without a dashboard grant may only count compatible rows.
+  if(groups===null){
+    const ids=new Map();
+    for(const row of rows){
+      if(!row.getClientRects().length)continue;
+      const id=row.getAttribute('data-jid')||row.getAttribute('data-id');
+      if(!/^[0-9-]{1,35}@g\.us$/.test(id))continue;
+      const badges=[...row.querySelectorAll('[aria-label]')].filter(n=>/unread/i.test(n.ariaLabel));
+      const count=badges.length===1?Number(/^(\d+) unread messages?$/i.exec(badges[0].ariaLabel)?.[1]):0;
+      ids.set(id,ids.has(id)?null:count>=1&&count<=100);
+    }
+    const unique=[...ids.values()].filter(v=>v!==null);
+    return {status:'layout',rows:rows.length,groups:unique.length,unread:unique.filter(Boolean).length};
+  }
   const summary=groups.map(({jid,label},index)=>{
     const candidates=[];
     for(const row of rows){
@@ -130,13 +144,24 @@ async function readUnread(origin,jid,count,senders,anchor){
 }
 
 async function bind(tab){
-  const {pending}=await chrome.storage.session.get('pending');
-  if(!pending || pending.until<Date.now() || new URL(tab.url).origin!==CHAT) return badge('STOP');
+  if(new URL(tab.url).origin!==CHAT)return badge('STOP');
+  const {pending,bound}=await chrome.storage.session.get(['pending','bound']);
+  if(!pending||pending.until<Date.now()){
+    if(bound&&bound.until>Date.now())return badge('DEV');
+    const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:unreadGroups,args:[CHAT,null]});
+    const counts=probe?.result;
+    if(counts?.status!=='layout')return badge('WAIT');
+    await chrome.action.setTitle({tabId:tab.id,title:'Layout only · '+counts.rows+' rows · '+counts.groups+
+      ' exact group IDs · '+counts.unread+' readable unread badges · No messages accessed'});
+    await badge(counts.groups?'G'+Math.min(999,counts.unread):'NOID');
+    return counts;
+  }
   const [frame]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:pending.sidebar?unreadGroups:collect,
     args:pending.sidebar?[CHAT,pending.groups]:[CHAT,pending.chat,pending.senders,true,[]]});
   if(frame.result?.status!=='ok'||!frame.documentId) return badge('CHECK');
   await chrome.storage.session.set({bound:{...pending,tabId:tab.id,documentId:frame.documentId,
     known:frame.result.ids||[],until:Date.now()+30*60*1000},pending:null});
+  await chrome.action.setTitle({tabId:tab.id,title:'ABiT Remote DEV paired'});
   await badge('DEV');
 }
 chrome.action.onClicked.addListener(tab=>bind(tab).catch(()=>badge('ERR')));

@@ -136,6 +136,13 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
       pane.append(row);
     }
   });
+  const probeResult=await sw.evaluate(async()=>{
+    const tab=(await chrome.tabs.query({})).find(t=>t.url?.endsWith('/test-chat'));
+    const result=await bind(tab);
+    return {result,paired:!!(await chrome.storage.session.get('bound')).bound};
+  });
+  assert.deepEqual(probeResult,{result:{status:'layout',rows:5,groups:2,unread:2},paired:false});
+  assert.equal(await chat.evaluate(()=>window.clicks),0);
   const posted=[];
   ui.on('request',request=>{if(request.url().endsWith('/whatsapp/dev'))posted.push(request.postDataJSON());});
   await ui.click('#waWatch');await wait('Click the extension');

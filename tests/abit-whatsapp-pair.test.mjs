@@ -44,6 +44,27 @@ test('Local pairing accepts only a metadata grant and never opens a chat',async 
   assert.equal((await fetch(origin+'/status').then(r=>r.json())).count,4);
   assert.equal((await fetch(origin+'/badge/unread/5',{method:'POST'})).status,403);
   assert.deepEqual(posts,[[origin+'/badge/unread/4',null]]);
+  // An opaque row ID or a visible group JID previously hid the row from diagnostics.
+  await chat.evaluate(()=>{
+    const row=document.querySelector('[role=row]');
+    row.dataset.id='opaque';
+    row.firstChild.title='\u200eABiT\u200f';
+    row.lastChild.ariaLabel='5 unread messages';
+  });
+  await ui.getByText('5 unread',{exact:false}).waitFor({timeout:8000});
+  await chat.evaluate(()=>{
+    const row=document.querySelector('[role=row]');
+    row.dataset.jid='1234@g.us';
+    row.lastChild.ariaLabel='6 unread messages';
+  });
+  await ui.getByText('6 unread',{exact:false}).waitFor({timeout:8000});
+  assert.equal(await sw.evaluate(async()=>!!(await chrome.storage.session.get('bound')).bound.groups[0].jid),false);
+  await chat.evaluate(()=>{
+    const row=document.querySelector('[role=row]');
+    const copy=row.cloneNode(true);copy.dataset.jid='4321@g.us';row.after(copy);
+  });
+  await ui.getByText('ambiguous',{exact:false}).waitFor({timeout:8000});
+  assert.doesNotMatch(JSON.stringify(posts),/PRIVATE|g.us|opaque|ABiT/);
   assert.equal(await chat.evaluate(()=>window.clicks),0);
   await ui.getByRole('button').click();
   await ui.getByText('Stopped',{exact:true}).waitFor();

@@ -63,7 +63,7 @@ export function pairingServer(extension){
       return res.end(`<!doctype html><meta charset="utf-8"><title>ABiT • DEV pairing</title>
 <style nonce="${nonce}">body{font:18px system-ui;max-width:650px;margin:12vh auto;padding:24px;color:#163350}output{display:block;background:#e6f7f3;padding:22px;border-radius:10px}button{padding:12px 22px;background:#163350;color:white;border:0;border-radius:8px}</style>
 <h1>ABiT · WhatsApp DEV</h1><output role="status">Connecting…</output>
-<p>Keep this tab open. In WhatsApp Web, make the ABiT row visible without opening it. This check only looks for the exact label on rows without an ID. A missing row does not imply zero unread.</p>
+<p>Keep this tab open. In WhatsApp Web, make the ABiT row visible without opening it. This check only looks for the exact label on visible rows. A missing row does not imply zero unread.</p>
 <p>Message access, replies and ERP actions are disabled.</p><button>Stop pairing</button>
 <script nonce="${nonce}">(${client.toString()})('${extension}','${nonce}')</script>`);
     }

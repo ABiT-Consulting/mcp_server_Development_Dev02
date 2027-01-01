@@ -62,8 +62,15 @@ function unreadGroups(origin,groups){
     for(const row of rows){
       const raw=row.getAttribute('data-jid')||row.getAttribute('data-id')||'';
       const id=raw.match(/(?:^|_)([0-9-]+@g\.us)(?:_|$)/)?.[1];
-      if(id? id===jid : !raw && row.querySelector('span[title]')?.title===label)
+      // The pairing page has no JID. Its match is only for a badge, never a read grant.
+      if(jid===undefined){
+        const title=row.querySelector('span[title], [dir="auto"][title]')?.title;
+        const normalize=v=>v?.normalize('NFC').replace(/[\u200e\u200f]/g,'').trim();
+        if(title&&label&&normalize(title)===normalize(label)&&row.getClientRects().length)
+          candidates.push({row,verified:false});
+      }else if(id? id===jid : !raw && row.querySelector('span[title]')?.title===label){
         candidates.push({row,verified:!!id});
+      }
     }
     if(candidates.length!==1)return {index,state:candidates.length?'ambiguous':'not-visible'};
     const {row,verified}=candidates[0];

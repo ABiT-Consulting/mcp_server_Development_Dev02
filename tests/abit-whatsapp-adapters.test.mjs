@@ -90,7 +90,7 @@ test('Pause during duplicate lookup prevents starting an ERP write',async()=>{
     fetcher:async(url,req)=>{
       methods.push(req.method);
       controller.abort();
-      return ok([]);
+      return ok({data:[]});
     }});
   await assert.rejects(task({eventKey:'paused',subject:'Review',create:true,signal:controller.signal}),{name:'AbortError'});
   assert.deepEqual(methods,['GET']);

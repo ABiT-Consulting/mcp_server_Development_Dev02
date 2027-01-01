@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {pairingServer} from '../scripts/abit-whatsapp-pair.mjs';
+import {chromium} from 'playwright';
+import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+
+test('Local pairing accepts only a metadata grant and never opens a chat',async t=>{
+  assert.throws(()=>pairingServer('invalid'));
+  const dir=mkdtempSync(join(tmpdir(),'wa-local-'));
+  let server,browser;
+  t.after(async()=>{await browser?.close();server?.close();rmSync(dir,{recursive:true,force:true});});
+  const manifest=JSON.parse(readFileSync('src/abit-whatsapp-manifest.json'));
+  manifest.host_permissions=['http://127.0.0.1/*'];
+  writeFileSync(join(dir,'manifest.json'),JSON.stringify(manifest));
+  const probe=pairingServer('a'.repeat(32));
+  await new Promise(r=>probe.listen(0,'127.0.0.1',r));
+  const port=probe.address().port,origin='http://127.0.0.1:'+port;
+  await new Promise(r=>probe.close(r));
+  writeFileSync(join(dir,manifest.background.service_worker),readFileSync('src/abit-whatsapp-extension.js','utf8')
+    .replace('http://127.0.0.1:43895',origin).replace('https://web.whatsapp.com',origin));
+  browser=await chromium.launchPersistentContext('',{channel:'chromium',headless:true,
+    args:['--disable-extensions-except='+dir,'--load-extension='+dir]});
+  const sw=browser.serviceWorkers()[0]||await browser.waitForEvent('serviceworker',{timeout:10000});
+  server=pairingServer(new URL(sw.url()).hostname);
+  await new Promise(r=>server.listen(port,'127.0.0.1',r));
+  const chat=await browser.newPage(),ui=await browser.newPage();
+  const posts=[];
+  await browser.route('**/*',route=>{
+    const req=route.request();
+    if(req.url()===origin+'/fixture')return route.fulfill({contentType:'text/html',body:
+      '<div id="pane-side"><div role="row"><span title="ABiT"></span><span aria-label="4 unread messages">PRIVATE</span></div></div>'});
+    if(new URL(req.url()).origin!==origin)return route.abort();
+    if(req.method()==='POST')posts.push([req.url(),req.postData()]);
+    return route.continue();
+  });
+  await chat.goto(origin+'/fixture');
+  await chat.evaluate(()=>{window.clicks=0;document.onclick=()=>window.clicks++;});
+  await ui.goto(origin);
+  await ui.getByText('Click the ABiT',{exact:false}).waitFor({timeout:8000});
+  await sw.evaluate(async()=>bind((await chrome.tabs.query({})).find(t=>t.url.endsWith('/fixture'))));
+  await ui.getByText('4 unread',{exact:false}).waitFor({timeout:8000});
+  assert.equal((await fetch(origin+'/status').then(r=>r.json())).count,4);
+  assert.equal((await fetch(origin+'/badge/unread/5',{method:'POST'})).status,403);
+  assert.deepEqual(posts,[[origin+'/badge/unread/4',null]]);
+  assert.equal(await chat.evaluate(()=>window.clicks),0);
+  await ui.getByRole('button').click();
+  await ui.getByText('Stopped',{exact:true}).waitFor();
+  assert.equal(await sw.evaluate(async()=>!!(await chrome.storage.session.get('bound')).bound),false);
+});

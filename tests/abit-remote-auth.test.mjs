@@ -1332,3 +1332,77 @@ test('ERPNext credentials authorize only one pairing, without dashboard or comma
   f.advance(181);
   assert.equal((await f.call('/pair/approve?code='+next.userCode,{jar})).status,303);
 });
+
+test('AD login is blank and remembered dashboard session survives gateway expiry and restart, but logout/revocation ends it', async t => {
+  const domainSid='S-1-5-21-111-222-333', userId='user/console/~ad:'+domainSid+'-1001';
+  const f=await fixture(t,{
+    sessionTtlSeconds:5,
+    ad:{realm:'ABITCONS.COM',upnSuffix:'abitcons.com',dcHostname:'devserver16.abitcons.com',searchBase:'DC=abitcons,DC=com',domainSid,netbiosDomain:'ABITCONSULTING',requiredGroupSids:[domainSid+'-513']},
+    adStatusCheck:async()=>({allowed:true}),
+    loginMesh:async({username,password})=>{assert.equal(username,'fixture@abitcons.com');assert.equal(password,PASSWORD);return {cookie:'synthetic-ad-cookie',identity:{_id:userId,name:'Fixture',email:username}};}
+  });
+  async function signIn(remember){
+    const jar=new Map(),form=await f.call('/login',{jar});
+    const input=form.text.match(/<input id="username"[^>]*>/)?.[0];
+    assert.ok(input);assert.doesNotMatch(input,/placeholder=|value=/);
+    assert.match(form.text,/type="checkbox" name="remember_me" value="1"/);
+    assert.doesNotMatch(form.text,/name="remember_me"[^>]*checked/);
+    const r=await f.call('/login',{method:'POST',jar,form:{csrf:hidden(form.text,'csrf'),username:'fixture@abitcons.com',password:PASSWORD,remember_me:remember?'1':undefined}});
+    assert.equal(r.status,303,r.text);
+    const c=r.headers.getSetCookie().find(s=>s.startsWith('abit_remote_session='));
+    assert.ok(c); assert.match(c,/HttpOnly; SameSite=Lax/);
+    if(remember)assert.match(c,/Max-Age=34560000/);else assert.doesNotMatch(c,/Max-Age/);
+    return jar;
+  }
+  const ordinary=await signIn(false),remembered=await signIn(true);
+  f.advance(6);
+  assert.equal((await f.call('/session',{jar:ordinary})).status,401);
+  f.restart();
+  const session=await f.call('/session',{jar:remembered});assert.equal(session.status,200);
+  assert.match(session.headers.getSetCookie().join(';'),/Max-Age=34560000/);
+  const old=new Map(remembered);
+  assert.equal((await f.call('/logout',{method:'POST',jar:remembered,form:{csrf:session.data.csrf}})).status,303);
+  assert.equal((await f.call('/session',{jar:old})).status,401);
+  const revoked=await signIn(true);
+  f.auth.revokeWorkIdentity(userId,'admin-revoked');
+  assert.equal((await f.call('/session',{jar:revoked})).status,401);
+});
+
+test('remembered AD provider renewal checks the exact immutable identity, coalesces calls and stops revoked access', async t=>{
+  const domainSid='S-1-5-21-111-222-333',userId='user/console/~ad:'+domainSid+'-1001';
+  let calls=0,allowed=true,mismatch=false;
+  const f=await fixture(t,{
+    ad:{realm:'ABITCONS.COM',upnSuffix:'abitcons.com',dcHostname:'devserver16.abitcons.com',searchBase:'DC=abitcons,DC=com',domainSid,netbiosDomain:'ABITCONSULTING',requiredGroupSids:[domainSid+'-513']},
+    adStatusCheck:async()=>({allowed}),
+    loginMesh:async({username})=>({cookie:'synthetic-original-mesh-cookie',identity:{_id:userId,email:username}}),
+    renewMesh:async input=>{calls++;assert.equal(input.userId,userId);assert.equal(input.password,undefined);
+      return {cookie:'synthetic-renewed-mesh-cookie-'+calls,identity:{_id:mismatch?'user/console/~ad:'+domainSid+'-1002':userId}};}
+  });
+  const jar=new Map(),form=await f.call('/login',{jar});
+  const signed=await f.call('/login',{method:'POST',jar,form:{csrf:hidden(form.text,'csrf'),username:'fixture@abitcons.com',password:PASSWORD,remember_me:'1'}});
+  assert.equal(signed.status,303,signed.text);
+  const context=()=>f.auth.authenticateDashboard({headers:{cookie:cookieHeader(jar)}});
+  f.advance(301);
+  const c=context();
+  await Promise.all([f.auth.requireWorkIdentity(c),f.auth.requireWorkIdentity(c)]);
+  assert.equal(calls,1);
+  assert.equal(context().meshCookie,'synthetic-renewed-mesh-cookie-1');
+  f.restart(); await f.auth.requireWorkIdentity(context()); assert.equal(calls,2);
+  f.advance(301);mismatch=true;
+  await assert.rejects(f.auth.requireWorkIdentity(context()),e=>e.code==='AD_DIRECTORY_DENIED');
+  assert.equal(context(),null);
+  assert.equal(calls,3);
+});
+
+test('remembered ERP custody encrypts provider token and CSRF at rest; deleting session removes the durable record',async t=>{
+ const f=await fixture(t),storage=f.auth.staffRememberStore();
+ const key='fixture-hash',providerSid='private-erp-session-fixture-987654321',csrf='fixture-private-csrf-123456789';
+ storage.save(key,{ctx:{scope:'attended-only'},tokens:{sid:providerSid},csrf});
+ const database=new DatabaseSync(f.options.dbPath,{readOnly:true});
+ const row=database.prepare('SELECT session_hash,data_enc FROM auth_staff_remembered').get();database.close();
+ assert.equal(row.session_hash,key);
+ assert.ok(!row.data_enc.includes(providerSid)&&!row.data_enc.includes(csrf));
+ f.restart();const restored=f.auth.staffRememberStore();
+ assert.equal(restored.load()[0].tokens.sid,providerSid);
+ restored.remove(key);assert.deepEqual(restored.load(),[]);
+});

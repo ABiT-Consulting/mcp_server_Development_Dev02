@@ -169,7 +169,7 @@ export function createRemotePlatform(options={}){
       const ctx=await auth.authenticateDashboard(req);
       if(!ctx)return null;
       const status=await requireWorkIdentity(ctx);
-      return status?.expiresAt===undefined?ctx:{...ctx,expiresAt:Math.min(ctx.expiresAt??Infinity,status.expiresAt)};
+      return {...ctx,...(status?.meshCookie?{meshCookie:status.meshCookie}:{}),...(status?.expiresAt===undefined?{}:{expiresAt:Math.min(ctx.expiresAt??Infinity,status.expiresAt)})};
     };
     jobs=options.jobs||new RemoteJobStore({dbPath:path.join(runtimeDirectory,'jobs.sqlite'),keyFile:path.join(runtimeDirectory,'jobs.key')});
     const meshFactory=options.meshFactory||(ctx=>new MeshClient({baseUrl:meshBaseUrl,cookie:ctx.meshCookie,tlsCa:options.tlsCa,timeoutMs:30000,maxOutputBytes:10*1024*1024}));
@@ -303,7 +303,7 @@ export function createRemotePlatform(options={}){
           }catch{/* Diagnostics failure must never grant access or block valid login. */}finally{if(fd!==undefined)closeSync(fd);}
         };
         const provider=options.staffOAuth.provider||createErpStaffProvider({...options.staffOAuth,publicUrl,diagnostic});
-        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid),diagnostic});
+        staffSessions=createErpStaffSessions({publicUrl,provider,onEnded:sid=>registry.endOperatorSession(sid),diagnostic,rememberStore:typeof auth.staffRememberStore==='function'?auth.staffRememberStore():null});
         const staff=express.Router();
         staff.use(express.urlencoded({limit:'8kb',extended:false}));
         // Same-origin form submissions need a non-opaque Origin for CSRF validation.

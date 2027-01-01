@@ -82,7 +82,7 @@ function appendPrivateDiagnostic(path, line) {
  * Production redirects are an exact HTTPS allowlist, empty/denied by default.
  */
 export function createRemoteAuth({
-  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, tlsCa, enrollmentMesh, invitationBackend,
+  dbPath, keyFile, publicUrl, meshBaseUrl, loginMesh, renewMesh, tlsCa, enrollmentMesh, invitationBackend,
   googleClientId, googleMesh, entra, entraMesh, ad, adGoogleMigration = false, staffSignInEnabled = false, portalPassword, adStatusCheck, onWorkIdentityEnded, onSessionEnded, devicePairing,
   allowedRedirectUris = [], now = () => Date.now(), persistentAuthorization = false,
   sessionTtlSeconds, accessTtlSeconds, refreshTtlSeconds, codeTtlSeconds, requestTtlSeconds
@@ -119,6 +119,7 @@ export function createRemoteAuth({
     request: seconds(requestTtlSeconds, 600, 1800)
   };
   const secure = issuer.protocol === 'https:';
+  const rememberedCookieSeconds = 400 * 86400; // Browser cookie maximum; renewed on ordinary use.
   const sessionCookie = secure ? '__Host-abit_remote_session' : 'abit_remote_session';
   const loginCookie = secure ? '__Host-abit_remote_login' : 'abit_remote_login';
   const keyPath = resolve(keyFile), databasePath = resolve(dbPath);
@@ -145,6 +146,9 @@ export function createRemoteAuth({
   db.prepare('INSERT OR IGNORE INTO auth_meta(key,value) VALUES (?,?)').run('resource', resource);
   try { prepareAdLoginBudget(db); } catch (error) { db.close(); key.fill(0); throw error; }
   let closed = false, installed = false, meshLogin = loginMesh;
+  const rememberedMeshRenew=renewMesh || (!loginMesh ? async input=>(await import('./abit-mesh-client.mjs')).renewMeshSession(input) : null);
+  const rememberedMeshChecks=new Map(),rememberedMeshPending=new Map();
+  let rememberedMeshTimer=null,rememberedMeshSweep=false;
   const time = () => Math.floor(now() / 1000);
   const disabledAdIdentity = userId => !adConfiguration && typeof userId === 'string' && /^user\/[^/]*\/~ad:/.test(userId);
   // Recovery preserves one existing local identity; it never becomes an AD or MCP identity.
@@ -166,19 +170,59 @@ export function createRemoteAuth({
   }
   function activeWorkContext(context) {
     if (!context || typeof context.userId !== 'string' || typeof context.sessionId !== 'string') return false;
-    if (context.scope === 'dashboard') return !!db.prepare('SELECT 1 FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at>?').get(context.sessionId,context.userId,time());
+    if (context.scope === 'dashboard') return !!db.prepare('SELECT 1 FROM auth_sessions WHERE sid=? AND user_id=? AND (expires_at=0 OR expires_at>?)').get(context.sessionId,context.userId,time());
     if (context.scope === SCOPE) {
       try { return readGrant(context.sessionId).user_id === context.userId; } catch { return false; }
     }
     return false;
+  }
+  async function renewRememberedMesh(row){
+    if(!rememberedMeshRenew||closed||row.expires_at!==0)return null;
+    if(rememberedMeshPending.has(row.sid))return rememberedMeshPending.get(row.sid);
+    const last=rememberedMeshChecks.get(row.sid);
+    if(last&&last.until>time()){
+      if(last.unavailable)throw Object.assign(Error('Remembered provider verification is temporarily unavailable.'),{code:'AD_DIRECTORY_UNAVAILABLE',status:503});
+      return null;
+    }
+    const task=(async()=>{
+      try{
+        await requireDashboardWorkUserId(row.user_id);
+        if(closed||!db.prepare('SELECT 1 FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at=0').get(row.sid,row.user_id))return null;
+        const result=await rememberedMeshRenew({baseUrl:meshBaseUrl,cookie:decrypt(row.cookie_enc,'session:'+row.sid+':'+row.user_id),userId:row.user_id,tlsCa,timeoutMs:15000});
+        if(result?.identity?._id!==row.user_id||typeof result.cookie!=='string'||result.cookie.length<8||result.cookie.length>65536)throw Object.assign(Error('Provider identity mismatch'),{code:'AUTH_FAILED'});
+        if(closed)return null;
+        // Do not resurrect a session removed by sign-out, switching or directory revocation.
+        const changed=db.prepare('UPDATE auth_sessions SET cookie_enc=? WHERE sid=? AND user_id=? AND expires_at=0 AND cookie_enc=?').run(encrypt(result.cookie,'session:'+row.sid+':'+row.user_id),row.sid,row.user_id,row.cookie_enc);
+        if(changed.changes!==1)return null;
+        rememberedMeshChecks.set(row.sid,{until:time()+300});
+        return result.cookie;
+      }catch(error){
+        if(!closed){
+          if(['AUTH_FAILED','MFA_REQUIRED','AD_DIRECTORY_DENIED'].includes(error?.code)){
+            if(db.prepare('DELETE FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at=0').run(row.sid,row.user_id).changes)onSessionEnded?.(row.sid);
+            rememberedMeshChecks.delete(row.sid);
+            throw Object.assign(Error('Remembered provider session is no longer authorized.'),{code:'AD_DIRECTORY_DENIED',status:403});
+          }
+          rememberedMeshChecks.set(row.sid,{until:time()+30,unavailable:true});
+          notifyWorkIdentityEnded(row.user_id);
+        }
+        throw Object.assign(Error('Remembered provider verification is temporarily unavailable.'),{code:'AD_DIRECTORY_UNAVAILABLE',status:503});
+      }finally{rememberedMeshPending.delete(row.sid);}
+    })();
+    rememberedMeshPending.set(row.sid,task);return task;
   }
   async function requireWorkIdentity(context) {
     if (disabledAdIdentity(context?.userId)) throw Object.assign(new Error('Account sign-in provider is unavailable.'),{code:'AD_DIRECTORY_DENIED',status:403});
     if (!adAuthorization) return null;
     if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
     const proof = await (context.scope === 'dashboard' ? requireDashboardWorkUserId(context.userId) : requireWorkUserId(context.userId));
+    let renewed=null;
+    if(context.scope==='dashboard'&&rememberedMeshRenew){
+      const row=db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at=0').get(context.sessionId,context.userId);
+      if(row)renewed=await renewRememberedMesh(row);
+    }
     if (!activeWorkContext(context)) throw Object.assign(new Error('Account authority is no longer active.'),{code:'AD_DIRECTORY_DENIED',status:403});
-    return proof;
+    return renewed ? {...proof,meshCookie:renewed} : proof;
   }
   async function requireWorkGrant(grant, TokenError) {
     try { return await requireWorkUserId(grant.user_id); }
@@ -232,14 +276,14 @@ export function createRemoteAuth({
   }
   try { migratePersistentGrants(); } catch (error) { db.close(); key.fill(0); throw error; }
   function setCookie(res, name, value, lifetime) {
-    res.append('Set-Cookie', name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + lifetime + (secure ? '; Secure' : ''));
+    res.append('Set-Cookie', name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax' + (lifetime == null ? '' : '; Max-Age=' + lifetime) + (secure ? '; Secure' : ''));
   }
   function cleanup() {
     const cutoff = time();
     db.prepare('DELETE FROM auth_login_forms WHERE expires_at <= ?').run(cutoff);
     db.prepare('DELETE FROM auth_requests WHERE expires_at <= ?').run(cutoff);
-    const expiredSessions = db.prepare('SELECT sid FROM auth_sessions WHERE expires_at <= ?').all(cutoff);
-    db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(cutoff);
+    const expiredSessions = db.prepare('SELECT sid FROM auth_sessions WHERE expires_at != 0 AND expires_at <= ?').all(cutoff);
+    db.prepare('DELETE FROM auth_sessions WHERE expires_at != 0 AND expires_at <= ?').run(cutoff);
     for (const row of expiredSessions) onSessionEnded?.(row.sid);
     db.prepare('DELETE FROM auth_login_rate WHERE window_start < ?').run(cutoff - 86400);
   }
@@ -291,13 +335,19 @@ export function createRemoteAuth({
     const raw = cookie(req, sessionCookie);
     if (!raw) return null;
     const row = db.prepare('SELECT * FROM auth_sessions WHERE token_hash=?').get(sha(raw));
-    return row && row.expires_at > time() && !disabledAdIdentity(row.user_id) ? row : null;
+    if (!row || disabledAdIdentity(row.user_id) || (row.expires_at !== 0 && row.expires_at <= time())) return null;
+    // Refresh the browser's bounded cookie on ordinary use, not provider authorization.
+    if (row.expires_at === 0 && req.res && !req.res.headersSent && !req._abitRememberCookieRenewed && req.method === 'GET') {
+      req._abitRememberCookieRenewed = true;
+      setCookie(req.res, sessionCookie, raw, rememberedCookieSeconds);
+    }
+    return row;
   }
   function principal(row, kind, scope) {
     return {
       userId: row.user_id, displayName: row.display_name, email: row.email,
       meshCookie: decrypt(row.cookie_enc, kind + ':' + (row.sid || row.gid) + ':' + row.user_id),
-      scope, sessionId: row.sid || row.gid, expiresAt: row.expires_at
+      scope, sessionId: row.sid || row.gid, expiresAt: kind === 'session' && row.expires_at === 0 ? Number.MAX_SAFE_INTEGER : row.expires_at
     };
   }
   function authenticateDashboard(req) {
@@ -322,6 +372,8 @@ export function createRemoteAuth({
   function page(title, content) {
     return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + remoteBrandHead + '<title>' + escapeHtml(title) + ' - ABiT Remote</title><style>' + remoteBrandStyles + 'body{font:16px system-ui;max-width:620px;margin:4rem auto;padding:0 1.2rem;color:#142238;background:#f5f7fb}main{background:white;border:1px solid #dbe2ed;border-radius:14px;padding:1.7rem}label{display:block;margin:1rem 0 .3rem}input{box-sizing:border-box;width:100%;padding:.7rem;border:1px solid #9aa8bb;border-radius:6px}button{margin:.8rem .5rem 0 0;padding:.7rem 1rem;border:0;border-radius:6px;background:#174ba0;color:white}a{color:#174ba0}.error{color:#a32020}.detail{overflow-wrap:anywhere;color:#4b5870}small{display:block;margin:.8rem 0}</style></head><body><main>' + renderRemoteBrand() + '<h1>' + escapeHtml(title) + '</h1>' + content + '</main></body></html>';
   }
+  const rememberEligible = target => target === '/' || target === '/attended';
+  const rememberControl = '<label style="display:flex;align-items:center;gap:.55rem"><input type="checkbox" name="remember_me" value="1" style="width:auto"> Remember me on this device</label><small>Use only on a trusted device. Sign out to end this session. Your account provider may still require reauthentication.</small>';
   function showLogin(req, res, returnTo, message = '', status = 200) {
     cleanup();
     const form = random(), csrf = random(), old = sessionRecord(req);
@@ -337,10 +389,10 @@ export function createRemoteAuth({
         (shared ? '<p>Use your ABiT Windows account or approved staff email.</p>' : '<p>Use your own ABiT Windows Active Directory account.</p>') +
         '<form method="post" action="/login">' +
         '<input type="hidden" name="csrf" value="' + csrf + '"><label for="username">Company account</label>' +
-        '<input id="username" name="username" autocomplete="username" placeholder="jam.kamran@' + escapeHtml(adConfiguration.upnSuffix) + '" required maxlength="256">' +
+        '<input id="username" name="username" autocomplete="username" required maxlength="256">' +
         '<label for="password">' + (shared ? 'Password' : 'Windows account password') + '</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">' +
         (shared ? '<small>Use your Windows password for a company domain account or your ERP password for an approved external email.</small>' : '<small>Your Windows account is checked with your company directory. Your password is used only for this sign-in.</small>') +
-        '<button type="submit">Sign in</button></form>' + legacy + recovery));
+        (rememberEligible(returnTo) ? rememberControl : '') + '<button type="submit">Sign in</button></form>' + legacy + recovery));
     }
     const federatedForm = entraConfiguration
       ? '<p>Sign in with your ABiT work account, such as <strong>jam.kamran@' + escapeHtml(entraConfiguration.upnDomains[0]) + '</strong>.</p><form method="post" action="/login/entra"><input type="hidden" name="csrf" value="' + csrf + '"><button type="submit">Continue with Microsoft</button></form><small>Use your own company account. Your organization manages sign-in and account access.</small><details><summary>Sign in with an administrator account</summary>'
@@ -511,7 +563,7 @@ export function createRemoteAuth({
   const ownerSetup = createOwnerInvitation({
     db, time, ttl: 900, mac, page, setCookie, getCookie: cookie, sameOrigin, withinRate, secure,
     provision: async approval => {
-      const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=? AND expires_at>?').get(approval.adminSessionId, approval.adminUserId, time());
+      const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=? AND (expires_at=0 OR expires_at>?)').get(approval.adminSessionId, approval.adminUserId, time());
       if (!row) throw Object.assign(new Error('Setup administrator session expired.'), { code: 'SETUP_AUTHORITY_EXPIRED' });
       const context = principal(row, 'session', 'dashboard');
       return setupBackend.provision({ ...approval, userId: context.userId, meshCookie: context.meshCookie });
@@ -543,16 +595,20 @@ export function createRemoteAuth({
     enrollment.clear(req, res);
     google?.clear(req, res); entraSignIn?.clear(req, res);
     const sid = randomUUID(), sessionToken = random(), userId = result.identity._id;
+    const ordinaryPasswordLogin = req.body?.username !== undefined && !isLocalRecovery(userId) && !!adConfiguration && rememberEligible(form.return_to);
+    const remembered = ordinaryPasswordLogin && req.body?.remember_me === '1';
+    const sessionExpiry = remembered ? 0 : time() + ttl.session;
     const name = String(result.identity.name || userId).slice(0, 256), email = String(result.identity.email || '').slice(0, 320);
     transaction(() => {
-      db.prepare('INSERT INTO auth_sessions(sid,token_hash,user_id,display_name,email,cookie_enc,expires_at) VALUES (?,?,?,?,?,?,?)').run(sid, sha(sessionToken), userId, name, email, encrypt(result.cookie, 'session:' + sid + ':' + userId), time() + ttl.session);
+      db.prepare('INSERT INTO auth_sessions(sid,token_hash,user_id,display_name,email,cookie_enc,expires_at) VALUES (?,?,?,?,?,?,?)').run(sid, sha(sessionToken), userId, name, email, encrypt(result.cookie, 'session:' + sid + ':' + userId), sessionExpiry);
       if (form.previous_sid) db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(form.previous_sid);
       const next = new URL(form.return_to, issuer);
       const pending = next.pathname === '/consent' ? next.searchParams.get('request') : null;
       if (pending) db.prepare('UPDATE auth_requests SET sid=? WHERE request_hash=? AND (sid IS NULL OR sid=?) AND used=0 AND expires_at>?').run(sid, sha(pending), form.previous_sid, time());
     });
-    if (form.previous_sid) onSessionEnded?.(form.previous_sid);
-    setCookie(res, sessionCookie, sessionToken, ttl.session);
+    if (form.previous_sid) { rememberedMeshChecks.delete(form.previous_sid); onSessionEnded?.(form.previous_sid); }
+    if(remembered)rememberedMeshChecks.set(sid,{until:time()+300});
+    setCookie(res, sessionCookie, sessionToken, remembered ? rememberedCookieSeconds : ordinaryPasswordLogin ? null : ttl.session);
     return res.redirect(303, form.return_to);
   }
   const google = googleClientId ? createGoogleSignIn({
@@ -584,7 +640,7 @@ export function createRemoteAuth({
       return changed;
     });
     adAuthorization?.forget(userId);
-    for (const session of ended) onSessionEnded?.(session.sid);
+    for (const session of ended) { rememberedMeshChecks.delete(session.sid); onSessionEnded?.(session.sid); }
     notifyWorkIdentityEnded(userId);
     return { userId, reason, revokedGrants, endedSessions: ended.length };
   }
@@ -608,7 +664,7 @@ export function createRemoteAuth({
     resolveDashboardSession(sid, userId) {
       if(userId.startsWith('user/console/~erp:')&&sid.startsWith('erp-'))return erpPair?.resolve(sid,userId);
       const row = db.prepare('SELECT * FROM auth_sessions WHERE sid=? AND user_id=?').get(sid, userId);
-      return row && row.expires_at > time() && !disabledAdIdentity(row.user_id) ? principal(row, 'session', 'dashboard') : null;
+      return row && (row.expires_at === 0 || row.expires_at > time()) && !disabledAdIdentity(row.user_id) ? principal(row, 'session', 'dashboard') : null;
     },
     artifacts: devicePairing.artifacts, backend: devicePairing.backend
     }) : null;
@@ -708,12 +764,12 @@ export function createRemoteAuth({
           /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username.trim())) {
         delete req.body.password; delete req.body.token;
         if(form.previous_sid||sessionRecord(req))return showLogin(req,res,form.return_to,'Sign out of the current server account before switching accounts.',409);
-        try{return await portalPassword(req,res,username.trim().toLowerCase(),password,form.return_to);}
+        try{return await portalPassword(req,res,username.trim().toLowerCase(),password,form.return_to,req.body?.remember_me === '1' && rememberEligible(form.return_to));}
         catch(error){return showLogin(req,res,form.return_to,error.status===503?'Portal verification temporarily unavailable. Please try again.':'Sign-in failed. Check your approved email and ERP password.',error.status===503?503:401);}
       }
       if (adConfiguration && !recovery && (!isAdUpn(username.trim(), adConfiguration) || (token !== undefined && token !== ''))) {
         delete req.body.password; delete req.body.token;
-        return showLogin(req, res, form.return_to, 'Enter your full company account, such as jam.kamran@' + adConfiguration.upnSuffix + ', and its Windows password.', 400);
+        return showLogin(req, res, form.return_to, 'Enter your full company account and its Windows password.', 400);
       }
       let result;
       try {
@@ -801,7 +857,7 @@ export function createRemoteAuth({
     forms.post('/logout', (req, res) => {
       try { requireDashboardCsrf(req); } catch { return safeError(res, 403, 'Invalid sign-out form or origin.'); }
       const session = sessionRecord(req);
-      if (session) { db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid); onSessionEnded?.(session.sid); }
+      if (session) { db.prepare('DELETE FROM auth_sessions WHERE sid=?').run(session.sid); rememberedMeshChecks.delete(session.sid); onSessionEnded?.(session.sid); }
       google?.clear(req, res); entraSignIn?.clear(req, res);
       erpPair?.clear(req,res);
       setCookie(res, sessionCookie, '', 0);
@@ -817,10 +873,34 @@ export function createRemoteAuth({
       clientRegistrationOptions: { clientSecretExpirySeconds: 0 }
     }));
   }
+  // Separate, opt-in staff-only custody. Only hashes and authenticated encryption
+  // reach disk; passwords and browser cookie values never do.
+  function staffRememberStore(){
+    db.exec('CREATE TABLE IF NOT EXISTS auth_staff_remembered (session_hash TEXT PRIMARY KEY, data_enc TEXT NOT NULL)');
+    return Object.freeze({
+      load(){return db.prepare('SELECT session_hash,data_enc FROM auth_staff_remembered').all().map(row=>({key:row.session_hash,...JSON.parse(decrypt(row.data_enc,'staff-remember:'+row.session_hash))}));},
+      save(key,value){db.prepare('INSERT INTO auth_staff_remembered(session_hash,data_enc) VALUES (?,?) ON CONFLICT(session_hash) DO UPDATE SET data_enc=excluded.data_enc').run(key,encrypt(JSON.stringify(value),'staff-remember:'+key));},
+      remove(key){db.prepare('DELETE FROM auth_staff_remembered WHERE session_hash=?').run(key);}
+    });
+  }
   cleanup();
+  if(rememberedMeshRenew&&adConfiguration){
+    rememberedMeshTimer=setInterval(async()=>{
+      if(rememberedMeshSweep||closed)return;
+      rememberedMeshSweep=true;
+      try{
+        for(const row of db.prepare('SELECT * FROM auth_sessions WHERE expires_at=0').all()){
+          if(closed)break;
+          try{await renewRememberedMesh(row);}catch{/* identity failure already recorded and closed; transient retry is bounded */}
+        }
+        // Drop cache entries for sessions no longer present.
+        if(!closed)for(const sid of rememberedMeshChecks.keys())if(!db.prepare('SELECT 1 FROM auth_sessions WHERE sid=? AND expires_at=0').get(sid))rememberedMeshChecks.delete(sid);
+      }finally{rememberedMeshSweep=false;}
+    },60000);rememberedMeshTimer.unref();
+  }
   return {
     clearPairing:(req,res)=>erpPair?.clear(req,res),
-    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing, revokeWorkIdentity, requireWorkIdentity,
-    close() { if (!closed) { closed = true; erpPair?.close(); adAuthorization?.close(); registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
+    install, authenticateBearer, authenticateDashboard, dashboardCsrf, requireDashboardCsrf, devicePairing: pairing, revokeWorkIdentity, requireWorkIdentity, staffRememberStore,
+    close() { if (!closed) { closed = true; clearInterval(rememberedMeshTimer); rememberedMeshChecks.clear(); erpPair?.close(); adAuthorization?.close(); registrationRedirects.disable(); pairing?.close(); enrollment.close(); db.close(); key.fill(0); } }
   };
 }

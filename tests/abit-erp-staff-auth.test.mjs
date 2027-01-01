@@ -229,3 +229,61 @@ test('pairing requires active ERPNext profile and separates recreated accounts',
  await assert.rejects(verifyPairingUser(provider,'other@example.test','fixture'));
  assert.equal(revoked,3);
 });
+
+test('remembered staff sign-in uses only the verified provider lifetime and remains revocable',async t=>{
+ let time=0,enabled=true;const proof={user:staff,attended:true,expiresAt:1800000};
+ const sessions=createErpStaffSessions({publicUrl,now:()=>time,provider:{
+   async passwordLogin(){return {tokens:{sid:'fixture'},proof};},
+   async verify(){if(!enabled)throw Object.assign(Error('disabled'),{status:403});return proof;},async revoke(){}
+ }});
+ t.after(()=>sessions.close());
+ const req={headers:{origin:publicUrl}};
+ let maxAge;
+ const res={cookie(name,value,opts){req.headers.cookie=name+'='+value;maxAge=opts.maxAge;assert.ok(opts.secure&&opts.httpOnly);},redirect(){}};
+ await sessions.loginPassword(req,res,staff,'fixture','/',true);
+ assert.equal(maxAge,1800000);
+ time=960000;assert.equal((await sessions.authenticate(req)).ctx.scope,'attended-only');
+ enabled=false;time+=6000;
+ await assert.rejects(sessions.authenticate(req),e=>e.status===403);
+ await assert.rejects(sessions.authenticate(req),e=>e.status===401);
+});
+
+test('opt-in staff session renews against the live provider before each proof expires, without retaining a password',async t=>{
+ let time=0,allowed=true,renewals=0,loginCount=0,revoked=0;
+ const proof=()=>({user:staff,attended:true,expiresAt:time+3600000});
+ const sessions=createErpStaffSessions({publicUrl,now:()=>time,provider:{
+  async passwordLogin(){loginCount++;return {tokens:{sid:'fixture',expiresAt:3600000},proof:proof()};},
+  async verify(tokens){if(!allowed)throw Object.assign(Error('denied'),{status:403});return {user:staff,attended:true,expiresAt:tokens.expiresAt};},
+  async renewPasswordSession(tokens){assert.equal(tokens.sid,'fixture');assert.ok(tokens.expiresAt>time);if(!allowed)throw Object.assign(Error('denied'),{status:403});renewals++;return {tokens:{sid:'fixture',expiresAt:time+3600000},proof:proof()};},
+  async revoke(){revoked++;}
+ }});
+ t.after(()=>sessions.close());
+ const req={headers:{origin:publicUrl}};
+ const res={cookie(name,value,opts){req.headers.cookie=name+'='+value;assert.equal(opts.maxAge,400*86400000);},redirect(){}};
+ await sessions.loginPassword(req,res,staff,'fixture-password','/',true);
+ for(let i=1;i<=4;i++){time+=3360000;assert.equal((await sessions.authenticate(req)).ctx.scope,'attended-only');}
+ assert.equal(loginCount,1);assert.equal(renewals,4);
+ allowed=false;time+=3360000;
+ await assert.rejects(sessions.authenticate(req),e=>e.status===403);
+ assert.equal(revoked,1);
+ await assert.rejects(sessions.authenticate(req),e=>e.status===401);
+});
+
+test('remembered staff browser cookie survives a gateway restart with encrypted-store adapter, then requires fresh ERP proof',async t=>{
+ let time=0,verifications=0,revoked=0;
+ const stored=new Map(),rememberStore={load:()=>[...stored.values()].map(value=>structuredClone(value)),save:(key,value)=>stored.set(key,{key,...structuredClone(value)}),remove:key=>stored.delete(key)};
+ const provider={
+  async passwordLogin(){return {tokens:{sid:'fixture',expiresAt:3600000},proof:{user:staff,attended:true,expiresAt:3600000}};},
+  async verify(tokens){verifications++;return {user:staff,attended:true,expiresAt:tokens.expiresAt};},
+  async renewPasswordSession(tokens){return {tokens:{...tokens,expiresAt:time+3600000},proof:{user:staff,attended:true,expiresAt:time+3600000}};},
+  async revoke(){revoked++;}
+ };
+ let s=createErpStaffSessions({publicUrl,now:()=>time,provider,rememberStore});
+ t.after(()=>s.close());
+ const req={headers:{origin:publicUrl}},res={cookie(name,value){req.headers.cookie=name+'='+value;},redirect(){}};
+ await s.loginPassword(req,res,staff,'fixture','/',true);
+ assert.equal(stored.size,1);s.close();assert.equal(revoked,0);
+ time=10000;s=createErpStaffSessions({publicUrl,now:()=>time,provider,rememberStore});
+ assert.equal((await s.authenticate(req)).ctx.email,staff);assert.equal(verifications,1);
+ time=3360000;await s.authenticate(req);assert.equal([...stored.values()][0].until,time+3600000);
+});

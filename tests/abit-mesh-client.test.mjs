@@ -8,7 +8,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import { WebSocketServer } from 'ws';
-import { MeshClient, MeshClientError, loginMesh } from '../src/abit-mesh-client.mjs';
+import { MeshClient, MeshClientError, loginMesh, renewMeshSession } from '../src/abit-mesh-client.mjs';
 import { renderDeviceNodeCommand, buildCommandEnvelope } from '../src/abit-command-envelope.mjs';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -28,6 +28,14 @@ async function fakeMesh(t, options = {}) {
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if(req.url==='/mesh/'){
+      counts.renewals=(counts.renewals||0)+1;
+      if(options.denyRenewal){res.writeHead(401).end();return;}
+      assert.equal(req.method,'GET');assert.equal(body,'');
+      assert.match(req.headers.cookie||'',/xid=alice/);
+      res.setHeader('Set-Cookie',['xid='+ (options.renewAsBob?'bob':'alice')+'; HttpOnly','xid.sig=signed; HttpOnly']);
+      res.end('<html>verified session</html>');return;
+    }
     if (req.url === '/mesh/landing') { res.end('<html>signed in</html>'); return; }
     if (req.url !== '/mesh/login') { res.writeHead(404).end(); return; }
     counts.logins++;
@@ -443,4 +451,14 @@ test('real MeshAgent shell framing executes staged Linux envelope and durable re
  let receipt=launch;
  for(let i=0;i<30&&receipt.status==='running';i++){await pause(100);receipt=job.parse(await execute(job.statusCommand));}
  assert.equal(receipt.status,'completed');assert.equal(receipt.exitCode,0);assert.match(receipt.output,/linux-command-verified/);
+});
+
+test('remember renewal uses verified existing provider cookie, never a password, and rejects changed identity or revocation',async t=>{
+ for(const mode of ['valid','changed','denied']){
+  const mesh=await fakeMesh(t,{renewAsBob:mode==='changed',denyRenewal:mode==='denied'});
+  const params={baseUrl:mesh.baseUrl,cookie:'xid=alice; xid.sig=signed',userId:'user//alice'};
+  if(mode==='valid')assert.equal((await renewMeshSession(params)).identity._id,'user//alice');
+  else await assert.rejects(renewMeshSession(params),e=>e.code==='AUTH_FAILED');
+  assert.equal(mesh.counts.logins,0);assert.equal(mesh.counts.renewals,1);
+ }
 });

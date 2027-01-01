@@ -4,10 +4,12 @@ import {z} from 'zod';
 const identifier=z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 const sensitive=/\b(?:otp|password|passcode|api[ _-]?key|secret|authorization|bearer|pin code)\b|\b\d{4,8}\b|sk-[\w-]+/i;
 
-async function request(fetcher,url,headers,body) {
+async function request(fetcher,url,headers,body,signal) {
+  signal?.throwIfAborted();
+  const timeout=AbortSignal.timeout(12000);
   const response=await fetcher(url,{
     method:body?'POST':'GET',headers:{...headers,Accept:'application/json','Content-Type':'application/json'},
-    redirect:'error',signal:AbortSignal.timeout(12000),
+    redirect:'error',signal:signal?AbortSignal.any([signal,timeout]):timeout,
     ...(body?{body:JSON.stringify(body)}:{})
   });
   if (!response.ok) throw new Error('Provider unavailable');
@@ -22,8 +24,8 @@ export function erpDevTasks({origin,token,project,fetcher=fetch}) {
     throw new Error('Dedicated ERP DEV origin required');
   identifier.parse(project);
   const base=origin+'/api/resource/Task';
-  const call=(suffix,body)=>request(fetcher,base+suffix,{Authorization:'token '+token},body);
-  return async ({eventKey,subject,create=false})=>{
+  return async ({eventKey,subject,create=false,signal})=>{
+    const call=(suffix,body)=>request(fetcher,base+suffix,{Authorization:'token '+token},body,signal);
     const ref=createHash('sha256').update(z.string().min(1).parse(eventKey)).digest('hex');
     const query=new URLSearchParams({filters:JSON.stringify([['custom_abit_event_id','=',ref],['project','=',project]]),
       fields:'["name"]',limit_page_length:'2'});
@@ -35,6 +37,7 @@ export function erpDevTasks({origin,token,project,fetcher=fetch}) {
     let name=await find();
     if(!name && !create) return {state:'pending_review'};
     if(!name){
+      signal?.throwIfAborted();
       const title=z.string().trim().min(1).max(120).parse(subject);
       if(/[<>]/.test(title)||sensitive.test(title)) throw new Error('Unsafe subject');
       try {

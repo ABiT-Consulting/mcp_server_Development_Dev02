@@ -55,7 +55,7 @@ export function createWhatsAppDev(service,options){
         const eventKey=JSON.stringify([config.owner,config.device,account,chat,item.message]);
         reviews.set(seq,{...result,state:'checking receipt'});
         try{
-          const receipt=await task({eventKey,subject:result.subject,create:true});
+          const receipt=await task({eventKey,subject:result.subject,create:true,signal:lease.controller.signal});
           reviews.set(seq,{...result,...receipt});
         }catch{reviews.set(seq,{...result,state:'uncertain'});}
       });

@@ -83,3 +83,15 @@ test('automatic transport cannot import stale, unrelated or malformed results',a
   }),{name:'AbortError'});
   assert.deepEqual(readdirSync(runtimeDirectory),[]);
 });
+
+test('Pause during duplicate lookup prevents starting an ERP write',async()=>{
+  const controller=new AbortController(),methods=[];
+  const task=erpDevTasks({origin:'http://127.0.0.1:9001',project:'QA',token:'test:only',
+    fetcher:async(url,req)=>{
+      methods.push(req.method);
+      controller.abort();
+      return ok([]);
+    }});
+  await assert.rejects(task({eventKey:'paused',subject:'Review',create:true,signal:controller.signal}),{name:'AbortError'});
+  assert.deepEqual(methods,['GET']);
+});

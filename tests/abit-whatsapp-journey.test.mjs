@@ -245,7 +245,14 @@ test('MV3 + dashboard + scoped capture + ChatGPT handoff draft/task + ERP DEV re
     row.querySelector('span').textContent='Later question: How do I refresh a web page in Chrome on Windows?';
     document.querySelector('#main').append(row);
   });
-  await outcome('Later question',/^draft · /);
+  try{
+    await ui.locator('#waInbox article').filter({hasText:'Later question'}).waitFor({timeout:15000});
+    await outcome('Later question',/^draft · /,actual?95000:10000);
+  }catch(error){
+    console.log('Follow diagnostics',await ui.locator('#waStatus').textContent(),posted.slice(-6).map(p=>p.op),
+      await ui.locator('#waCounts').textContent(),await chat.evaluate(()=>window.opened));
+    throw error;
+  }
   if(!actual)assert.equal(submitted-before,4);
   assert.equal(creates,writesBeforePause);
   console.log('Group review verified: two groups, three unread drafts, one follow-up, blocked sender, no replay. Connected:',actual);

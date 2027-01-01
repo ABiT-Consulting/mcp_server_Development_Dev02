@@ -710,7 +710,8 @@
               if(link!==pair)return;
               show(response);
               if(response.defer)return;
-            }else if(result.status!=='idle')status('Open thread unavailable · still watching group badges');
+            }else if(['stopped','not-paired','reconnect','denied'].includes(result.status))throw Error();
+            else if(result.status!=='idle')status('Open thread unavailable · still watching group badges');
           }
           if(pair.auto&&snapshot.offer){
             const {ticket,index,count}=snapshot.offer;

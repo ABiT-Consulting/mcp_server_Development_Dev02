@@ -68,7 +68,7 @@ async function readUnread(origin,jid,count,senders,anchor){
   if(location.origin!==origin||window.top!==window||document.activeElement?.isContentEditable)
     return refused('not-ready');
   if(!anchor){
-  if(!Number.isInteger(count)||count<1||count>100)return refused('unsupported-count');
+    if(!Number.isInteger(count)||count<1||count>100)return refused('unsupported-count');
     const panes=document.querySelectorAll('#pane-side');
     if(panes.length!==1)return refused('no-sidebar');
     const rows=[...panes[0].querySelectorAll('[role="row"],[role="listitem"]')].filter(row=>{
@@ -177,7 +177,7 @@ async function handle(req,sender){
     if(!group||!group.jid)return {status:'denied'};
     if(req.op==='follow'&&!req.anchor?.message)return {status:'denied'};
     const [frame]=await chrome.scripting.executeScript({target:{tabId:b.tabId,documentIds:[b.documentId]},
-      func:readUnread,args:[CHAT,group.jid,req.count,b.senders,req.op==='follow'?req.anchor:null]});
+      func:readUnread,args:[CHAT,group.jid,req.count??null,b.senders,req.op==='follow'?req.anchor:null]});
     const current=(await chrome.storage.session.get('bound')).bound;
     if(current?.nonce!==b.nonce||current.until<=Date.now())return {status:'stopped'};
     const result=frame.result;

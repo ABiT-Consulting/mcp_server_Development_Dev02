@@ -247,6 +247,11 @@ export function createErpStaffSessions({publicUrl,provider,now=Date.now,onEnded=
    await s.checking;
   }
   if(!sessions.has(s.key)||s.until<=now())throw deny(401);
+  // Browser cookies have a finite maximum lifetime; roll only after provider checks.
+  if(s.remember&&req.method==='GET'&&req.res&&!req.res.headersSent&&!req._abitStaffRememberRenewed){
+   const raw=readCookie(req,sessionName);
+   if(raw&&hash(raw)===s.key){req._abitStaffRememberRenewed=true;req.res.cookie(sessionName,raw,{...cookieOptions,maxAge:REMEMBER_COOKIE_TTL});}
+  }
   return s;
  }
  async function loginPassword(req,res,username,password,returnTo,remember=false){

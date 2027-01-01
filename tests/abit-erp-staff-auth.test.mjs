@@ -261,7 +261,11 @@ test('opt-in staff session renews against the live provider before each proof ex
  const req={headers:{origin:publicUrl}};
  const res={cookie(name,value,opts){req.headers.cookie=name+'='+value;assert.equal(opts.maxAge,400*86400000);},redirect(){}};
  await sessions.loginPassword(req,res,staff,'fixture-password','/',true);
- for(let i=1;i<=4;i++){time+=3360000;assert.equal((await sessions.authenticate(req)).ctx.scope,'attended-only');}
+ for(let i=1;i<=4;i++){
+  time+=3360000;let rolling=0;delete req._abitStaffRememberRenewed;
+  req.method='GET';req.res={headersSent:false,cookie(_name,_value,opts){assert.equal(opts.maxAge,400*86400000);rolling++;}};
+  assert.equal((await sessions.authenticate(req)).ctx.scope,'attended-only');assert.equal(rolling,1);
+ }
  assert.equal(loginCount,1);assert.equal(renewals,4);
  allowed=false;time+=3360000;
  await assert.rejects(sessions.authenticate(req),e=>e.status===403);
